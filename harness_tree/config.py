@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,8 +25,8 @@ def _default_pipelines() -> dict[str, list[StageConfig]]:
             StageConfig(
                 name="Planner",
                 provider="codex",
-                model="gpt-astra-6.3",
-                effort="high",
+                model="gpt-6.3-astra",
+                effort="xhigh",
                 mode="plan",
                 sandbox="read-only",
                 fallback_providers=[
@@ -73,15 +75,15 @@ def _default_single_models() -> dict[str, StageConfig]:
         "codex-plan": StageConfig(
             name="Codex Plan",
             provider="codex",
-            model="gpt-astra-6.3",
-            effort="high",
+            model="gpt-6.3-astra",
+            effort="xhigh",
             mode="plan",
             sandbox="read-only",
         ),
         "codex-exec": StageConfig(
             name="Codex Exec",
             provider="codex",
-            model="gpt-astra-6.3",
+            model="gpt-6.3-astra",
             effort="high",
             mode="exec",
             sandbox="workspace-write",
@@ -125,7 +127,7 @@ def _default_single_models() -> dict[str, StageConfig]:
 
 @dataclass
 class StageConfig:
-    """Configuration for a single CLI execution stage."""
+    """Configuration for a single CLI execution stage (or a parallel fan-out group)."""
 
     name: str
     provider: str
@@ -135,13 +137,30 @@ class StageConfig:
     sandbox: str = "workspace-write"
     extra_settings: dict[str, Any] = field(default_factory=dict)
     fallback_providers: list[dict[str, str]] = field(default_factory=list)
+    branches: list[StageConfig] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], default_name: str = "Stage") -> StageConfig:
         if not isinstance(data, dict):
             raise ValueError(f"Expected mapping for stage config, got {type(data).__name__}")
+
+        stage_name = str(data.get("name") or default_name)
+
+        raw_branches = data.get("branches") or []
+        if not isinstance(raw_branches, list):
+            raise ValueError("'branches' must be a list of stage mappings")
+        branches: list[StageConfig] = [
+            cls.from_dict(entry, default_name=f"{stage_name} #{idx + 1}")
+            for idx, entry in enumerate(raw_branches)
+        ]
+
         provider = str(data.get("provider", "")).strip()
         model = str(data.get("model", "")).strip()
+        if branches:
+            if not provider:
+                provider = branches[0].provider
+            if not model:
+                model = branches[0].model
         if not provider or not model:
             raise ValueError("StageConfig requires non-empty 'provider' and 'model' fields")
 
@@ -158,16 +177,38 @@ class StageConfig:
                 raise ValueError("Each item in 'fallback_providers' must be a mapping")
             fallbacks.append({str(k): str(v) for k, v in entry.items() if v is not None})
 
+        default_mode = branches[0].mode if branches else "exec"
+        default_sandbox = branches[0].sandbox if branches else "workspace-write"
+        default_effort = branches[0].effort if branches else "high"
+
         return cls(
-            name=str(data.get("name") or default_name),
+            name=stage_name,
             provider=provider,
             model=model,
-            effort=str(data.get("effort", "high")),
-            mode=str(data.get("mode", "exec")),
-            sandbox=str(data.get("sandbox", "workspace-write")),
+            effort=str(data.get("effort") or default_effort),
+            mode=str(data.get("mode") or default_mode),
+            sandbox=str(data.get("sandbox") or default_sandbox),
             extra_settings=dict(extra_settings),
             fallback_providers=fallbacks,
+            branches=branches,
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "name": self.name,
+            "provider": self.provider,
+            "model": self.model,
+            "effort": self.effort,
+            "mode": self.mode,
+            "sandbox": self.sandbox,
+        }
+        if self.extra_settings:
+            out["extra_settings"] = dict(self.extra_settings)
+        if self.fallback_providers:
+            out["fallback_providers"] = [dict(fb) for fb in self.fallback_providers]
+        if self.branches:
+            out["branches"] = [branch.to_dict() for branch in self.branches]
+        return out
 
 
 @dataclass
@@ -191,6 +232,7 @@ class HarnessConfig:
     cli_commands: dict[str, str] = field(default_factory=_default_cli_commands)
     pipelines: dict[str, list[StageConfig]] = field(default_factory=_default_pipelines)
     single_models: dict[str, StageConfig] = field(default_factory=_default_single_models)
+    config_path: Path | None = None
 
     @property
     def accounts_state_path(self) -> Path:
@@ -202,6 +244,27 @@ class HarnessConfig:
 
     def cli_command_for(self, provider: str) -> str:
         return self.cli_commands.get(provider, provider)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize non-secret configuration for REST APIs and the Flowchart Studio UI."""
+        return {
+            "workspace_dir": str(self.workspace_dir),
+            "worktree_isolation": self.worktree_isolation,
+            "stall_timeout_s": self.stall_timeout_s,
+            "turn_timeout_s": self.turn_timeout_s,
+            "allow_reserve_accounts": self.allow_reserve_accounts,
+            "quota_cooldown_s": self.quota_cooldown_s,
+            "forbidden_prefixes": list(self.forbidden_prefixes),
+            "test_commands": list(self.test_commands),
+            "pipelines": {
+                name: [stage.to_dict() for stage in stages]
+                for name, stages in self.pipelines.items()
+            },
+            "single_models": {
+                model_id: stage.to_dict()
+                for model_id, stage in self.single_models.items()
+            },
+        }
 
 
 def _parse_bool(value: Any) -> bool:
@@ -367,6 +430,7 @@ def load_config(path: Path | str | None = None) -> HarnessConfig:
             resolved_path = Path(env_path).expanduser()
 
     if resolved_path is not None:
+        cfg.config_path = resolved_path
         if not resolved_path.is_file():
             raise FileNotFoundError(f"Config file not found: {resolved_path}")
         raw_data = _parse_config_file(resolved_path)
@@ -374,3 +438,85 @@ def load_config(path: Path | str | None = None) -> HarnessConfig:
 
     _apply_env_overrides(cfg)
     return cfg
+
+
+def save_config(cfg: HarnessConfig, path: Path | None = None) -> Path | None:
+    """Persist pipeline/model edits cleanly to YAML or JSON, handling Docker bind-mount EBUSY."""
+    target = Path(path).expanduser() if path is not None else cfg.config_path
+    if target is None:
+        return None
+
+    doc: dict[str, Any] = {}
+    if target.is_file():
+        try:
+            doc = _parse_config_file(target)
+        except Exception:
+            doc = {}
+
+    if not doc:
+        doc = {
+            "host": cfg.host,
+            "port": cfg.port,
+            "workspace_dir": str(cfg.workspace_dir),
+            "state_dir": str(cfg.state_dir),
+            "worktree_isolation": cfg.worktree_isolation,
+            "stall_timeout_s": cfg.stall_timeout_s,
+            "turn_timeout_s": cfg.turn_timeout_s,
+            "allow_reserve_accounts": cfg.allow_reserve_accounts,
+            "quota_cooldown_s": cfg.quota_cooldown_s,
+            "cli_commands": dict(cfg.cli_commands),
+        }
+
+    doc["forbidden_prefixes"] = list(cfg.forbidden_prefixes)
+    doc["test_commands"] = list(cfg.test_commands)
+    doc["pipelines"] = {
+        name: [stage.to_dict() for stage in stages]
+        for name, stages in cfg.pipelines.items()
+    }
+    doc["single_models"] = {
+        model_id: stage.to_dict()
+        for model_id, stage in cfg.single_models.items()
+    }
+
+    if target.suffix.lower() == ".json":
+        serialized = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+    else:
+        serialized = ""
+        try:
+            import yaml  # type: ignore[import-not-found]
+
+            serialized = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+        except ImportError:
+            serialized = json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        os.replace(tmp_name, target)
+    except OSError as exc:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        if exc.errno in (errno.EBUSY, errno.EXDEV, errno.EPERM, errno.EACCES):
+            # Single-file Docker bind mounts raise EBUSY on os.replace; update in-place.
+            target.write_text(serialized, encoding="utf-8")
+        else:
+            raise
+    except Exception:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+    return target

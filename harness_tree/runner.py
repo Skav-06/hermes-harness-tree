@@ -53,7 +53,12 @@ def build_cli_command(
     if provider == "codex":
         if resume_id:
             return [cli_bin, "exec", "resume", resume_id, "--json", prompt]
-        cmd = [cli_bin, "exec", "--json", "--model", stage.model]
+        codex_aliases = {
+            "gpt-astra-6.3": "gpt-6.3-astra",
+            "astra-6.3": "gpt-6.3-astra",
+        }
+        codex_model = codex_aliases.get((stage.model or "").strip().lower(), stage.model)
+        cmd = [cli_bin, "exec", "--json", "--model", codex_model]
         if stage.effort:
             cmd.extend(["-c", f'model_reasoning_effort="{stage.effort}"'])
         if stage.sandbox:

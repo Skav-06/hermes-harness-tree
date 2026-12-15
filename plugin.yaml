@@ -23,6 +23,7 @@ optional_env:
   - HARNESS_TREE_API_KEY
 provides_tools:
   - harness_accounts
+  - harness_tree_config
 config_schema:
   base_url:
     type: string

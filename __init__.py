@@ -23,6 +23,8 @@ DEFAULT_MODEL = "harness-tree"
 DEFAULT_AUX_MODEL = "agy-neon-xhigh"
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "harness-tree",
+    "javy-parallel-tree",
+    "javy-deep-tree",
     "codex-plan",
     "codex-exec",
     "agy-neon-xhigh",
@@ -362,6 +364,133 @@ def harness_accounts_handler(
     return json.dumps(parsed)
 
 
+HARNESS_TREE_CONFIG_SCHEMA: dict[str, Any] = {
+    "name": "harness_tree_config",
+    "description": (
+        "Inspect or live-update Agent Tree pipelines (stages, providers, models, efforts, "
+        "fallbacks, and parallel branches) on the Harness Tree server."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["get", "upsert_pipeline", "delete_pipeline"],
+                "description": "Use 'get' to read current trees, 'upsert_pipeline' to save/create a tree, or 'delete_pipeline' to remove one.",
+            },
+            "pipeline_id": {
+                "type": "string",
+                "description": "Pipeline preset name (e.g. 'harness-tree', 'javy-parallel-tree', 'javy-deep-tree').",
+            },
+            "stages": {
+                "type": "array",
+                "description": (
+                    "Ordered list of stage objects ({name, provider, model, effort, mode, sandbox, "
+                    "fallback_providers?, branches?}) required when action='upsert_pipeline'."
+                ),
+                "items": {"type": "object"},
+            },
+        },
+        "required": ["action"],
+    },
+}
+
+
+def harness_tree_config_handler(
+    args: dict[str, Any] | None = None, **kwargs: Any
+) -> str:
+    """Call ``GET /v1/tree`` or ``POST /v1/tree`` to view or hot-reload Agent Tree pipelines."""
+    params: dict[str, Any] = {}
+    if isinstance(args, dict):
+        params.update(args)
+    params.update(kwargs)
+
+    action = str(params.get("action") or "get").strip().lower()
+    pipeline_id = str(params.get("pipeline_id") or "").strip()
+    stages = params.get("stages")
+
+    settings = _resolve_settings()
+    headers = _auth_headers(settings["api_key_env"])
+    url = _v1_endpoint(settings["base_url"], "tree")
+
+    if action == "get":
+        req = urllib.request.Request(url, headers=headers, method="GET")
+    elif action == "upsert_pipeline":
+        if not pipeline_id or not isinstance(stages, list) or not stages:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "'pipeline_id' and non-empty 'stages' list are required for action='upsert_pipeline'.",
+                }
+            )
+        payload = json.dumps(
+            {"action": "upsert_pipeline", "pipeline_id": pipeline_id, "stages": stages}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+    elif action == "delete_pipeline":
+        if not pipeline_id:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "'pipeline_id' is required for action='delete_pipeline'.",
+                }
+            )
+        payload = json.dumps(
+            {"action": "delete_pipeline", "pipeline_id": pipeline_id}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={**headers, "Content-Type": "application/json"},
+            method="POST",
+        )
+    else:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"Unsupported action {action!r}; expected 'get', 'upsert_pipeline', or 'delete_pipeline'.",
+            }
+        )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return json.dumps(
+            {
+                "ok": False,
+                "status": exc.code,
+                "error": err_body or str(exc.reason),
+            }
+        )
+    except urllib.error.URLError as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"Unable to reach Harness Tree server at {url}: {exc.reason}",
+            }
+        )
+    except Exception as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+
+    try:
+        parsed = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return json.dumps({"ok": True, "raw": raw_body})
+
+    return json.dumps(parsed)
+
+
 def _profile_uses_harness_provider() -> bool:
     """Return True if ``$HERMES_HOME/config.yaml`` explicitly selects harness-tree as model provider."""
     config_path = _hermes_config_path()
@@ -440,7 +569,7 @@ def _is_active_in_current_profile() -> bool:
 
 
 def register(ctx: Any) -> None:
-    """Hermes plugin hook: register the lightweight ``harness_accounts`` tool."""
+    """Hermes plugin hook: register ``harness_accounts`` and ``harness_tree_config`` tools."""
     if ctx is None or not callable(getattr(ctx, "register_tool", None)):
         return
     if not _is_active_in_current_profile():
@@ -451,6 +580,13 @@ def register(ctx: Any) -> None:
         schema=HARNESS_ACCOUNTS_SCHEMA,
         handler=harness_accounts_handler,
         description=HARNESS_ACCOUNTS_SCHEMA["description"],
+    )
+    ctx.register_tool(
+        name="harness_tree_config",
+        toolset="harness-tree",
+        schema=HARNESS_TREE_CONFIG_SCHEMA,
+        handler=harness_tree_config_handler,
+        description=HARNESS_TREE_CONFIG_SCHEMA["description"],
     )
 
 
@@ -471,9 +607,11 @@ __all__ = [
     "DEFAULT_FALLBACK_MODELS",
     "DEFAULT_MODEL",
     "HARNESS_ACCOUNTS_SCHEMA",
+    "HARNESS_TREE_CONFIG_SCHEMA",
     "HarnessTreeProviderProfile",
     "PROVIDER_PROFILE",
     "build_profile",
     "harness_accounts_handler",
+    "harness_tree_config_handler",
     "register",
 ]

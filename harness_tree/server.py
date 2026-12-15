@@ -17,8 +17,9 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .accounts import AccountPool, AccountSlot
-from .config import HarnessConfig
+from .config import HarnessConfig, StageConfig, save_config
 from .pipeline import HarnessOrchestrator, _normalize_usage
+from .studio import render_studio_html
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,7 @@ class HarnessHTTPServer(ThreadingHTTPServer):
         self.cfg = cfg
         self.pool = pool
         self.orchestrator = orchestrator
+        self._config_lock = threading.RLock()
         super().__init__(server_address, handler_cls)
 
 
@@ -135,6 +137,14 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, status: int, raw: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -219,6 +229,10 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
+        if path in {"/", "/studio"}:
+            self._send_html(HTTPStatus.OK, render_studio_html())
+            return
+
         if path == "/health":
             self._send_json(
                 HTTPStatus.OK,
@@ -231,6 +245,22 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
 
         if not self._check_auth():
+            return
+
+        if path == "/v1/tree":
+            with self.server._config_lock:
+                payload = self.server.cfg.to_public_dict()
+                models = self.server.orchestrator.list_models()
+            slots = self.server.pool.list_slots()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    **payload,
+                    "accounts": [slot_to_dict(s, redact_secrets=True) for s in slots],
+                    "models": models,
+                },
+            )
             return
 
         if path == "/v1/models":
@@ -265,6 +295,10 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
+        if path == "/v1/tree":
+            self._handle_tree_update()
+            return
+
         if path == "/v1/chat/completions":
             self._handle_chat_completions()
             return
@@ -286,6 +320,111 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
 
         self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", code="not_found")
+
+    def _handle_tree_update(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+
+        action = str(body.get("action") or "").strip().lower()
+
+        try:
+            with self.server._config_lock:
+                new_pipelines: dict[str, list[StageConfig]] = {
+                    k: list(v) for k, v in self.server.cfg.pipelines.items()
+                }
+                new_singles: dict[str, StageConfig] = dict(self.server.cfg.single_models)
+
+                if action == "upsert_pipeline":
+                    pid = str(body.get("pipeline_id") or "").strip()
+                    raw_stages = body.get("stages")
+                    if not pid:
+                        raise ValueError("Field 'pipeline_id' is required for action='upsert_pipeline'.")
+                    if not isinstance(raw_stages, list) or not raw_stages:
+                        raise ValueError("Field 'stages' must be a non-empty list of stage objects.")
+                    new_pipelines[pid] = [
+                        StageConfig.from_dict(st, default_name=f"Stage {idx + 1}")
+                        for idx, st in enumerate(raw_stages)
+                    ]
+                elif action == "delete_pipeline":
+                    pid = str(body.get("pipeline_id") or "").strip()
+                    if not pid or pid not in new_pipelines:
+                        raise ValueError(f"Pipeline '{pid}' not found.")
+                    if len(new_pipelines) <= 1:
+                        raise ValueError("Cannot delete the last remaining pipeline.")
+                    del new_pipelines[pid]
+                else:
+                    if "pipelines" not in body and "single_models" not in body:
+                        raise ValueError(
+                            "Expected 'pipelines', 'single_models', or 'action' ('upsert_pipeline'/'delete_pipeline')."
+                        )
+                    if "pipelines" in body:
+                        raw_pipes = body["pipelines"]
+                        if not isinstance(raw_pipes, dict) or not raw_pipes:
+                            raise ValueError("'pipelines' must be a non-empty mapping of pipeline_id -> stages.")
+                        parsed_pipes: dict[str, list[StageConfig]] = {}
+                        for pid, raw_stages in raw_pipes.items():
+                            pid_str = str(pid).strip()
+                            if not pid_str:
+                                raise ValueError("Pipeline ID cannot be empty.")
+                            if not isinstance(raw_stages, list) or not raw_stages:
+                                raise ValueError(f"Pipeline '{pid_str}' must have at least one stage.")
+                            parsed_pipes[pid_str] = [
+                                StageConfig.from_dict(st, default_name=f"Stage {idx + 1}")
+                                for idx, st in enumerate(raw_stages)
+                            ]
+                        new_pipelines = parsed_pipes
+
+                    if "single_models" in body and body["single_models"] is not None:
+                        raw_singles = body["single_models"]
+                        if not isinstance(raw_singles, dict):
+                            raise ValueError("'single_models' must be a mapping of model_id -> stage.")
+                        parsed_singles: dict[str, StageConfig] = {}
+                        for mid, raw_st in raw_singles.items():
+                            mid_str = str(mid).strip()
+                            if not mid_str:
+                                raise ValueError("Model ID cannot be empty.")
+                            parsed_singles[mid_str] = StageConfig.from_dict(raw_st, default_name=mid_str)
+                        new_singles = parsed_singles
+
+                if "test_commands" in body and body["test_commands"] is not None:
+                    if not isinstance(body["test_commands"], list):
+                        raise ValueError("'test_commands' must be a list of strings.")
+                    self.server.cfg.test_commands = [
+                        str(c) for c in body["test_commands"] if str(c).strip()
+                    ]
+                if "forbidden_prefixes" in body and body["forbidden_prefixes"] is not None:
+                    if not isinstance(body["forbidden_prefixes"], list):
+                        raise ValueError("'forbidden_prefixes' must be a list of strings.")
+                    self.server.cfg.forbidden_prefixes = [
+                        str(p) for p in body["forbidden_prefixes"] if str(p).strip()
+                    ]
+
+                self.server.cfg.pipelines = new_pipelines
+                self.server.cfg.single_models = new_singles
+                saved_path = save_config(self.server.cfg)
+                payload = self.server.cfg.to_public_dict()
+                models = self.server.orchestrator.list_models()
+        except ValueError as exc:
+            self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+            return
+        except OSError as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                f"Failed to persist config: {exc}",
+                error_type="server_error",
+            )
+            return
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "saved_to": str(saved_path) if saved_path else None,
+                **payload,
+                "models": models,
+            },
+        )
 
     def _handle_accounts_switch(self) -> None:
         body = self._read_json_body()

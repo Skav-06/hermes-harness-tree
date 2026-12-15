@@ -56,8 +56,8 @@ pipelines:
   harness-tree:
     - name: "Planner"
       provider: "codex"
-      model: "gpt-astra-6.3"
-      effort: "high"
+      model: "gpt-6.3-astra"
+      effort: "xhigh"
       mode: "plan"
       sandbox: "read-only"
       fallback_providers:
@@ -93,14 +93,14 @@ single_models:
   codex-plan:
     name: "Codex Plan"
     provider: "codex"
-    model: "gpt-astra-6.3"
-    effort: "high"
+    model: "gpt-6.3-astra"
+    effort: "xhigh"
     mode: "plan"
     sandbox: "read-only"
   codex-exec:
     name: "Codex Exec"
     provider: "codex"
-    model: "gpt-astra-6.3"
+    model: "gpt-6.3-astra"
     effort: "high"
     mode: "exec"
     sandbox: "workspace-write"

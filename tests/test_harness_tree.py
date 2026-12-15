@@ -26,7 +26,7 @@ from harness_tree.projectors import (  # noqa: E402
     is_quota_or_rate_error,
     make_projector,
 )
-from harness_tree.runner import enforce_forbidden_paths  # noqa: E402
+from harness_tree.runner import build_cli_command, enforce_forbidden_paths  # noqa: E402
 from harness_tree.server import create_server  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -295,6 +295,7 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         state_dir=td_p / "state",
         cli_commands={"codex": str(fake_codex), "agy": str(fake_agy), "claude": str(fake_claude)},
         test_commands=["python3 -m py_compile app.py"],
+        config_path=td_p / "config.yaml",
     )
     pool = AccountPool(cfg.state_dir / "accounts.json", auth_root=cfg.state_dir / "auth")
     pool.add_slot("codex", "codex-1", priority=10)
@@ -417,6 +418,115 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
             check("harness_accounts plugin tool lists slots over live HTTP",
                   "agy-1" in json.dumps(tool_res) and "agy-2" in json.dumps(tool_res),
                   str(tool_res))
+
+            # Codex alias normalization check
+            codex_cmd = build_cli_command(
+                cfg,
+                StageConfig(name="Plan", provider="codex", model="gpt-astra-6.3", effort="xhigh", mode="plan", sandbox="read-only"),
+                "plan prompt",
+            )
+            check(
+                "build_cli_command normalizes gpt-astra-6.3 alias to gpt-6.3-astra",
+                "gpt-6.3-astra" in codex_cmd and 'model_reasoning_effort="xhigh"' in codex_cmd,
+                str(codex_cmd),
+            )
+
+            # GET /studio returns Flowchart UI HTML without leaking api_key
+            studio_html = urllib.request.urlopen(f"{base}/studio", timeout=10).read().decode("utf-8")
+            check(
+                "GET /studio serves interactive Flowchart Studio HTML without leaking API key",
+                "JAVY Agent Tree" in studio_html
+                and "<svg" in studio_html
+                and "test-bearer-token" not in studio_html,
+                f"len={len(studio_html)}",
+            )
+
+            # GET /v1/tree and POST /v1/tree + harness_tree_config chat tool + parallel branches
+            tree_get_raw = registered_tools["harness_tree_config"](action="get")
+            tree_get = json.loads(tree_get_raw)
+            check(
+                "harness_tree_config(get) reads pipelines and never leaks api_key",
+                tree_get.get("ok") is True
+                and "harness-tree" in (tree_get.get("pipelines") or {})
+                and "test-bearer-token" not in tree_get_raw,
+                tree_get_raw[:200],
+            )
+
+            parallel_stages = [
+                {
+                    "name": "Dual Planners",
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "effort": "xhigh",
+                    "mode": "plan",
+                    "sandbox": "read-only",
+                    "branches": [
+                        {
+                            "name": "Branch Alpha",
+                            "provider": "codex",
+                            "model": "gpt-6.3-astra",
+                            "effort": "xhigh",
+                            "mode": "plan",
+                            "sandbox": "read-only",
+                        },
+                        {
+                            "name": "Branch Beta",
+                            "provider": "codex",
+                            "model": "gpt-6.3-astra",
+                            "effort": "high",
+                            "mode": "plan",
+                            "sandbox": "read-only",
+                        },
+                    ],
+                },
+                {
+                    "name": "Reviewer",
+                    "provider": "claude",
+                    "model": "opus",
+                    "effort": "max",
+                    "mode": "review",
+                    "sandbox": "workspace-write",
+                },
+            ]
+            upsert_raw = registered_tools["harness_tree_config"](
+                action="upsert_pipeline",
+                pipeline_id="parallel-demo",
+                stages=parallel_stages,
+            )
+            upsert_obj = json.loads(upsert_raw)
+            saved_disk = (td_p / "config.yaml").read_text(encoding="utf-8") if (td_p / "config.yaml").is_file() else ""
+            check(
+                "harness_tree_config(upsert_pipeline) hot-reloads and persists config without secrets",
+                upsert_obj.get("ok") is True
+                and "parallel-demo" in (upsert_obj.get("pipelines") or {})
+                and "parallel-demo" in saved_disk
+                and "test-bearer-token" not in saved_disk,
+                upsert_raw[:200],
+            )
+
+            # Execute the parallel-demo 2-branch fan-out pipeline end-to-end
+            req_par = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "parallel-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-par-1",
+                    "messages": [{"role": "user", "content": "Review parallel architecture"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            par_resp = json.loads(urllib.request.urlopen(req_par, timeout=30).read())
+            par_msg = par_resp["choices"][0]["message"]
+            par_reason = par_msg.get("reasoning_content") or ""
+            par_content = par_msg.get("content") or ""
+            check(
+                "parallel fan-out stage executes both branches concurrently and feeds Reviewer",
+                "2 parallel branches" in par_reason
+                and "[Branch Alpha]" in par_reason
+                and "[Branch Beta]" in par_reason
+                and "verified" in par_content.lower(),
+                f"reason={par_reason[:220]!r} content={par_content[:120]!r}",
+            )
         finally:
             os.environ.pop("HARNESS_TREE_BASE_URL", None)
             os.environ.pop("HARNESS_TREE_API_KEY", None)
