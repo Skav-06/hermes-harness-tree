@@ -67,23 +67,31 @@ def build_cli_command(
         return cmd
 
     if provider == "agy":
+        raw_model = (stage.model or "").strip()
+        m_low = raw_model.lower()
+        if m_low in {"gemini-4-carbon", "carbon"}:
+            eff_low = (stage.effort or "").strip().lower()
+            carbon_eff = eff_low if eff_low in {"low", "medium", "high"} else "medium"
+            agy_model = f"gemini-4-carbon-{carbon_eff}"
+        else:
+            agy_model = raw_model
+        m_norm = agy_model.lower()
         cmd = [
             cli_bin,
             "-p",
             prompt,
             "--model",
-            stage.model,
+            agy_model,
         ]
-        m_low = (stage.model or "").strip().lower()
-        has_effort_suffix = m_low.endswith(("-none", "-low", "-medium", "-high", "-xhigh", "-max"))
-        if stage.effort and not has_effort_suffix and m_low != "gemini-pro-orchestrator":
+        has_effort_suffix = m_norm.endswith(("-none", "-low", "-medium", "-high", "-xhigh", "-max"))
+        if stage.effort and not has_effort_suffix and m_norm != "gemini-pro-orchestrator":
             cmd.extend(["--effort", stage.effort])
         cmd.extend([
             "--output-format",
             "stream-json",
             "--dangerously-skip-permissions",
         ])
-        if stage.mode == "plan":
+        if stage.mode in {"plan", "gate"}:
             cmd.extend(["--mode", "plan"])
         if stage.extra_settings:
             cmd.extend(["--settings", json.dumps(stage.extra_settings, separators=(",", ":"))])
@@ -106,7 +114,7 @@ def build_cli_command(
             "--include-partial-messages",
             "--forward-subagent-text",
         ]
-        if stage.mode == "plan":
+        if stage.mode in {"plan", "gate"}:
             cmd.extend(["--permission-mode", "plan"])
         else:
             cmd.extend(["--permission-mode", "bypassPermissions", "--permission-prompts", "none"])

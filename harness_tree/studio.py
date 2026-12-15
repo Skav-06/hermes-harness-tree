@@ -158,6 +158,7 @@ STUDIO_HTML = """<!doctype html>
   .badge.plan { background: #16263a; color: #7dd3fc; }
   .badge.exec { background: #182b24; color: #6ee7b7; }
   .badge.review { background: #331f16; color: #fdba74; }
+  .badge.gate { background: #261b3d; color: #c4b5fd; }
   .node-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .pill {
     font-family: var(--mono); font-size: 11px; padding: 2px 6px; border-radius: 5px;
@@ -284,12 +285,12 @@ STUDIO_HTML = """<!doctype html>
 (() => {
   const MODEL_PRESETS = {
     codex: ["gpt-6.3-astra"],
-    agy: ["gemini-4-neon-xhigh", "gemini-pro-orchestrator"],
-    claude: ["opus", "fable", "sonnet"],
+    agy: ["gemini-4-carbon-medium", "gemini-4-neon-xhigh", "gemini-4-carbon-high", "gemini-pro-orchestrator"],
+    claude: ["opus", "sonnet"],
   };
   const PROVIDERS = ["codex", "agy", "claude"];
   const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-  const MODES = ["plan", "exec", "review"];
+  const MODES = ["gate", "plan", "exec", "review"];
 
   let state = {
     pipelines: {},
@@ -901,7 +902,7 @@ STUDIO_HTML = """<!doctype html>
       b.textContent = m;
       b.onclick = () => {
         obj.mode = m;
-        obj.sandbox = m === "plan" ? "read-only" : "workspace-write";
+        obj.sandbox = (m === "plan" || m === "gate") ? "read-only" : "workspace-write";
         markDirty(true);
         render();
       };

@@ -97,6 +97,15 @@ def _default_single_models() -> dict[str, StageConfig]:
             sandbox="workspace-write",
             extra_settings={"useG1Credits": False},
         ),
+        "agy-carbon-medium": StageConfig(
+            name="Antigravity Carbon Medium (Q&A)",
+            provider="agy",
+            model="gemini-4-carbon-medium",
+            effort="medium",
+            mode="plan",
+            sandbox="read-only",
+            extra_settings={"useG1Credits": False},
+        ),
         "agy-carbon-high": StageConfig(
             name="Antigravity Carbon High",
             provider="agy",
@@ -133,7 +142,7 @@ class StageConfig:
     provider: str
     model: str
     effort: str = "high"
-    mode: str = "exec"  # "plan" | "exec" | "review"
+    mode: str = "exec"  # "gate" | "plan" | "exec" | "review"
     sandbox: str = "workspace-write"
     extra_settings: dict[str, Any] = field(default_factory=dict)
     fallback_providers: list[dict[str, str]] = field(default_factory=list)
@@ -178,7 +187,13 @@ class StageConfig:
             fallbacks.append({str(k): str(v) for k, v in entry.items() if v is not None})
 
         default_mode = branches[0].mode if branches else "exec"
-        default_sandbox = branches[0].sandbox if branches else "workspace-write"
+        effective_mode = str(data.get("mode") or default_mode)
+        if branches:
+            default_sandbox = branches[0].sandbox
+        elif effective_mode in {"plan", "gate"}:
+            default_sandbox = "read-only"
+        else:
+            default_sandbox = "workspace-write"
         default_effort = branches[0].effort if branches else "high"
 
         return cls(
@@ -186,7 +201,7 @@ class StageConfig:
             provider=provider,
             model=model,
             effort=str(data.get("effort") or default_effort),
-            mode=str(data.get("mode") or default_mode),
+            mode=effective_mode,
             sandbox=str(data.get("sandbox") or default_sandbox),
             extra_settings=dict(extra_settings),
             fallback_providers=fallbacks,

@@ -241,7 +241,8 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         "import json, sys\n"
         "prompt = sys.argv[-1]\n"
         "print(json.dumps({'type': 'thread.started', 'thread_id': 'codex-t1'}), flush=True)\n"
-        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning', 'text': 'Inspecting app.py'}}), flush=True)\n"
+        "reason = 'Inspecting app.py' + (' [HAS_QA_CONTEXT]' if 'Carbon Q&A:' in prompt else '')\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning', 'text': reason}}), flush=True)\n"
         "if 'ASK_ME' in prompt:\n"
         "    msg = '[QUESTION_FOR_USER] Which output format do you prefer?'\n"
         "else:\n"
@@ -262,6 +263,18 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         "if home.endswith('agy-1'):\n"
         "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': '429 RESOURCE_EXHAUSTED quota limit'}}), flush=True)\n"
         "    sys.exit(1)\n"
+        "is_plan_mode = ('--mode' in sys.argv and 'plan' in sys.argv)\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else ''\n"
+        "if is_plan_mode:\n"
+        "    if ('Upgrade app.py' in prompt) and ('NEVER output' not in prompt):\n"
+        "        out_txt = '[FORWARD_TO_TREE]'\n"
+        "    else:\n"
+        "        out_txt = 'Carbon Q&A: app.py currently prints v2.'\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': 'agy-gate-1'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thought', 'thought_delta': 'Carbon gate check'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': out_txt}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'agy-gate-1', 'usage': {'input_tokens': 30, 'output_tokens': 12}}}), flush=True)\n"
+        "    sys.exit(0)\n"
         "Path('app.py').write_text(\"print('v2')\\n\", encoding='utf-8')\n"
         "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'agy-c2'}}), flush=True)\n"
         "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thought', 'thought_delta': 'Spawning Neon worker'}}), flush=True)\n"
@@ -526,6 +539,162 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
                 and "[Branch Beta]" in par_reason
                 and "verified" in par_content.lower(),
                 f"reason={par_reason[:220]!r} content={par_content[:120]!r}",
+            )
+
+            # Carbon medium gate CLI normalization + read-only --mode plan check
+            gate_cmd_explicit = build_cli_command(
+                cfg,
+                StageConfig(
+                    name="Front-Door Q&A",
+                    provider="agy",
+                    model="gemini-4-carbon-medium",
+                    effort="medium",
+                    mode="gate",
+                    sandbox="read-only",
+                    extra_settings={"useG1Credits": False},
+                ),
+                "gate prompt",
+            )
+            gate_cmd_norm = build_cli_command(
+                cfg,
+                StageConfig(
+                    name="Front-Door Q&A",
+                    provider="agy",
+                    model="gemini-4-carbon",
+                    effort="medium",
+                    mode="gate",
+                    sandbox="read-only",
+                ),
+                "gate prompt",
+            )
+            check(
+                "build_cli_command normalizes gemini-4-carbon -> gemini-4-carbon-medium and enforces read-only --mode plan for gate",
+                "gemini-4-carbon-medium" in gate_cmd_explicit
+                and "--mode" in gate_cmd_explicit
+                and "plan" in gate_cmd_explicit
+                and "gemini-4-carbon-medium" in gate_cmd_norm
+                and "--effort" not in gate_cmd_norm,
+                f"explicit={gate_cmd_explicit} norm={gate_cmd_norm}",
+            )
+
+            # Gated 4-stage pipeline: Q&A stops at Carbon Gate; coding task forwards to Planner->Executor->Reviewer
+            gated_stages = [
+                {
+                    "name": "Front-Door Q&A",
+                    "provider": "agy",
+                    "model": "gemini-4-carbon-medium",
+                    "effort": "medium",
+                    "mode": "gate",
+                    "sandbox": "read-only",
+                    "extra_settings": {"useG1Credits": False},
+                },
+                {
+                    "name": "Planner",
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "effort": "xhigh",
+                    "mode": "plan",
+                    "sandbox": "read-only",
+                },
+                {
+                    "name": "Executor",
+                    "provider": "agy",
+                    "model": "gemini-4-neon-xhigh",
+                    "effort": "xhigh",
+                    "mode": "exec",
+                    "sandbox": "workspace-write",
+                },
+                {
+                    "name": "Reviewer",
+                    "provider": "claude",
+                    "model": "opus",
+                    "effort": "max",
+                    "mode": "review",
+                    "sandbox": "workspace-write",
+                },
+            ]
+            registered_tools["harness_tree_config"](
+                action="upsert_pipeline",
+                pipeline_id="gated-demo",
+                stages=gated_stages,
+            )
+
+            # 1) Pure question stops at Carbon medium gate (0 Codex/Claude turns, app.py untouched)
+            (ws / "app.py").write_text("print('v1-untouched')\n", encoding="utf-8")
+            req_qa = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-gate-1",
+                    "messages": [{"role": "user", "content": "Remind me how app.py works"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            qa_resp = json.loads(urllib.request.urlopen(req_qa, timeout=20).read())
+            qa_msg = qa_resp["choices"][0]["message"]
+            check(
+                "mode='gate' answers Q&A directly via Carbon medium without waking Planner/Executor/Reviewer",
+                "Carbon Q&A:" in (qa_msg.get("content") or "")
+                and "Inspecting app.py" not in (qa_msg.get("reasoning_content") or "")
+                and "Spawning Neon worker" not in (qa_msg.get("reasoning_content") or "")
+                and (ws / "app.py").read_text(encoding="utf-8") == "print('v1-untouched')\n",
+                str(qa_msg)[:240],
+            )
+
+            # 2) Follow-up coding task forwards verbatim + prior Q&A context into Planner -> Executor -> Reviewer
+            req_fw = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-gate-1",
+                    "messages": [
+                        {"role": "user", "content": "Remind me how app.py works"},
+                        {"role": "assistant", "content": "Carbon Q&A: app.py currently prints v2."},
+                        {"role": "user", "content": "Upgrade app.py now"},
+                    ],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            fw_resp = json.loads(urllib.request.urlopen(req_fw, timeout=30).read())
+            fw_msg = fw_resp["choices"][0]["message"]
+            fw_reason = fw_msg.get("reasoning_content") or ""
+            fw_content = fw_msg.get("content") or ""
+            sess_data = json.loads((cfg.state_dir / "sessions.json").read_text(encoding="utf-8"))
+            gate_sess_rec = sess_data.get("hermes-gate-1") or {}
+            check(
+                "mode='gate' forwards dev prompt without leaking marker, keeps agy:gate separate from agy, and passes Q&A context to Planner",
+                "[FORWARD_TO_TREE]" not in fw_content
+                and "Verified v2 cleanly" in fw_content
+                and "HAS_QA_CONTEXT" in fw_reason
+                and "Spawning Neon worker" in fw_reason
+                and gate_sess_rec.get("agy:gate") == "agy-gate-1"
+                and gate_sess_rec.get("agy") == "agy-c2"
+                and (ws / "app.py").read_text(encoding="utf-8") == "print('v2')\n",
+                f"content={fw_content!r} sess={gate_sess_rec}",
+            )
+
+            # 3) !code prefix bypasses gate in 0ms
+            req_bypass = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-gate-bypass",
+                    "messages": [{"role": "user", "content": "!code Upgrade app.py directly"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            bp_resp = json.loads(urllib.request.urlopen(req_bypass, timeout=30).read())
+            bp_msg = bp_resp["choices"][0]["message"]
+            bp_reason = bp_msg.get("reasoning_content") or ""
+            check(
+                "!code prefix skips Front-Door Q&A gate in 0ms straight to Planner",
+                "Prefix bypass" in bp_reason
+                and "Carbon gate check" not in bp_reason
+                and "Verified v2 cleanly" in (bp_msg.get("content") or ""),
+                f"reason={bp_reason[:220]!r}",
             )
         finally:
             os.environ.pop("HARNESS_TREE_BASE_URL", None)

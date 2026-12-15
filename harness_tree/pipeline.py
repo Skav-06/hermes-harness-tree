@@ -22,6 +22,7 @@ from .projectors import QuotaLimitError, StreamDelta
 from .runner import StageExecutionError, enforce_forbidden_paths, stream_stage
 
 QUESTION_MARKER = "[QUESTION_FOR_USER]"
+FORWARD_MARKER = "[FORWARD_TO_TREE]"
 _MAX_CONTEXT_MSG_CHARS = 2500
 _MAX_PLAN_INLINE_CHARS = 12000
 _MAX_EXEC_SUMMARY_CHARS = 6000
@@ -190,6 +191,64 @@ def _extract_user_prompt(messages: list[dict[str, Any]], *, include_context: boo
     return "\n\n---\n\n".join(sections)
 
 
+def _strip_prefix_from_content(content: Any, prefix_len: int) -> Any:
+    if isinstance(content, str):
+        return content.lstrip()[prefix_len:].lstrip()
+    if isinstance(content, list):
+        copied = [dict(item) if isinstance(item, dict) else item for item in content]
+        for i, item in enumerate(copied):
+            if isinstance(item, str) and item.strip():
+                copied[i] = item.lstrip()[prefix_len:].lstrip()
+                return copied
+            if isinstance(item, dict):
+                item_type = item.get("type")
+                if item_type in {"text", "input_text", "output_text"} and isinstance(item.get("text"), str) and item["text"].strip():
+                    item["text"] = item["text"].lstrip()[prefix_len:].lstrip()
+                    return copied
+                if isinstance(item.get("content"), str) and item["content"].strip():
+                    item["content"] = item["content"].lstrip()[prefix_len:].lstrip()
+                    return copied
+        return copied
+    return content
+
+
+def _parse_routing_override(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+    """Detect optional leading `!code `/`!tree ` (skip gate) or `? `/`/ask ` (force Q&A)."""
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, dict) and str(msg.get("role", "")).strip().lower() == "user":
+            if _extract_text_content(msg.get("content")).strip():
+                last_user_idx = idx
+    if last_user_idx == -1:
+        return messages, ""
+
+    raw_text = _extract_text_content(messages[last_user_idx].get("content")).lstrip()
+    low = raw_text.lower()
+
+    override = ""
+    prefix_len = 0
+    for pref in ("!code ", "!tree "):
+        if low.startswith(pref):
+            override = "force_tree"
+            prefix_len = len(pref)
+            break
+    if not override:
+        for pref in ("? ", "/ask "):
+            if low.startswith(pref):
+                override = "force_qa"
+                prefix_len = len(pref)
+                break
+
+    if not override:
+        return messages, ""
+
+    copied_msgs = [dict(m) if isinstance(m, dict) else m for m in messages]
+    stripped_content = _strip_prefix_from_content(copied_msgs[last_user_idx].get("content"), prefix_len)
+    if _extract_text_content(stripped_content).strip():
+        copied_msgs[last_user_idx]["content"] = stripped_content
+    return copied_msgs, override
+
+
 def _safe_session_slug(session_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", session_id).strip("._-")
     if not cleaned:
@@ -315,6 +374,38 @@ def _truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n\n...[truncated; see full file on disk]"
+
+
+def _build_gate_prompt(user_prompt: str, *, force_qa: bool = False) -> str:
+    if force_qa:
+        lines = [
+            "You are the Front-Door Q&A & Repo Memory Concierge for software development.",
+            "Operate strictly in READ-ONLY mode. NEVER create, edit, or delete files.",
+            "Inspect the workspace (`CLAUDE.md`, `AGENTS.md`, docs, `git log`, relevant source files) as needed so your answer is grounded in exact repo state.",
+            f"Answer the user directly and concisely. NEVER output `{FORWARD_MARKER}`.",
+            "",
+            "User Request:",
+            user_prompt,
+        ]
+        return "\n".join(lines)
+
+    lines = [
+        "You are Stage 1 (Front-Door Q&A & Memory Gate) of a multi-stage software engineering pipeline.",
+        "Operate strictly in READ-ONLY mode. NEVER create, edit, or delete files.",
+        "",
+        "STEP 1 — INSTANT ROUTING CHECK (decide BEFORE calling any tools):",
+        "Classify the user's latest message into (A) or (B):",
+        "(A) Implementation / coding / bugfix / UI / refactor / config / test / deploy request — including short approvals like 'yes build it', 'apply that fix', or 'do it'.",
+        "(B) Catch-up question, repo/history memory lookup ('how did we build X?', 'what changed?', 'remind me'), status check, or architectural discussion where no file changes are requested yet.",
+        "",
+        "Rules:",
+        f"- If (A): DO NOT read files or run any tools. Immediately output ONLY `{FORWARD_MARKER}` and stop.",
+        f"- If (B): Inspect workspace files, docs (`CLAUDE.md`, `AGENTS.md`), or `git log` read-only as needed for accuracy, then answer the user directly and concisely. Do NOT output `{FORWARD_MARKER}`.",
+        "",
+        "User Request:",
+        user_prompt,
+    ]
+    return "\n".join(lines)
 
 
 def _build_planner_prompt(user_prompt: str, forbidden_prefixes: list[str]) -> str:
@@ -570,7 +661,7 @@ class HarnessOrchestrator:
         if captured_session_id:
             self.sessions.set_provider_session(session_id, stage.provider, captured_session_id)
 
-        if stage.mode != "plan" and self.cfg.forbidden_prefixes:
+        if stage.mode not in {"plan", "gate"} and self.cfg.forbidden_prefixes:
             reverted = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
             if reverted:
                 yield StreamDelta(
@@ -587,7 +678,10 @@ class HarnessOrchestrator:
         exec_summary: str,
         cwd: Path,
         last_reverted_paths: list[str],
+        force_qa: bool = False,
     ) -> str:
+        if cand.mode == "gate":
+            return _build_gate_prompt(user_prompt, force_qa=force_qa)
         if cand.mode == "plan":
             return _build_planner_prompt(
                 user_prompt,
@@ -627,6 +721,7 @@ class HarnessOrchestrator:
         last_reverted_paths: list[str],
         cancel_event: threading.Event | None,
         result_box: dict[str, Any],
+        include_context: bool = False,
     ) -> Iterator[StreamDelta]:
         """Run a stage's branches concurrently and stream tagged live deltas."""
         branches = stage.branches
@@ -645,7 +740,7 @@ class HarnessOrchestrator:
         def _worker(branch_idx: int, branch_stage: StageConfig) -> None:
             branch_cwd = cwd
             temp_wt: Path | None = None
-            needs_write = branch_stage.mode != "plan" and branch_stage.sandbox != "read-only"
+            needs_write = branch_stage.mode not in {"plan", "gate"} and branch_stage.sandbox != "read-only"
             locked_non_git = False
 
             try:
@@ -704,7 +799,7 @@ class HarnessOrchestrator:
 
                     user_prompt = _extract_user_prompt(
                         messages,
-                        include_context=(stage_num == 1),
+                        include_context=include_context,
                     )
                     if not user_prompt:
                         last_err = "Empty prompt in request messages."
@@ -951,6 +1046,9 @@ class HarnessOrchestrator:
             yield StreamDelta(is_error=True, error_text="Pipeline has no configured stages.")
             return
 
+        messages, routing_override = _parse_routing_override(messages)
+        first_non_gate_idx = next((i for i, s in enumerate(stages) if s.mode != "gate"), 0)
+
         total_stages = len(stages)
         total_usage: dict[str, int] = {}
         plan_path: Path | None = None
@@ -964,6 +1062,12 @@ class HarnessOrchestrator:
 
             stage_num = idx + 1
             is_final_stage = idx == total_stages - 1
+
+            if stage.mode == "gate" and routing_override == "force_tree" and not is_final_stage:
+                yield StreamDelta(
+                    reasoning="\n⚡ Prefix bypass → skipping Front-Door Q&A straight to Planner...\n"
+                )
+                continue
 
             if len(stage.branches) > 1:
                 branch_result: dict[str, Any] = {}
@@ -981,6 +1085,7 @@ class HarnessOrchestrator:
                     last_reverted_paths,
                     cancel_event,
                     branch_result,
+                    include_context=(idx == first_non_gate_idx),
                 )
                 if cancel_event is not None and cancel_event.is_set():
                     return
@@ -1068,16 +1173,27 @@ class HarnessOrchestrator:
                     )
                     return
 
-                resume_id = self.sessions.get_provider_session(session_id, cand.provider)
+                session_key = f"{cand.provider}:gate" if cand.mode == "gate" else cand.provider
+                resume_id = self.sessions.get_provider_session(session_id, session_key)
+                include_context = (
+                    (not bool(resume_id))
+                    if cand.mode == "gate"
+                    else (idx == first_non_gate_idx)
+                )
                 user_prompt = _extract_user_prompt(
                     messages,
-                    include_context=(idx == 0 and not bool(resume_id)),
+                    include_context=include_context,
                 )
                 if not user_prompt:
                     yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
                     return
 
-                if cand.mode == "plan":
+                if cand.mode == "gate":
+                    stage_prompt = _build_gate_prompt(
+                        user_prompt,
+                        force_qa=(routing_override == "force_qa"),
+                    )
+                elif cand.mode == "plan":
                     stage_prompt = _build_planner_prompt(
                         user_prompt,
                         self.cfg.forbidden_prefixes,
@@ -1134,7 +1250,7 @@ class HarnessOrchestrator:
                         if delta.content:
                             emitted_meaningful_output = True
                             stage_content_chunks.append(delta.content)
-                            if is_final_stage:
+                            if is_final_stage and cand.mode != "gate":
                                 yield StreamDelta(content=delta.content)
                             else:
                                 yield StreamDelta(reasoning=delta.content)
@@ -1175,10 +1291,24 @@ class HarnessOrchestrator:
                 return
 
             if captured_session_id:
-                self.sessions.set_provider_session(session_id, active_provider, captured_session_id)
+                active_session_key = f"{active_provider}:gate" if stage.mode == "gate" else active_provider
+                self.sessions.set_provider_session(session_id, active_session_key, captured_session_id)
 
             _add_usage(total_usage, stage_usage)
             stage_output = "".join(stage_content_chunks).strip()
+
+            if stage.mode == "gate":
+                if routing_override != "force_qa" and FORWARD_MARKER in stage_output and not is_final_stage:
+                    yield StreamDelta(
+                        reasoning="\n↳ Dev task → forwarding verbatim to Planner...\n"
+                    )
+                    continue
+                clean_output = stage_output.replace(FORWARD_MARKER, "").strip()
+                yield StreamDelta(
+                    content=clean_output,
+                    usage=total_usage or None,
+                )
+                return
 
             if stage.mode == "plan":
                 plan_text = stage_output

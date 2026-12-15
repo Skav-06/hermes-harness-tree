@@ -28,6 +28,7 @@ DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "codex-plan",
     "codex-exec",
     "agy-neon-xhigh",
+    "agy-carbon-medium",
     "agy-carbon-high",
     "claude-opus",
     "claude-fable",
