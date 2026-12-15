@@ -717,11 +717,87 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
                     len(unconfigured_tools) == 0,
                     str(unconfigured_tools),
                 )
+
+            # Pure-UI mode: tools_enabled: false skips outer Hermes tool registration even when provider is active
+            with tempfile.TemporaryDirectory(prefix="hermes_pure_ui_") as pure_ui_home:
+                os.environ["HERMES_HOME"] = pure_ui_home
+                (Path(pure_ui_home) / "config.yaml").write_text(
+                    "model:\n  provider: harness-tree\n  default: harness-tree\n"
+                    "harness_tree:\n  base_url: http://127.0.0.1:8320/v1\n  tools_enabled: false\n",
+                    encoding="utf-8",
+                )
+                pure_ui_tools = {}
+
+                class _PureUICtx:
+                    def register_tool(self, name, **kw):
+                        pure_ui_tools[name] = kw["handler"]
+
+                plug.register(_PureUICtx())
+                check(
+                    "tools_enabled: false prevents outer Hermes tool registration in pure-UI mode",
+                    len(pure_ui_tools) == 0,
+                    str(pure_ui_tools),
+                )
         finally:
             if prev_hermes_home is None:
                 os.environ.pop("HERMES_HOME", None)
             else:
                 os.environ["HERMES_HOME"] = prev_hermes_home
+
+        # Default auxiliary model must stay strictly read-only (Carbon Medium, never workspace-write Neon)
+        prof_check = plug.build_profile()
+        check(
+            "DEFAULT_AUX_MODEL pins read-only agy-carbon-medium",
+            plug.DEFAULT_AUX_MODEL == "agy-carbon-medium"
+            and prof_check.default_aux_model == "agy-carbon-medium",
+            f"const={plug.DEFAULT_AUX_MODEL!r} profile={prof_check.default_aux_model!r}",
+        )
+
+        # Hermes wrapper system prompt hygiene: strip Nous boilerplate + volatile tags around JAVY SOUL.md,
+        # while preserving non-Hermes system prompts verbatim.
+        from harness_tree.pipeline import _extract_user_prompt
+
+        wrapped_sys = (
+            "You are Hermes Agent, created by Nous Research.\n"
+            "Use desktop_preview and cua-driver for GUI automation.\n\n"
+            "# Javy Editing Dev Agent\n\n"
+            "## Strict Scope & Isolation\n"
+            "- Scope: JAVY Editing only.\n\n"
+            "<available_skills>\n- metaads\n- whatsapp-outreach\n</available_skills>\n"
+            "<memory_context>personal note</memory_context>\n"
+            "[Current time: 2026-12-15 17:30 UTC]\n"
+        )
+        cleaned_prompt = _extract_user_prompt(
+            [
+                {"role": "system", "content": wrapped_sys},
+                {"role": "user", "content": "Check auth flow"},
+            ],
+            include_context=True,
+        )
+        check(
+            "_extract_user_prompt strips Hermes preamble and volatile skill/memory blocks around JAVY SOUL.md",
+            "# Javy Editing Dev Agent" in cleaned_prompt
+            and "Scope: JAVY Editing only." in cleaned_prompt
+            and "Nous Research" not in cleaned_prompt
+            and "cua-driver" not in cleaned_prompt
+            and "metaads" not in cleaned_prompt
+            and "personal note" not in cleaned_prompt
+            and "Current time:" not in cleaned_prompt,
+            cleaned_prompt,
+        )
+
+        plain_sys_prompt = _extract_user_prompt(
+            [
+                {"role": "system", "content": "You are a context compressor. Summarize concisely."},
+                {"role": "user", "content": "Conversation log here"},
+            ],
+            include_context=True,
+        )
+        check(
+            "_extract_user_prompt preserves non-Hermes system prompts verbatim",
+            "You are a context compressor. Summarize concisely." in plain_sys_prompt,
+            plain_sys_prompt,
+        )
     finally:
         srv.shutdown()
         srv.server_close()

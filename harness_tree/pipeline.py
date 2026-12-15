@@ -135,6 +135,40 @@ def _extract_text_content(content: Any) -> str:
     return str(content)
 
 
+_SOUL_MARKERS: tuple[str, ...] = (
+    "# Javy Editing Dev Agent",
+    "# JAVY Dev Profile",
+)
+_HERMES_VOLATILE_BLOCK_RE = re.compile(
+    r"<(?:available_skills|memory_context|user_profile|external_memory|skills_guidance)\b[^>]*>.*?"
+    r"</(?:available_skills|memory_context|user_profile|external_memory|skills_guidance)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_HERMES_VOLATILE_TIME_RE = re.compile(
+    r"^\s*\[?Current (?:time|date):.*$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+def _clean_system_note(text: str) -> str:
+    """Strip outer Hermes boilerplate around JAVY SOUL.md while preserving non-Hermes system notes."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    marker_idx = -1
+    for marker in _SOUL_MARKERS:
+        pos = cleaned.find(marker)
+        if pos != -1 and (marker_idx == -1 or pos < marker_idx):
+            marker_idx = pos
+    if marker_idx == -1:
+        return cleaned
+    cleaned = cleaned[marker_idx:]
+    cleaned = _HERMES_VOLATILE_BLOCK_RE.sub("", cleaned)
+    cleaned = _HERMES_VOLATILE_TIME_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def _extract_user_prompt(messages: list[dict[str, Any]], *, include_context: bool) -> str:
     if not messages:
         return ""
@@ -151,7 +185,9 @@ def _extract_user_prompt(messages: list[dict[str, Any]], *, include_context: boo
         if not text:
             continue
         if role in {"system", "developer"}:
-            system_notes.append(text)
+            cleaned_sys = _clean_system_note(text)
+            if cleaned_sys:
+                system_notes.append(cleaned_sys)
         else:
             if role == "user":
                 last_user_idx = len(history_pairs)

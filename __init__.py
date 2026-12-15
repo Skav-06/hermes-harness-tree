@@ -20,7 +20,7 @@ from typing import Any
 DEFAULT_BASE_URL = "http://127.0.0.1:8320/v1"
 DEFAULT_API_KEY_ENV = "HARNESS_TREE_API_KEY"
 DEFAULT_MODEL = "harness-tree"
-DEFAULT_AUX_MODEL = "agy-neon-xhigh"
+DEFAULT_AUX_MODEL = "agy-carbon-medium"
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "harness-tree",
     "javy-parallel-tree",
