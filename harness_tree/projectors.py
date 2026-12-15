@@ -25,6 +25,18 @@ _QUOTA_ERROR_PHRASES: tuple[str, ...] = (
     "limit reached",
 )
 
+_AUTH_ERROR_PHRASES: tuple[str, ...] = (
+    "authentication failed",
+    "authentication required",
+    "not logged in",
+    "please run /login",
+    "invalid api key",
+    "invalid_api_key",
+    "unauthorized",
+    "oauth token",
+    "expired token",
+)
+
 
 @dataclass
 class StreamDelta:
@@ -50,6 +62,14 @@ def is_quota_or_rate_error(text: str) -> bool:
     if _HTTP_429_RE.search(lowered):
         return True
     return any(phrase in lowered for phrase in _QUOTA_ERROR_PHRASES)
+
+
+def is_auth_error(text: str) -> bool:
+    """Return True when ``text`` describes a CLI authentication or missing-login error."""
+    if not text:
+        return False
+    lowered = str(text).lower()
+    return any(phrase in lowered for phrase in _AUTH_ERROR_PHRASES)
 
 
 def _collapse_inline(value: str, limit: int = 160) -> str:
@@ -1052,6 +1072,7 @@ __all__ = [
     "StreamDelta",
     "QuotaLimitError",
     "is_quota_or_rate_error",
+    "is_auth_error",
     "BaseProjector",
     "CodexStreamProjector",
     "AgyStreamProjector",

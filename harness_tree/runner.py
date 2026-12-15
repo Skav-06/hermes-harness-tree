@@ -18,7 +18,13 @@ from typing import Any
 
 from .accounts import AccountPool, AccountSlot
 from .config import HarnessConfig, StageConfig
-from .projectors import QuotaLimitError, StreamDelta, is_quota_or_rate_error, make_projector
+from .projectors import (
+    QuotaLimitError,
+    StreamDelta,
+    is_auth_error,
+    is_quota_or_rate_error,
+    make_projector,
+)
 
 
 class StageExecutionError(RuntimeError):
@@ -327,7 +333,6 @@ def stream_stage(
                             quota_error_text = err_text
                             break
                         non_quota_error_text = err_text
-                        yield delta
                         continue
 
                     if delta.content or delta.reasoning:
@@ -374,7 +379,6 @@ def stream_stage(
                         quota_error_text = err_text
                     else:
                         non_quota_error_text = err_text
-                        yield delta
                 else:
                     if delta.content or delta.reasoning:
                         emitted_output = True
@@ -426,6 +430,36 @@ def stream_stage(
                 )
 
             raise QuotaLimitError(f"[{stage.provider}] Quota or rate limit reached: {reason}")
+
+        is_auth = (
+            not is_quota
+            and (proc.returncode not in (0, None) or bool(non_quota_error_text) or bool(projector_error))
+            and is_auth_error(combined_error)
+        )
+        if is_auth and slot is not None:
+            reason = non_quota_error_text or projector_error or stderr_text or "Authentication failed"
+            sid = _slot_id(slot)
+            pool.bench_slot(
+                stage.provider,
+                sid,
+                reason[:500],
+                cooldown_s=cfg.quota_cooldown_s,
+            )
+            excluded_ids.add(sid)
+            next_slot = pool.select_slot(
+                stage.provider,
+                allow_reserve=cfg.allow_reserve_accounts,
+                exclude_ids=excluded_ids,
+            )
+            if next_slot is not None:
+                yield StreamDelta(
+                    reasoning=(
+                        f"\n⟳ [{stage.provider}] Account '{sid}' auth failed "
+                        "→ rolling over to next account...\n"
+                    )
+                )
+                active_resume_id = ""
+                continue
 
         if proc.returncode != 0 or non_quota_error_text:
             err_detail = (

@@ -260,11 +260,14 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "home = os.environ.get('HOME', '')\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else ''\n"
+        "if 'AUTH_FAIL_ALL' in prompt or home.endswith('agy-auth-fail'):\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'authentication failed or timed out'}}), flush=True)\n"
+        "    sys.exit(1)\n"
         "if home.endswith('agy-1'):\n"
         "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': '429 RESOURCE_EXHAUSTED quota limit'}}), flush=True)\n"
         "    sys.exit(1)\n"
         "is_plan_mode = ('--mode' in sys.argv and 'plan' in sys.argv)\n"
-        "prompt = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else ''\n"
         "if is_plan_mode:\n"
         "    if ('Upgrade app.py' in prompt) and ('NEVER output' not in prompt):\n"
         "        out_txt = '[FORWARD_TO_TREE]'\n"
@@ -695,6 +698,90 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
                 and "Carbon gate check" not in bp_reason
                 and "Verified v2 cleanly" in (bp_msg.get("content") or ""),
                 f"reason={bp_reason[:220]!r}",
+            )
+
+            # 4) Auth error in SSE stream emits only ONE [Harness Error] when no fallback exists (never duplicate lines)
+            req_auth_err = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-demo",
+                    "stream": True,
+                    "harness_session_id": "hermes-auth-single-err",
+                    "messages": [{"role": "user", "content": "AUTH_FAIL_ALL hi"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            ae_raw = urllib.request.urlopen(req_auth_err, timeout=20).read().decode("utf-8")
+            ae_content = ""
+            for ln in ae_raw.splitlines():
+                if ln.startswith("data: ") and ln != "data: [DONE]":
+                    ev = json.loads(ln[6:])
+                    ae_content += (ev["choices"][0].get("delta") or {}).get("content") or ""
+            check(
+                "CLI auth error emits exactly one [Harness Error] without duplicate lines",
+                ae_content.count("[Harness Error]") == 1
+                and "authentication failed or timed out" in ae_content,
+                f"content={ae_content!r}",
+            )
+            # Unbench agy-2 after AUTH_FAIL_ALL benched it
+            srv.pool.unbench_slot("agy", "agy-2")
+
+            # 5) Gate with fallback_providers recovers cleanly from auth failure with zero [Harness Error]
+            gated_with_fb = [dict(st) for st in gated_stages]
+            gated_with_fb[0] = {
+                **gated_stages[0],
+                "fallback_providers": [
+                    {"provider": "codex", "model": "gpt-6.3-astra", "effort": "medium"}
+                ],
+            }
+            registered_tools["harness_tree_config"](
+                action="upsert_pipeline",
+                pipeline_id="gated-fb-demo",
+                stages=gated_with_fb,
+            )
+            req_fb = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-fb-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-gate-fb",
+                    "messages": [{"role": "user", "content": "AUTH_FAIL_ALL remind me"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            fb_resp = json.loads(urllib.request.urlopen(req_fb, timeout=20).read())
+            fb_msg = fb_resp["choices"][0]["message"]
+            fb_content = fb_msg.get("content") or ""
+            fb_reason = fb_msg.get("reasoning_content") or ""
+            check(
+                "Front-Door Q&A auth failure falls back to codex cleanly without leaking [Harness Error]",
+                "[Harness Error]" not in fb_content
+                and "falling back to codex" in fb_reason
+                and "Step 1: update app.py" in fb_content,
+                f"content={fb_content!r} reason={fb_reason[-220:]!r}",
+            )
+            srv.pool.unbench_slot("agy", "agy-2")
+
+            # 6) Multi-slot auth error on priority-1 slot rolls over to priority-10 slot cleanly
+            srv.pool.add_slot("agy", "agy-auth-fail", priority=1)
+            req_roll = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "gated-demo",
+                    "stream": False,
+                    "harness_session_id": "hermes-auth-rollover",
+                    "messages": [{"role": "user", "content": "Remind me how app.py works"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            rl_resp = json.loads(urllib.request.urlopen(req_roll, timeout=20).read())
+            rl_msg = rl_resp["choices"][0]["message"]
+            check(
+                "Auth error on primary agy slot rolls over automatically to next ready agy slot",
+                "[Harness Error]" not in (rl_msg.get("content") or "")
+                and "Carbon Q&A:" in (rl_msg.get("content") or "")
+                and "Account 'agy-auth-fail' auth failed" in (rl_msg.get("reasoning_content") or ""),
+                f"content={rl_msg.get('content')!r} reason={rl_msg.get('reasoning_content')!r}",
             )
         finally:
             os.environ.pop("HARNESS_TREE_BASE_URL", None)
