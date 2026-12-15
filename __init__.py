@@ -362,9 +362,88 @@ def harness_accounts_handler(
     return json.dumps(parsed)
 
 
+def _profile_uses_harness_provider() -> bool:
+    """Return True if ``$HERMES_HOME/config.yaml`` explicitly selects harness-tree as model provider."""
+    config_path = _hermes_config_path()
+    if not config_path.is_file():
+        return False
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not raw_text.strip():
+        return False
+
+    provider_aliases = {"harness-tree", "harness_tree", "htree"}
+    parsed: Any = None
+    parser_used = False
+    try:
+        from ruamel.yaml import YAML  # type: ignore[import-not-found]
+
+        parser_used = True
+        parsed = YAML(typ="safe").load(raw_text)
+    except ImportError:
+        pass
+    except Exception:
+        return False
+
+    if not parser_used:
+        try:
+            import yaml  # type: ignore[import-not-found]
+
+            parser_used = True
+            parsed = yaml.safe_load(raw_text)
+        except ImportError:
+            pass
+        except Exception:
+            return False
+
+    if parser_used:
+        if isinstance(parsed, dict):
+            model_cfg = parsed.get("model")
+            if isinstance(model_cfg, dict):
+                prov = str(model_cfg.get("provider") or "").strip().lower()
+                if prov in provider_aliases:
+                    return True
+        return False
+
+    for line in raw_text.splitlines():
+        if re.match(
+            r"^\s*provider\s*:\s*['\"]?(harness-tree|harness_tree|htree)['\"]?\s*(?:#.*)?$",
+            line,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
+def _is_active_in_current_profile() -> bool:
+    """Return True only when the active Hermes profile actually configures Harness Tree."""
+    cfg = _load_harness_tree_config()
+    tools_flag = cfg.get("tools_enabled")
+    if tools_flag is False or (
+        isinstance(tools_flag, str)
+        and tools_flag.strip().lower() in {"0", "false", "no", "off"}
+    ):
+        return False
+
+    if (
+        os.environ.get("HARNESS_TREE_API_KEY", "").strip()
+        or os.environ.get("HARNESS_TREE_BASE_URL", "").strip()
+    ):
+        return True
+
+    if cfg:
+        return True
+
+    return _profile_uses_harness_provider()
+
+
 def register(ctx: Any) -> None:
     """Hermes plugin hook: register the lightweight ``harness_accounts`` tool."""
     if ctx is None or not callable(getattr(ctx, "register_tool", None)):
+        return
+    if not _is_active_in_current_profile():
         return
     ctx.register_tool(
         name="harness_accounts",

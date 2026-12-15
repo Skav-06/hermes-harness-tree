@@ -420,6 +420,29 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         finally:
             os.environ.pop("HARNESS_TREE_BASE_URL", None)
             os.environ.pop("HARNESS_TREE_API_KEY", None)
+
+        # Unconfigured Hermes profile must not register harness_accounts tool
+        prev_hermes_home = os.environ.get("HERMES_HOME")
+        try:
+            with tempfile.TemporaryDirectory(prefix="hermes_unconfigured_") as empty_home:
+                os.environ["HERMES_HOME"] = empty_home
+                unconfigured_tools = {}
+
+                class _UnconfiguredCtx:
+                    def register_tool(self, name, **kw):
+                        unconfigured_tools[name] = kw["handler"]
+
+                plug.register(_UnconfiguredCtx())
+                check(
+                    "harness_accounts tool stays unregistered in unrelated Hermes profiles",
+                    len(unconfigured_tools) == 0,
+                    str(unconfigured_tools),
+                )
+        finally:
+            if prev_hermes_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = prev_hermes_home
     finally:
         srv.shutdown()
         srv.server_close()

@@ -56,6 +56,13 @@ def _default_pipelines() -> dict[str, list[StageConfig]]:
                 effort="max",
                 mode="review",
                 sandbox="workspace-write",
+                fallback_providers=[
+                    {
+                        "provider": "agy",
+                        "model": "gemini-pro-orchestrator",
+                        "effort": "high",
+                    },
+                ],
             ),
         ],
     }

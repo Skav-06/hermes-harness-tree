@@ -83,6 +83,10 @@ pipelines:
       effort: "max"
       mode: "review"
       sandbox: "workspace-write"
+      fallback_providers:
+        - provider: "agy"
+          model: "gemini-pro-orchestrator"
+          effort: "high"
 
 # Direct single-harness model IDs exposed alongside staged pipelines.
 single_models:
