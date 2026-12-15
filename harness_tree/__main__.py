@@ -235,15 +235,19 @@ def _cmd_accounts_login(args: argparse.Namespace, cfg: HarnessConfig) -> int:
         )
         return 1
 
+    env = pool.build_env(slot, provider)
+    headless = not env.get("DISPLAY") and not env.get("WAYLAND_DISPLAY")
+
     if provider == "claude":
         cmd = [cli_bin, "auth", "login"]
-    elif provider in {"agy", "codex"}:
-        cmd = [cli_bin, "login"]
+    elif provider == "agy":
+        cmd = [cli_bin, "login", "--no-browser"] if headless else [cli_bin, "login"]
+    elif provider == "codex":
+        cmd = [cli_bin, "login", "--device-auth"] if headless else [cli_bin, "login"]
     else:
         print(f"Error: unsupported provider '{provider}' for interactive login.", file=sys.stderr)
         return 1
 
-    env = pool.build_env(slot, provider)
     home_dir = slot.home_dir or env.get("HOME", "")
     if home_dir:
         Path(home_dir).mkdir(parents=True, exist_ok=True)
@@ -254,6 +258,9 @@ def _cmd_accounts_login(args: argparse.Namespace, cfg: HarnessConfig) -> int:
         flush=True,
     )
     proc = subprocess.run(cmd, env=env, check=False)
+    if proc.returncode != 0 and provider == "codex" and "--device-auth" in cmd:
+        print("Retrying codex login without --device-auth...", flush=True)
+        proc = subprocess.run([cli_bin, "login"], env=env, check=False)
     return int(proc.returncode)
 
 

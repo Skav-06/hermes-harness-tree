@@ -388,6 +388,10 @@ class AccountPool:
                 env["CLAUDE_CONFIG_DIR"] = slot.home_dir
             elif provider_norm == "agy":
                 env["HOME"] = slot.home_dir
+                if not env.get("DBUS_SESSION_BUS_ADDRESS") and not env.get("SSH_CONNECTION"):
+                    # Headless Linux / Docker containers lack D-Bus keyring; SSH_CONNECTION tells agy
+                    # to store OAuth tokens as files under $HOME/.gemini cleanly.
+                    env["SSH_CONNECTION"] = "127.0.0.1 0 127.0.0.1 22"
                 if "GIT_CONFIG_GLOBAL" not in env and host_home:
                     host_gitconfig = Path(host_home) / ".gitconfig"
                     slot_gitconfig = Path(slot.home_dir) / ".gitconfig"
