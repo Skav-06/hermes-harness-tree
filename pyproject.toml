@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-harness-tree"
+version = "0.1.0"
+description = "Drive native Codex, Antigravity (agy), and Claude Code CLIs inside an isolated Docker container as a live-streaming Hermes Agent model provider with staged multi-harness trees and multi-account quota rollover."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+    {name = "Skav-06"},
+]
+keywords = [
+    "hermes-agent",
+    "model-provider",
+    "codex",
+    "claude-code",
+    "antigravity",
+    "multi-agent",
+    "docker",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+yaml = [
+    "ruamel.yaml>=0.18.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+harness-tree = "harness_tree.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/Skav-06/hermes-harness-tree"
+Repository = "https://github.com/Skav-06/hermes-harness-tree"
+Issues = "https://github.com/Skav-06/hermes-harness-tree/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["harness_tree*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

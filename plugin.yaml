@@ -1,0 +1,38 @@
+name: harness-tree
+version: "0.1.0"
+manifest_version: 2
+kind: model-provider
+requires_hermes: ">=0.22.5"
+description: "Drive native Codex, Antigravity (agy), and Claude Code CLIs inside an isolated Docker container as a live-streaming Hermes model provider with staged multi-harness trees (Plan -> Execute -> Review) and multi-account quota rollover."
+author: Skav-06
+license: MIT
+homepage: https://github.com/Skav-06/hermes-harness-tree
+tags:
+  - model-provider
+  - codex
+  - claude-code
+  - antigravity
+  - multi-agent
+  - docker
+platforms:
+  - linux
+  - macos
+  - windows
+optional_env:
+  - HARNESS_TREE_BASE_URL
+  - HARNESS_TREE_API_KEY
+provides_tools:
+  - harness_accounts
+config_schema:
+  base_url:
+    type: string
+    default: "http://127.0.0.1:8320/v1"
+    description: "OpenAI-compatible base URL of the Harness Tree server."
+  api_key_env:
+    type: string
+    default: "HARNESS_TREE_API_KEY"
+    description: "Environment variable name storing the optional bearer token for the Harness Tree server."
+  default_model:
+    type: string
+    default: "harness-tree"
+    description: "Default staged pipeline or single-harness model ID for this provider."

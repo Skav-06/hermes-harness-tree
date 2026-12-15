@@ -1,0 +1,153 @@
+# Hermes Harness Tree — example server configuration
+#
+# Copy to ./config.yaml before launching the Docker devbox or running
+# `python3 -m harness_tree serve --config ./config.yaml`.
+# Environment variables (HARNESS_TREE_*) override values in this file.
+
+# Network listener (when running in Docker, docker-compose sets HARNESS_TREE_HOST=0.0.0.0
+# inside the container while publishing strictly to 127.0.0.1 on the host).
+host: "127.0.0.1"
+port: 8320
+
+# Optional bearer token required on /v1/* requests.
+# Prefer setting HARNESS_TREE_API_KEY via environment variable instead of committing secrets.
+api_key: ""
+
+# Project repository root and isolated CLI credential/session state directory.
+workspace_dir: "/workspace"
+state_dir: "/srv/harness-auth"
+
+# Set true to isolate each pipeline turn inside a dedicated git worktree.
+worktree_isolation: false
+
+# Execution watchdogs (seconds).
+stall_timeout_s: 300.0
+turn_timeout_s: 1800.0
+
+# Multi-account quota rollover controls.
+# Slots marked `reserve: true` are only used when allow_reserve_accounts is true.
+allow_reserve_accounts: false
+quota_cooldown_s: 3600.0
+
+# Optional CLIProxy / OpenAI-compatible fallback endpoint used if all CLI slots are unavailable.
+cliproxy_url: ""
+cliproxy_api_key: ""
+
+# Relative path prefixes inside workspace_dir that automated stages may not modify.
+forbidden_prefixes:
+  - ".env"
+  - ".env."
+  - "secrets/"
+  - ".git/hooks/"
+  - ".github/workflows/"
+
+# Verification commands executed during the review/testing stage before finalizing changes.
+test_commands:
+  - "pytest -q"
+
+# Binary names or absolute paths for each native coding CLI inside the runtime environment.
+cli_commands:
+  codex: "codex"
+  agy: "agy"
+  claude: "claude"
+
+# Staged multi-harness pipelines exposed as OpenAI model IDs.
+pipelines:
+  harness-tree:
+    - name: "Planner"
+      provider: "codex"
+      model: "gpt-astra-6.3"
+      effort: "high"
+      mode: "plan"
+      sandbox: "read-only"
+      fallback_providers:
+        - provider: "agy"
+          model: "gemini-pro-orchestrator"
+          effort: "high"
+        - provider: "claude"
+          model: "opus"
+          effort: "high"
+
+    - name: "Executor"
+      provider: "agy"
+      model: "gemini-4-neon-xhigh"
+      effort: "xhigh"
+      mode: "exec"
+      sandbox: "workspace-write"
+      extra_settings:
+        useG1Credits: false
+
+    - name: "Reviewer & Tester"
+      provider: "claude"
+      model: "opus"
+      effort: "max"
+      mode: "review"
+      sandbox: "workspace-write"
+
+# Direct single-harness model IDs exposed alongside staged pipelines.
+single_models:
+  codex-plan:
+    name: "Codex Plan"
+    provider: "codex"
+    model: "gpt-astra-6.3"
+    effort: "high"
+    mode: "plan"
+    sandbox: "read-only"
+  codex-exec:
+    name: "Codex Exec"
+    provider: "codex"
+    model: "gpt-astra-6.3"
+    effort: "high"
+    mode: "exec"
+    sandbox: "workspace-write"
+  agy-neon-xhigh:
+    name: "Antigravity Neon XHigh"
+    provider: "agy"
+    model: "gemini-4-neon-xhigh"
+    effort: "xhigh"
+    mode: "exec"
+    sandbox: "workspace-write"
+    extra_settings:
+      useG1Credits: false
+  agy-carbon-high:
+    name: "Antigravity Carbon High"
+    provider: "agy"
+    model: "gemini-pro-orchestrator"
+    effort: "high"
+    mode: "exec"
+    sandbox: "workspace-write"
+    extra_settings:
+      useG1Credits: false
+  claude-opus:
+    name: "Claude Opus Max"
+    provider: "claude"
+    model: "opus"
+    effort: "max"
+    mode: "exec"
+    sandbox: "workspace-write"
+  claude-fable:
+    name: "Claude Fable Max"
+    provider: "claude"
+    model: "fable"
+    effort: "max"
+    mode: "exec"
+    sandbox: "workspace-write"
+
+# ---------------------------------------------------------------------------
+# Per-account slot options (stored in <state_dir>/accounts.json)
+# ---------------------------------------------------------------------------
+# Register multiple isolated subscription slots per provider with optional
+# per-slot outbound proxy and reserve-only flag, for example:
+#
+#   python3 -m harness_tree accounts add codex primary --label "Primary"
+#   python3 -m harness_tree accounts login codex primary
+#   python3 -m harness_tree accounts add codex backup \
+#       --label "Backup" \
+#       --proxy "http://proxy.example.internal:8080" \
+#       --priority 20 \
+#       --reserve
+#
+# Each slot entry in <state_dir>/accounts.json supports:
+#   - proxy_url: optional HTTP/HTTPS/SOCKS5 proxy applied only to that slot's CLI env
+#   - reserve:   boolean (default false); benched unless allow_reserve_accounts is true
+#   - priority:  integer ordering (lower runs first) for automatic failover on quota errors

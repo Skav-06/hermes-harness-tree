@@ -1,0 +1,46 @@
+# Hardened Docker Compose deployment for Hermes Harness Tree.
+#
+# Security defaults:
+#   - Binds strictly to host loopback (127.0.0.1) unless HARNESS_BIND_IP is explicitly set
+#   - Drops ALL Linux capabilities and sets no-new-privileges:true
+#   - Runs as unprivileged user `devbox` (uid 1000, gid 1000)
+#   - Mounts ONLY the project workspace, isolated CLI auth directory, and read-only config
+#     (NEVER mounts host ~/.hermes, host home directory, or host root filesystem)
+#
+# Usage from repository root:
+#   docker compose -f docker/docker-compose.yml --project-directory . up -d --build
+
+services:
+  harness-tree-devbox:
+    container_name: harness-tree-devbox
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        INSTALL_CLAUDE_CODE: "${INSTALL_CLAUDE_CODE:-true}"
+        INSTALL_CODEX: "${INSTALL_CODEX:-true}"
+        INSTALL_AGY_CMD: "${INSTALL_AGY_CMD:-}"
+    init: true
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    ports:
+      # Never default to 0.0.0.0 on the host; override HARNESS_BIND_IP only on trusted private links.
+      - "${HARNESS_BIND_IP:-127.0.0.1}:${HARNESS_PORT:-8320}:8320"
+    environment:
+      # Container listens on its bridge interface; host exposure is strictly controlled by `ports` above.
+      HARNESS_TREE_HOST: "0.0.0.0"
+      HARNESS_TREE_PORT: "8320"
+      HARNESS_TREE_CONFIG: "/etc/harness-tree/config.yaml"
+      HARNESS_TREE_WORKSPACE: "/workspace"
+      HARNESS_TREE_STATE_DIR: "/srv/harness-auth"
+      HARNESS_TREE_API_KEY: "${HARNESS_TREE_API_KEY:-}"
+      HARNESS_TREE_CLIPROXY_URL: "${HARNESS_TREE_CLIPROXY_URL:-}"
+      HARNESS_TREE_CLIPROXY_API_KEY: "${HARNESS_TREE_CLIPROXY_API_KEY:-}"
+    volumes:
+      - "${HARNESS_WORKSPACE:-./workspace}:/workspace"
+      - "${HARNESS_AUTH_DIR:-./auth}:/srv/harness-auth"
+      - "${HARNESS_CONFIG:-./config.yaml}:/etc/harness-tree/config.yaml:ro"

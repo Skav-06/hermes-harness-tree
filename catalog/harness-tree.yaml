@@ -1,0 +1,29 @@
+name: harness-tree
+title: "Harness Tree (Native Codex · Antigravity · Claude Code)"
+repo: https://github.com/Skav-06/hermes-harness-tree
+sha: "0000000000000000000000000000000000000000"
+version: "0.1.0"
+maintainer: Skav-06
+tier: community
+category: models
+requires_hermes: ">=0.22.5"
+docs_url: https://github.com/Skav-06/hermes-harness-tree#readme
+readme: true
+platforms:
+  - linux
+  - macos
+  - windows
+description: >-
+  Drive native Codex, Antigravity (agy), and Claude Code CLIs inside an isolated
+  Docker devbox as a live-streaming Hermes model provider with staged
+  Plan -> Execute -> Review pipelines and multi-account quota rollover.
+  Disclosure — connects to a user-hosted Harness Tree HTTP server (default
+  http://127.0.0.1:8320/v1) that spawns locally installed third-party coding CLIs
+  using the user's own accounts and credentials inside a sandboxed container, and
+  exposes the harness_accounts tool to inspect or switch configured account slots.
+capabilities:
+  provides_tools:
+    - harness_accounts
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []

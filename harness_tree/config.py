@@ -1,0 +1,369 @@
+"""Configuration dataclasses and loader for Hermes Harness Tree."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+def _default_cli_commands() -> dict[str, str]:
+    return {
+        "codex": "codex",
+        "agy": "agy",
+        "claude": "claude",
+    }
+
+
+def _default_pipelines() -> dict[str, list[StageConfig]]:
+    return {
+        "harness-tree": [
+            StageConfig(
+                name="Planner",
+                provider="codex",
+                model="gpt-astra-6.3",
+                effort="high",
+                mode="plan",
+                sandbox="read-only",
+                fallback_providers=[
+                    {
+                        "provider": "agy",
+                        "model": "gemini-pro-orchestrator",
+                        "effort": "high",
+                    },
+                    {
+                        "provider": "claude",
+                        "model": "opus",
+                        "effort": "high",
+                    },
+                ],
+            ),
+            StageConfig(
+                name="Executor",
+                provider="agy",
+                model="gemini-4-neon-xhigh",
+                effort="xhigh",
+                mode="exec",
+                sandbox="workspace-write",
+                extra_settings={"useG1Credits": False},
+            ),
+            StageConfig(
+                name="Reviewer & Tester",
+                provider="claude",
+                model="opus",
+                effort="max",
+                mode="review",
+                sandbox="workspace-write",
+            ),
+        ],
+    }
+
+
+def _default_single_models() -> dict[str, StageConfig]:
+    return {
+        "codex-plan": StageConfig(
+            name="Codex Plan",
+            provider="codex",
+            model="gpt-astra-6.3",
+            effort="high",
+            mode="plan",
+            sandbox="read-only",
+        ),
+        "codex-exec": StageConfig(
+            name="Codex Exec",
+            provider="codex",
+            model="gpt-astra-6.3",
+            effort="high",
+            mode="exec",
+            sandbox="workspace-write",
+        ),
+        "agy-neon-xhigh": StageConfig(
+            name="Antigravity Neon XHigh",
+            provider="agy",
+            model="gemini-4-neon-xhigh",
+            effort="xhigh",
+            mode="exec",
+            sandbox="workspace-write",
+            extra_settings={"useG1Credits": False},
+        ),
+        "agy-carbon-high": StageConfig(
+            name="Antigravity Carbon High",
+            provider="agy",
+            model="gemini-pro-orchestrator",
+            effort="high",
+            mode="exec",
+            sandbox="workspace-write",
+            extra_settings={"useG1Credits": False},
+        ),
+        "claude-opus": StageConfig(
+            name="Claude Opus Max",
+            provider="claude",
+            model="opus",
+            effort="max",
+            mode="exec",
+            sandbox="workspace-write",
+        ),
+        "claude-fable": StageConfig(
+            name="Claude Fable Max",
+            provider="claude",
+            model="fable",
+            effort="max",
+            mode="exec",
+            sandbox="workspace-write",
+        ),
+    }
+
+
+@dataclass
+class StageConfig:
+    """Configuration for a single CLI execution stage."""
+
+    name: str
+    provider: str
+    model: str
+    effort: str = "high"
+    mode: str = "exec"  # "plan" | "exec" | "review"
+    sandbox: str = "workspace-write"
+    extra_settings: dict[str, Any] = field(default_factory=dict)
+    fallback_providers: list[dict[str, str]] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], default_name: str = "Stage") -> StageConfig:
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected mapping for stage config, got {type(data).__name__}")
+        provider = str(data.get("provider", "")).strip()
+        model = str(data.get("model", "")).strip()
+        if not provider or not model:
+            raise ValueError("StageConfig requires non-empty 'provider' and 'model' fields")
+
+        extra_settings = data.get("extra_settings") or {}
+        if not isinstance(extra_settings, dict):
+            raise ValueError("'extra_settings' must be a mapping")
+
+        raw_fallbacks = data.get("fallback_providers") or []
+        if not isinstance(raw_fallbacks, list):
+            raise ValueError("'fallback_providers' must be a list of mappings")
+        fallbacks: list[dict[str, str]] = []
+        for entry in raw_fallbacks:
+            if not isinstance(entry, dict):
+                raise ValueError("Each item in 'fallback_providers' must be a mapping")
+            fallbacks.append({str(k): str(v) for k, v in entry.items() if v is not None})
+
+        return cls(
+            name=str(data.get("name") or default_name),
+            provider=provider,
+            model=model,
+            effort=str(data.get("effort", "high")),
+            mode=str(data.get("mode", "exec")),
+            sandbox=str(data.get("sandbox", "workspace-write")),
+            extra_settings=dict(extra_settings),
+            fallback_providers=fallbacks,
+        )
+
+
+@dataclass
+class HarnessConfig:
+    """Top-level configuration for the Hermes Harness Tree server and CLI."""
+
+    host: str = "127.0.0.1"
+    port: int = 8320
+    api_key: str = ""
+    workspace_dir: Path = field(default_factory=lambda: Path("/workspace"))
+    state_dir: Path = field(default_factory=lambda: Path("/srv/harness-auth"))
+    worktree_isolation: bool = False
+    stall_timeout_s: float = 300.0
+    turn_timeout_s: float = 1800.0
+    allow_reserve_accounts: bool = False
+    quota_cooldown_s: float = 3600.0
+    cliproxy_url: str = ""
+    cliproxy_api_key: str = ""
+    forbidden_prefixes: list[str] = field(default_factory=list)
+    test_commands: list[str] = field(default_factory=list)
+    cli_commands: dict[str, str] = field(default_factory=_default_cli_commands)
+    pipelines: dict[str, list[StageConfig]] = field(default_factory=_default_pipelines)
+    single_models: dict[str, StageConfig] = field(default_factory=_default_single_models)
+
+    @property
+    def accounts_state_path(self) -> Path:
+        return self.state_dir / "accounts.json"
+
+    @property
+    def sessions_state_path(self) -> Path:
+        return self.state_dir / "sessions.json"
+
+    def cli_command_for(self, provider: str) -> str:
+        return self.cli_commands.get(provider, provider)
+
+
+def _parse_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError(f"Cannot parse boolean value from {value!r}")
+
+
+def _parse_config_file(path: Path) -> dict[str, Any]:
+    raw_text = path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return {}
+
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        parsed = json.loads(raw_text)
+    else:
+        parsed = None
+        yaml_errors: list[str] = []
+
+        try:
+            from ruamel.yaml import YAML  # type: ignore[import-not-found]
+
+            yaml_loader = YAML(typ="safe")
+            parsed = yaml_loader.load(raw_text)
+        except ImportError:
+            pass
+        except Exception as exc:
+            yaml_errors.append(f"ruamel.yaml: {exc}")
+
+        if parsed is None and not yaml_errors:
+            try:
+                import yaml  # type: ignore[import-not-found]
+
+                parsed = yaml.safe_load(raw_text)
+            except ImportError:
+                pass
+            except Exception as exc:
+                yaml_errors.append(f"yaml: {exc}")
+
+        if parsed is None:
+            try:
+                parsed = json.loads(raw_text)
+            except json.JSONDecodeError as json_exc:
+                if yaml_errors:
+                    raise ValueError(
+                        f"Failed to parse config file {path}: {'; '.join(yaml_errors)}"
+                    ) from json_exc
+                raise RuntimeError(
+                    f"Config file {path} is not valid JSON and no YAML parser "
+                    "(PyYAML or ruamel.yaml) is installed."
+                ) from json_exc
+
+    if parsed is None:
+        return {}
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Config root in {path} must be a mapping, got {type(parsed).__name__}")
+    return parsed
+
+
+def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
+    if "host" in data and data["host"] is not None:
+        cfg.host = str(data["host"])
+    if "port" in data and data["port"] is not None:
+        cfg.port = int(data["port"])
+    if "api_key" in data and data["api_key"] is not None:
+        cfg.api_key = str(data["api_key"])
+    if "workspace_dir" in data and data["workspace_dir"] is not None:
+        cfg.workspace_dir = Path(str(data["workspace_dir"])).expanduser()
+    if "state_dir" in data and data["state_dir"] is not None:
+        cfg.state_dir = Path(str(data["state_dir"])).expanduser()
+    if "worktree_isolation" in data and data["worktree_isolation"] is not None:
+        cfg.worktree_isolation = _parse_bool(data["worktree_isolation"])
+    if "stall_timeout_s" in data and data["stall_timeout_s"] is not None:
+        cfg.stall_timeout_s = float(data["stall_timeout_s"])
+    if "turn_timeout_s" in data and data["turn_timeout_s"] is not None:
+        cfg.turn_timeout_s = float(data["turn_timeout_s"])
+    if "allow_reserve_accounts" in data and data["allow_reserve_accounts"] is not None:
+        cfg.allow_reserve_accounts = _parse_bool(data["allow_reserve_accounts"])
+    if "quota_cooldown_s" in data and data["quota_cooldown_s"] is not None:
+        cfg.quota_cooldown_s = float(data["quota_cooldown_s"])
+    if "cliproxy_url" in data and data["cliproxy_url"] is not None:
+        cfg.cliproxy_url = str(data["cliproxy_url"])
+    if "cliproxy_api_key" in data and data["cliproxy_api_key"] is not None:
+        cfg.cliproxy_api_key = str(data["cliproxy_api_key"])
+
+    if "forbidden_prefixes" in data and data["forbidden_prefixes"] is not None:
+        if not isinstance(data["forbidden_prefixes"], list):
+            raise ValueError("'forbidden_prefixes' must be a list of strings")
+        cfg.forbidden_prefixes = [str(item) for item in data["forbidden_prefixes"] if str(item)]
+
+    if "test_commands" in data and data["test_commands"] is not None:
+        if not isinstance(data["test_commands"], list):
+            raise ValueError("'test_commands' must be a list of strings")
+        cfg.test_commands = [str(item) for item in data["test_commands"] if str(item).strip()]
+
+    if "cli_commands" in data and data["cli_commands"] is not None:
+        if not isinstance(data["cli_commands"], dict):
+            raise ValueError("'cli_commands' must be a mapping")
+        for provider, command in data["cli_commands"].items():
+            if command is not None and str(command).strip():
+                cfg.cli_commands[str(provider)] = str(command).strip()
+
+    if "pipelines" in data and data["pipelines"] is not None:
+        if not isinstance(data["pipelines"], dict):
+            raise ValueError("'pipelines' must be a mapping of pipeline_name -> stage list")
+        for pipeline_name, raw_stages in data["pipelines"].items():
+            if not isinstance(raw_stages, list):
+                raise ValueError(f"Pipeline {pipeline_name!r} must define a list of stages")
+            cfg.pipelines[str(pipeline_name)] = [
+                StageConfig.from_dict(stage_dict, default_name=f"Stage {idx + 1}")
+                for idx, stage_dict in enumerate(raw_stages)
+            ]
+
+    if "single_models" in data and data["single_models"] is not None:
+        if not isinstance(data["single_models"], dict):
+            raise ValueError("'single_models' must be a mapping of model_id -> stage config")
+        for model_id, raw_stage in data["single_models"].items():
+            cfg.single_models[str(model_id)] = StageConfig.from_dict(
+                raw_stage,
+                default_name=str(model_id),
+            )
+
+
+def _apply_env_overrides(cfg: HarnessConfig) -> None:
+    if (api_key := os.environ.get("HARNESS_TREE_API_KEY")) is not None:
+        cfg.api_key = api_key
+    if (host := os.environ.get("HARNESS_TREE_HOST")) is not None and host.strip():
+        cfg.host = host.strip()
+    if (port := os.environ.get("HARNESS_TREE_PORT")) is not None and port.strip():
+        cfg.port = int(port.strip())
+    if (workspace := os.environ.get("HARNESS_TREE_WORKSPACE")) is not None and workspace.strip():
+        cfg.workspace_dir = Path(workspace.strip()).expanduser()
+    if (state_dir := os.environ.get("HARNESS_TREE_STATE_DIR")) is not None and state_dir.strip():
+        cfg.state_dir = Path(state_dir.strip()).expanduser()
+    if (cliproxy_url := os.environ.get("HARNESS_TREE_CLIPROXY_URL")) is not None:
+        cfg.cliproxy_url = cliproxy_url.strip()
+    if (cliproxy_key := os.environ.get("HARNESS_TREE_CLIPROXY_API_KEY")) is not None:
+        cfg.cliproxy_api_key = cliproxy_key
+    if (allow_reserve := os.environ.get("HARNESS_TREE_ALLOW_RESERVE")) is not None and allow_reserve.strip():
+        cfg.allow_reserve_accounts = _parse_bool(allow_reserve)
+    if (worktree := os.environ.get("HARNESS_TREE_WORKTREE_ISOLATION")) is not None and worktree.strip():
+        cfg.worktree_isolation = _parse_bool(worktree)
+
+
+def load_config(path: Path | str | None = None) -> HarnessConfig:
+    """Load HarnessConfig from YAML/JSON (optional) and apply environment overrides."""
+    cfg = HarnessConfig()
+
+    resolved_path: Path | None = None
+    if path is not None:
+        resolved_path = Path(path).expanduser()
+    else:
+        env_path = os.environ.get("HARNESS_TREE_CONFIG", "").strip()
+        if env_path:
+            resolved_path = Path(env_path).expanduser()
+
+    if resolved_path is not None:
+        if not resolved_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {resolved_path}")
+        raw_data = _parse_config_file(resolved_path)
+        _apply_dict_config(cfg, raw_data)
+
+    _apply_env_overrides(cfg)
+    return cfg

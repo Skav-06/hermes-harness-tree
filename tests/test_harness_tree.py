@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Comprehensive offline + local-HTTP SSE test suite for hermes-harness-tree."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from harness_tree.accounts import AccountPool  # noqa: E402
+from harness_tree.config import HarnessConfig, StageConfig, load_config  # noqa: E402
+from harness_tree.projectors import (  # noqa: E402
+    AgyStreamProjector,
+    ClaudeStreamProjector,
+    CodexStreamProjector,
+    is_quota_or_rate_error,
+    make_projector,
+)
+from harness_tree.runner import enforce_forbidden_paths  # noqa: E402
+from harness_tree.server import create_server  # noqa: E402
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    results.append((name, bool(ok), detail))
+
+
+def _load_root_plugin():
+    spec = importlib.util.spec_from_file_location("harness_tree_plugin_root", str(ROOT / "__init__.py"))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- 1. Projectors
+
+check("quota detector catches 429 & quota phrases",
+      is_quota_or_rate_error("HTTP 429 Too Many Requests")
+      and is_quota_or_rate_error("RESOURCE_EXHAUSTED: quota exceeded")
+      and is_quota_or_rate_error("You hit your weekly usage limit")
+      and not is_quota_or_rate_error("edited line 4290 cleanly"))
+
+# 1a. Codex projector
+cp = make_projector("codex")
+assert isinstance(cp, CodexStreamProjector)
+codex_lines = [
+    json.dumps({"type": "thread.started", "thread_id": "thr_abc123"}),
+    json.dumps({"type": "item.updated", "item": {"id": "r1", "type": "reasoning", "text": "Checking "}}),
+    json.dumps({"type": "item.completed", "item": {"id": "r1", "type": "reasoning", "text": "Checking files."}}),
+    json.dumps({"type": "item.started", "item": {"id": "c1", "type": "command_execution", "command": "git status"}}),
+    json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "git status", "exit_code": 0}}),
+    json.dumps({"type": "item.completed", "item": {"id": "f1", "type": "file_change", "changes": [{"path": "app/main.py"}]}}),
+    json.dumps({"type": "item.updated", "item": {"id": "m1", "type": "agent_message", "text": "Plan: "}}),
+    json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "Plan: edit app/main.py"}}),
+    json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 45}}),
+]
+c_reason, c_content = "", ""
+for ln in codex_lines:
+    for d in cp.feed_line(ln):
+        c_reason += d.reasoning
+        c_content += d.content
+check("CodexStreamProjector dedupes reasoning/content and captures thread_id + usage",
+      cp.session_id == "thr_abc123"
+      and "Checking files." in c_reason
+      and "git status" in c_reason
+      and "app/main.py" in c_reason
+      and c_content == "Plan: edit app/main.py"
+      and cp.usage["prompt_tokens"] == 120
+      and cp.usage["completion_tokens"] == 45,
+      f"sid={cp.session_id} r={c_reason!r} c={c_content!r} u={cp.usage}")
+
+# 1b. AGY projector
+ap = make_projector("agy")
+assert isinstance(ap, AgyStreamProjector)
+agy_lines = [
+    json.dumps({"event": "init", "init": {"conversation_id": "conv-agy-99"}}),
+    json.dumps({"event": "step_update", "step_update": {"step_type": "thought", "thought_delta": "Planning edits..."}}),
+    json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "tool_name": "invoke_subagent", "tool_info": {"Role": "Backend Fixer"}}}),
+    json.dumps({"event": "step_update", "step_update": {"step_index": 2, "step_type": "tool", "tool_name": "invoke_subagent", "tool_info": {"Role": "Backend Fixer"}}}),
+    json.dumps({"event": "step_update", "step_update": {"step_index": 3, "step_type": "tool", "tool_name": "edit_file", "tool_info": {"Path": "/workspace/app/main.py"}}}),
+    json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Applied edit."}}),
+    json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "conv-agy-99", "usage": {"input_tokens": 200, "output_tokens": 50}}}),
+]
+a_reason, a_content = "", ""
+for ln in agy_lines:
+    for d in ap.feed_line(ln):
+        a_reason += d.reasoning
+        a_content += d.content
+check("AgyStreamProjector streams thinking, deduped native tools/subagents, content, and usage",
+      ap.session_id == "conv-agy-99"
+      and "Planning edits..." in a_reason
+      and a_reason.count("invoke_subagent") == 1
+      and "/workspace/app/main.py" in a_reason
+      and a_content == "Applied edit."
+      and ap.usage["prompt_tokens"] == 200,
+      f"sid={ap.session_id} r={a_reason!r} c={a_content!r} u={ap.usage}")
+
+# 1c. Claude projector (partial stream + subagent forwarding + no double emit on assistant summary)
+clp = make_projector("claude")
+assert isinstance(clp, ClaudeStreamProjector)
+claude_lines = [
+    json.dumps({"type": "system", "subtype": "init", "session_id": "cl-sess-77"}),
+    json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Auditing diff..."}}}),
+    json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_sub1", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "subagent check ok"}}}),
+    json.dumps({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "Bash"}}}),
+    json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "All gates passed."}}}),
+    json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "thinking", "thinking": "Auditing diff..."},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}},
+        {"type": "text", "text": "All gates passed."},
+    ]}}),
+    json.dumps({"type": "result", "session_id": "cl-sess-77", "is_error": False, "result": "All gates passed.", "usage": {"input_tokens": 300, "output_tokens": 60}}),
+]
+cl_reason, cl_content = "", ""
+for ln in claude_lines:
+    for d in clp.feed_line(ln):
+        cl_reason += d.reasoning
+        cl_content += d.content
+check("ClaudeStreamProjector routes subagent chatter to reasoning and prevents duplicate assistant text",
+      clp.session_id == "cl-sess-77"
+      and "Auditing diff..." in cl_reason
+      and "subagent check ok" in cl_reason
+      and "pytest -q" in cl_reason
+      and cl_content == "All gates passed."
+      and clp.usage["prompt_tokens"] == 300,
+      f"sid={clp.session_id} r={cl_reason!r} c={cl_content!r} u={clp.usage}")
+
+
+# ---------------------------------------------------------------- 2. AccountPool
+
+with tempfile.TemporaryDirectory(prefix="htree_acct_") as td:
+    td_p = Path(td)
+    pool = AccountPool(td_p / "accounts.json", auth_root=td_p / "auth", cliproxy_url="http://127.0.0.1:8317", cliproxy_api_key="cpa-secret-key")
+    s1 = pool.add_slot("claude", "claude-1", label="Dev 1", proxy_url="http://user:pass@10.0.0.1:8080", priority=10)
+    s2 = pool.add_slot("claude", "claude-2", label="Dev 2", proxy_url="http://user:pass@10.0.0.2:8080", priority=20)
+    s_res = pool.add_slot("claude", "claude-prod", label="Reserve", priority=30, reserve=True)
+
+    mode_bits = stat.S_IMODE((td_p / "accounts.json").stat().st_mode)
+    check("accounts.json persisted with 0600 permissions", mode_bits == 0o600, oct(mode_bits))
+
+    listed = pool.list_slots("claude")
+    check("list_slots masks proxy password and api_key",
+          all("pass" not in json.dumps(x) and "cpa-secret-key" not in json.dumps(x) for x in listed),
+          str(listed))
+
+    sel1 = pool.select_slot("claude")
+    check("select_slot picks lowest priority primary slot", sel1 is not None and sel1.id == "claude-1", str(sel1))
+
+    pool.bench_slot("claude", "claude-1", "429 rate limit", cooldown_s=300)
+    sel2 = pool.select_slot("claude")
+    check("bench_slot rolls selection to claude-2", sel2 is not None and sel2.id == "claude-2", str(sel2))
+
+    pool.bench_slot("claude", "claude-2", "429 rate limit", cooldown_s=300)
+    sel_none = pool.select_slot("claude", allow_reserve=False)
+    sel_res = pool.select_slot("claude", allow_reserve=True)
+    check("reserve slot fenced off unless allow_reserve=True",
+          sel_none is None and sel_res is not None and sel_res.id == "claude-prod",
+          f"none={sel_none} res={sel_res}")
+
+    pool.switch_preferred("claude", "claude-1")
+    sel_sw = pool.select_slot("claude")
+    check("switch_preferred unbenches and promotes selected slot", sel_sw is not None and sel_sw.id == "claude-1", str(sel_sw))
+
+    env = pool.build_env(s1, "claude", base_env={"PATH": "/usr/bin", "HERMES_SECRET": "nope", "OPENAI_API_KEY": "sk-leak"})
+    check("build_env scrubs HERMES_* & unrelated keys and injects CLAUDE_CONFIG_DIR + proxy + cliproxy",
+          "HERMES_SECRET" not in env
+          and "OPENAI_API_KEY" not in env
+          and env.get("CLAUDE_CONFIG_DIR") == s1.home_dir
+          and env.get("HTTPS_PROXY") == "http://user:pass@10.0.0.1:8080"
+          and env.get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:8317",
+          str(env))
+
+
+# ---------------------------------------------------------------- 3. Forbidden paths & config
+
+with tempfile.TemporaryDirectory(prefix="htree_git_") as td:
+    repo = Path(td) / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    (repo / "protected").mkdir()
+    (repo / "protected" / "guard.py").write_text("SAFE = True\n", encoding="utf-8")
+    (repo / "ok.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    (repo / "protected" / "guard.py").write_text("SAFE = False\n", encoding="utf-8")
+    (repo / "protected" / "rogue.py").write_text("evil = 1\n", encoding="utf-8")
+    (repo / "ok.py").write_text("X = 2\n", encoding="utf-8")
+
+    reverted = enforce_forbidden_paths(repo, ["protected/"])
+    check("enforce_forbidden_paths reverts protected files and preserves allowed edits",
+          len(reverted) == 2
+          and (repo / "protected" / "guard.py").read_text(encoding="utf-8") == "SAFE = True\n"
+          and not (repo / "protected" / "rogue.py").exists()
+          and (repo / "ok.py").read_text(encoding="utf-8") == "X = 2\n",
+          f"reverted={reverted}")
+
+ex_cfg = load_config(ROOT / "config.example.yaml")
+check("config.example.yaml loads cleanly with 3-stage harness-tree and 6 single models",
+      "harness-tree" in ex_cfg.pipelines
+      and len(ex_cfg.pipelines["harness-tree"]) == 3
+      and len(ex_cfg.single_models) >= 6,
+      f"pipelines={list(ex_cfg.pipelines)} singles={list(ex_cfg.single_models)}")
+
+
+# ---------------------------------------------------------------- 4. End-to-End HTTP SSE Server (3-stage pipeline + 429 rollover + resume + question stop)
+
+with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
+    td_p = Path(td)
+    ws = td_p / "workspace"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True, capture_output=True)
+    (ws / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+
+    bins = td_p / "bin"
+    bins.mkdir()
+
+    # Fake codex CLI (supports normal plan AND [QUESTION_FOR_USER] mode)
+    fake_codex = bins / "codex"
+    fake_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "prompt = sys.argv[-1]\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'codex-t1'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'r1', 'type': 'reasoning', 'text': 'Inspecting app.py'}}), flush=True)\n"
+        "if 'ASK_ME' in prompt:\n"
+        "    msg = '[QUESTION_FOR_USER] Which output format do you prefer?'\n"
+        "else:\n"
+        "    msg = 'Step 1: update app.py to print v2.'\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': msg}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 50, 'output_tokens': 20}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(0o755)
+
+    # Fake agy CLI (slot agy-1 returns 429 quota error; slot agy-2 succeeds and edits app.py!)
+    fake_agy = bins / "agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "home = os.environ.get('HOME', '')\n"
+        "if home.endswith('agy-1'):\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': '429 RESOURCE_EXHAUSTED quota limit'}}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "Path('app.py').write_text(\"print('v2')\\n\", encoding='utf-8')\n"
+        "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'agy-c2'}}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'thought', 'thought_delta': 'Spawning Neon worker'}}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'step_type': 'tool', 'tool_name': 'edit_file', 'tool_info': {'Path': 'app.py'}}}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'Updated app.py to v2.'}}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'agy-c2', 'usage': {'input_tokens': 80, 'output_tokens': 25}}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    # Fake claude CLI (echoes --resume if passed, verifies diff)
+    fake_claude = bins / "claude"
+    fake_claude.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "resumed = sys.argv[sys.argv.index('--resume') + 1] if '--resume' in sys.argv else ''\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': resumed or 'cl-s1'}), flush=True)\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'thinking_delta', 'thinking': 'Reviewing app.py diff'}}}), flush=True)\n"
+        "out = f'Verified v2 cleanly (resumed={resumed}).'\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': resumed or 'cl-s1', 'is_error': False, 'result': out, 'usage': {'input_tokens': 90, 'output_tokens': 30}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    cfg = HarnessConfig(
+        host="127.0.0.1",
+        port=0,
+        api_key="test-bearer-token",
+        workspace_dir=ws,
+        state_dir=td_p / "state",
+        cli_commands={"codex": str(fake_codex), "agy": str(fake_agy), "claude": str(fake_claude)},
+        test_commands=["python3 -m py_compile app.py"],
+    )
+    pool = AccountPool(cfg.state_dir / "accounts.json", auth_root=cfg.state_dir / "auth")
+    pool.add_slot("codex", "codex-1", priority=10)
+    pool.add_slot("agy", "agy-1", priority=10)
+    pool.add_slot("agy", "agy-2", priority=20)
+    pool.add_slot("claude", "claude-1", priority=10)
+
+    srv = create_server(cfg, pool=pool)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{port}"
+    hdrs = {"Authorization": "Bearer test-bearer-token", "Content-Type": "application/json"}
+
+    try:
+        # Auth rejection check
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"{base}/v1/chat/completions", data=b"{}", headers={"Content-Type": "application/json"}), timeout=10)
+            check("rejects missing Bearer token with 401", False, "unexpected 200")
+        except urllib.error.HTTPError as he:
+            check("rejects missing Bearer token with 401", he.code == 401, str(he.code))
+
+        # /v1/models check
+        mods = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/models", headers=hdrs), timeout=10).read())
+        mod_ids = {m["id"] for m in mods["data"]}
+        check("/v1/models lists harness-tree and native single models",
+              {"harness-tree", "codex-plan", "agy-neon-xhigh", "claude-opus", "claude-fable"}.issubset(mod_ids),
+              str(sorted(mod_ids)))
+
+        # Full 3-stage SSE streaming + agy-1 -> agy-2 429 auto-rollover
+        req_sse = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "model": "harness-tree",
+                "stream": True,
+                "harness_session_id": "hermes-sess-1",
+                "messages": [{"role": "user", "content": "Upgrade app.py to v2"}],
+            }).encode("utf-8"),
+            headers=hdrs,
+        )
+        sse_reasoning, sse_content, saw_done = "", "", False
+        with urllib.request.urlopen(req_sse, timeout=30) as resp:
+            for raw_ln in resp:
+                ln = raw_ln.decode("utf-8").strip()
+                if not ln.startswith("data: "):
+                    continue
+                payload = ln[6:]
+                if payload == "[DONE]":
+                    saw_done = True
+                    continue
+                obj = json.loads(payload)
+                for ch in obj.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    sse_reasoning += delta.get("reasoning_content") or ""
+                    sse_content += delta.get("content") or ""
+        check("3-stage SSE streams Codex + AGY rollover (agy-1->agy-2) + Opus review live",
+              saw_done
+              and "Inspecting app.py" in sse_reasoning
+              and "agy-1" in sse_reasoning
+              and "Spawning Neon worker" in sse_reasoning
+              and "Reviewing app.py diff" in sse_reasoning
+              and "Verified v2 cleanly" in sse_content
+              and (ws / "app.py").read_text(encoding="utf-8") == "print('v2')\n",
+              f"done={saw_done} content={sse_content!r} reason_len={len(sse_reasoning)}")
+
+        # [QUESTION_FOR_USER] stops after Stage 1
+        req_q = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "model": "harness-tree",
+                "stream": False,
+                "harness_session_id": "hermes-sess-q",
+                "messages": [{"role": "user", "content": "ASK_ME about format"}],
+            }).encode("utf-8"),
+            headers=hdrs,
+        )
+        q_resp = json.loads(urllib.request.urlopen(req_q, timeout=20).read())
+        q_msg = q_resp["choices"][0]["message"]
+        check("[QUESTION_FOR_USER] halts after Stage 1 and returns question",
+              "Which output format" in (q_msg.get("content") or "")
+              and "Spawning Neon worker" not in (q_msg.get("reasoning_content") or ""),
+              str(q_msg))
+
+        # Single model multi-turn --resume continuity
+        for turn_i in (1, 2):
+            req_r = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "claude-opus",
+                    "stream": False,
+                    "harness_session_id": "hermes-resume-test",
+                    "messages": [{"role": "user", "content": f"turn {turn_i}"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            r_resp = json.loads(urllib.request.urlopen(req_r, timeout=20).read())
+            r_txt = r_resp["choices"][0]["message"]["content"]
+            if turn_i == 2:
+                check("single-harness session passes --resume <id> on follow-up turn",
+                      "resumed=cl-s1" in r_txt, r_txt)
+
+        # Hermes plugin root __init__.py integration test
+        os.environ["HARNESS_TREE_BASE_URL"] = f"{base}/v1"
+        os.environ["HARNESS_TREE_API_KEY"] = "test-bearer-token"
+        try:
+            plug = _load_root_plugin()
+            prof = plug.build_profile()
+            check("Hermes plugin ProviderProfile sets base_url and build_extra_body",
+                  prof.name == "harness-tree"
+                  and prof.base_url == f"{base}/v1"
+                  and prof.build_extra_body(session_id="abc") == {"harness_session_id": "abc"},
+                  f"name={prof.name} url={prof.base_url}")
+
+            registered_tools = {}
+            class _FakeCtx:
+                def register_tool(self, name, **kw):
+                    registered_tools[name] = kw["handler"]
+            plug.register(_FakeCtx())
+            tool_res = registered_tools["harness_accounts"](action="list", provider="agy")
+            check("harness_accounts plugin tool lists slots over live HTTP",
+                  "agy-1" in json.dumps(tool_res) and "agy-2" in json.dumps(tool_res),
+                  str(tool_res))
+        finally:
+            os.environ.pop("HARNESS_TREE_BASE_URL", None)
+            os.environ.pop("HARNESS_TREE_API_KEY", None)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------------------------------------------------------------- Report
+
+failed = [r for r in results if not r[1]]
+for name, ok, detail in results:
+    if not ok:
+        print(f"FAIL  {name}  {detail}")
+print(f"\n{len(results) - len(failed)}/{len(results)} harness-tree checks passed.")
+sys.exit(1 if failed else 0)
