@@ -1103,6 +1103,55 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(fourth.returncode, 0, fourth.stderr)
             self.assertFalse((no_provider / "plugins" / "model-providers").exists())
 
+    def test_vps_as_root_writes_as_the_profile_owner(self) -> None:
+        # Fake `id` (root) and `runuser` (records its arguments and drops `-u USER --`): the
+        # script must stage its sources and re-run itself as the profile owner, never copying
+        # into the owner's home as root.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            bins = tmp_p / "bin"
+            bins.mkdir()
+            log = tmp_p / "runuser.log"
+            (bins / "id").write_text(
+                "#!/bin/sh\n"
+                "if [ -n \"$JAVY_PLUGINS_AS_TARGET\" ]; then\n"
+                "  case \"$1\" in -u) echo 1000;; -un) echo javydev;; *) exit 0;; esac; exit 0\n"
+                "fi\n"
+                "case \"$1\" in -u) echo 0;; -un) echo root;; *) exit 0;; esac\n"
+            )
+            (bins / "runuser").write_text(
+                "#!/bin/sh\n"
+                f"echo \"$@\" >> {log}\n"
+                "[ \"$1\" = -u ] && shift 2\n"
+                "[ \"$1\" = -- ] && shift\n"
+                "exec \"$@\"\n"
+            )
+            for name in ("id", "runuser"):
+                (bins / name).chmod(0o755)
+            home = tmp_p / "javydev" / ".hermes"
+            home.mkdir(parents=True)
+            env = {k: v for k, v in os.environ.items() if k not in {"HERMES_HOME", "JAVY_PLUGINS_AS_TARGET"}}
+            env["PATH"] = f"{bins}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(INSTALL_SCRIPT), "vps", "--hermes-home", str(home), "--no-enable"],
+                capture_output=True, text=True, timeout=120, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("running as javydev", proc.stdout)
+            calls = log.read_text().splitlines()
+            self.assertEqual(len(calls), 1, calls)
+            self.assertTrue(calls[0].startswith("-u javydev -- env JAVY_PLUGINS_AS_TARGET=1"), calls[0])
+            self.assertIn("--no-enable", calls[0])
+            self.assertNotIn(str(ROOT), calls[0])  # runs the staged copy, not the repo checkout
+            router_dir = home / "plugins" / "javy-task-router"
+            self.assertEqual((router_dir / "__init__.py").read_bytes(), ROUTER_PATH.read_bytes())
+            self.assertEqual(
+                (home / "plugins" / "model-providers" / "harness-tree" / "__init__.py").read_bytes(),
+                (ROOT / "__init__.py").read_bytes(),
+            )
+            staged = calls[0].split(" bash ", 1)[1].split(" ", 1)[0]
+            self.assertFalse(Path(staged).exists(), "staging dir must be removed")
+
     def test_vps_requires_an_existing_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             proc = self.run_script("vps", "--hermes-home", str(Path(tmp) / "missing"), "--no-enable")

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import os
 import queue
@@ -21,11 +20,18 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from . import fanout, landing
-from .accounts import AccountPool
+from . import failures as F
+from . import fanout, landing, procs
+from .accounts import AccountPool, AccountStateError
 from .config import HarnessConfig, StageConfig
-from .projectors import QuotaLimitError, StreamDelta
-from .runner import StageExecutionError, _matches_forbidden_prefix, enforce_forbidden_paths, stream_stage
+from .failures import StageFailure
+from .projectors import StreamDelta
+from .runner import (
+    _matches_forbidden_prefix,
+    enforce_forbidden_paths,
+    stream_stage,
+    terminate_all_cli,
+)
 
 QUESTION_MARKER = "[QUESTION_FOR_USER]"
 FORWARD_MARKER = "[FORWARD_TO_TREE]"
@@ -317,6 +323,21 @@ def new_chat_fallback(task: str) -> str:
     )
 
 
+# Rows the Hermes javy-task-router plugin leaves in the main chat's history.
+_NEW_CHAT_FALLBACK_PREFIX = "couldn't open a new chat automatically"
+_ROUTER_DONE_PREFIXES = ("✓ new chat ", "⏳ new chat ")
+
+
+def _is_routing_noise(role: str, text: str) -> bool:
+    """A withheld user row or a router status reply: never a task, never chat context."""
+    low = (text or "").strip().lower()
+    if role == "user":
+        return low.startswith(_WITHHELD_PREFIX)
+    if role == "assistant":
+        return low.startswith(_ROUTER_DONE_PREFIXES)
+    return False
+
+
 def _is_answer_or_placeholder(text: str) -> bool:
     norm = _normalize_answer(text)
     return (
@@ -351,21 +372,50 @@ def parse_main_route(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str
     if norm not in HERE_ANSWERS and norm not in NEW_ANSWERS:
         return "", messages, ""
 
-    idx_asst = -1
+    # The pending route question: the last assistant reply, looking past the harness's own
+    # "couldn't open a new chat" fallback (and the answers/withheld rows around it), so
+    # `here` after a failed `new` still runs the task here. A router reply ("✓/⏳ New chat")
+    # means the task already went to a new chat: nothing is pending here then.
+    idx_route = -1
+    bang_task: tuple[int, str] | None = None
     for idx in range(idx_user - 1, -1, -1):
         msg = messages[idx]
-        if isinstance(msg, dict) and str(msg.get("role", "")).strip().lower() == "assistant":
-            if _extract_text_content(msg.get("content")).strip():
-                idx_asst = idx
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "")).strip().lower()
+        text = _extract_text_content(msg.get("content")).strip()
+        if not text or role not in {"user", "assistant"}:
+            continue
+        if role == "assistant":
+            if ROUTE_DIRECTIVE in text:
+                idx_route = idx
                 break
-    pending = idx_asst != -1 and ROUTE_DIRECTIVE in _extract_text_content(messages[idx_asst].get("content"))
-    if not pending:
+            if text.lower().startswith(_NEW_CHAT_FALLBACK_PREFIX):
+                continue
+            if text.lower().startswith("⏳ new chat ") and norm in NEW_ANSWERS:
+                continue
+            break
+        bang_prev = _NEW_TASK_RE.match(text)
+        if bang_prev:
+            bang_task = (idx, bang_prev.group(1).strip())
+            break
+        if _is_answer_or_placeholder(text):
+            continue
+        break
+    if bang_task is not None:
+        # `here` / `new` after the fallback for a `!new <task>` message.
+        b_idx, b_text = bang_task
+        if norm in NEW_ANSWERS:
+            return "new", [], b_text
+        cut = list(messages[:b_idx]) + [{**messages[b_idx], "content": b_text}]
+        return "here", cut, b_text
+    if idx_route == -1:
         if norm in {"new", "new chat"}:
             return "nothing_pending", [], ""
         return "", messages, ""
 
     idx_task = -1
-    for idx in range(idx_asst - 1, -1, -1):
+    for idx in range(idx_route - 1, -1, -1):
         msg = messages[idx]
         if not isinstance(msg, dict) or str(msg.get("role", "")).strip().lower() != "user":
             continue
@@ -507,6 +557,8 @@ def _extract_user_prompt(messages: list[dict[str, Any]], *, include_context: boo
             if cleaned_sys:
                 system_notes.append(cleaned_sys)
         else:
+            if _is_routing_noise(role, text):
+                continue
             if role == "user":
                 last_user_idx = len(history_pairs)
             history_pairs.append((role or "user", text))
@@ -960,20 +1012,58 @@ def _no_ai_credits(stage: StageConfig) -> StageConfig:
     return replace(stage, extra_settings=extra)
 
 
-def _stream_stage_params() -> frozenset[str]:
-    target = stream_stage
-    cached = getattr(target, "__harness_params__", None)
-    if isinstance(cached, frozenset):
-        return cached
-    try:
-        names = frozenset(inspect.signature(target).parameters)
-    except (TypeError, ValueError):
-        names = frozenset()
-    try:
-        setattr(target, "__harness_params__", names)
-    except (AttributeError, TypeError):
-        pass
-    return names
+# Failure kinds after which the runner has already tried every account of the provider:
+# another attempt of the same provider in this stage cannot help.
+_PROVIDER_DEAD_KINDS: frozenset[str] = F.ACCOUNT_KINDS | {F.CLI_MISSING}
+# Failure kinds the runner does not retry itself but a fresh run of the same candidate may fix.
+_PIPELINE_RETRY_KINDS: frozenset[str] = frozenset({F.READONLY_VIOLATION})
+
+
+class _HarnessProblem(ValueError):
+    """A stage attempt the CLI finished but the harness rejects (no usable output...)."""
+
+
+def _stopping(cancel_event: threading.Event | None, meta: dict[str, Any] | None = None) -> bool:
+    """Stop pressed, client gone, server shutting down, or the runner reported a cancel."""
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    if procs.shutting_down():
+        return True
+    return bool(meta) and meta.get("outcome") == "cancelled"
+
+
+def _attempt_policy(exc: BaseException) -> tuple[str, bool, bool, bool]:
+    """``(kind, retry_same_candidate, provider_dead, fallback_ok)`` for a failed stage attempt.
+
+    The runner already retried the provider's other accounts (quota/auth/rate), a missing
+    resume session, and one crash/stall/empty answer before it raised, so the pipeline only
+    retries the same candidate for failures the runner leaves alone (a read-only stage that
+    edited files) or for problems it found itself (harness errors, no usable output).
+    """
+    kind = F.failure_kind_of(exc)
+    if not isinstance(exc, StageFailure):
+        if isinstance(exc, FileNotFoundError):
+            return F.CLI_MISSING, False, True, True
+        return kind, True, False, True
+    return kind, kind in _PIPELINE_RETRY_KINDS, kind in _PROVIDER_DEAD_KINDS, F.should_fallback(exc)
+
+
+def _attempt_reason(exc: BaseException) -> str:
+    """One line (secrets masked) saying why a stage attempt failed."""
+    if isinstance(exc, StageFailure):
+        text = str(exc) or exc.summary()
+        if exc.attempts > 1:
+            text = f"{text.rstrip('. ')} ({exc.attempts} tries)"
+        return _short(text, 300)
+    text = F.redact(str(exc) or type(exc).__name__)
+    if isinstance(exc, (FileNotFoundError, ValueError)):
+        return _short(text, 300)
+    return _short(f"harness error {type(exc).__name__}: {text}", 300)
+
+
+def _mid_answer_note(stage_name: str, provider: str, why: str) -> str:
+    why = F.one_line(why.replace("⟳", "").strip(), 200).rstrip(" .…")
+    return f"\n\n⚠ {stage_name} ({provider}) stopped mid-answer{': ' + why if why else ''}. Its answer starts over below.\n\n"
 
 
 @dataclass
@@ -1323,6 +1413,25 @@ class HarnessOrchestrator:
     def begin_shutdown(self) -> None:
         """Turns stopped from now on are recorded as interrupted (resumable), not cancelled."""
         self._shutting_down = True
+
+    def shutdown(self, timeout_s: float = 8.0) -> int:
+        """Process exit: mark running turns interrupted, then kill every agent CLI tree still alive.
+
+        Running turns see the runner's shutdown flag as a cancel: their stage ends, the chat's
+        worktree goes back to the last finished stage and the turn record says ``interrupted``,
+        so ``continue`` resumes it after the restart. Returns the number of CLI trees killed.
+        Only for the server's exit path: the runner refuses to start CLIs afterwards.
+        """
+        self.begin_shutdown()
+        killed = terminate_all_cli("harness shutdown")
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            with self._turns_lock:
+                busy = any(count > 0 for count in self._running_chats.values())
+            if not busy:
+                break
+            time.sleep(0.1)
+        return killed
 
     @staticmethod
     def _log(message: str) -> None:
@@ -2135,23 +2244,29 @@ class HarnessOrchestrator:
         meta: dict[str, Any],
         preferred_slot_id: str = "",
         fresh_prompt: str | None = None,
-        read_only: bool = False,
         exclude_slot_ids: tuple[str, ...] = (),
+        rollback_on_retry: bool = False,
     ) -> Iterator[StreamDelta]:
-        """``runner.stream_stage`` with this stage's timeout and the runner features it supports."""
-        kwargs: dict[str, Any] = {
-            "resume_id": resume_id,
-            "cancel_event": cancel_event,
-            "preferred_slot_id": preferred_slot_id,
-            "fresh_prompt": fresh_prompt,
-            "meta": meta,
-        }
-        params = _stream_stage_params()
-        if read_only and "read_only" in params:
-            kwargs["read_only"] = True
-        if exclude_slot_ids and "exclude_slot_ids" in params:
-            kwargs["exclude_slot_ids"] = tuple(exclude_slot_ids)
-        return stream_stage(self._stage_cfg(cand.mode), self.pool, cand, prompt, cwd, **kwargs)
+        """``runner.stream_stage`` with this stage mode's wall-clock limit.
+
+        The runner retries other accounts itself (yielding ``restart`` deltas), undoes edits a
+        read-only gate/plan stage made (auto guard), and with ``rollback_on_retry`` resets a
+        writing stage to its start state before each of its own retries.
+        """
+        return stream_stage(
+            self._stage_cfg(cand.mode),
+            self.pool,
+            cand,
+            prompt,
+            cwd,
+            resume_id=resume_id,
+            cancel_event=cancel_event,
+            preferred_slot_id=preferred_slot_id,
+            fresh_prompt=fresh_prompt,
+            meta=meta,
+            exclude_slot_ids=tuple(exclude_slot_ids),
+            rollback_on_retry=rollback_on_retry,
+        )
 
     def _log_attempt(
         self,
@@ -2181,6 +2296,8 @@ class HarnessOrchestrator:
         session_id: str,
         cwd: Path,
         cancel_event: threading.Event | None,
+        *,
+        rollback_on_retry: bool = False,
     ) -> Iterator[StreamDelta]:
         session_key = _provider_session_key(stage.provider, stage.mode)
         resume_id = self.sessions.get_provider_session(session_id, session_key)
@@ -2193,10 +2310,9 @@ class HarnessOrchestrator:
 
         captured_session_id = ""
         run_meta: dict[str, Any] = {}
+        emitted_content = False
         try:
-            for delta in stream_stage(
-                self.cfg,
-                self.pool,
+            for delta in self._stream_stage(
                 stage,
                 prompt,
                 cwd,
@@ -2205,13 +2321,29 @@ class HarnessOrchestrator:
                 preferred_slot_id=pinned_slot,
                 fresh_prompt=fresh_prompt,
                 meta=run_meta,
+                rollback_on_retry=rollback_on_retry,
             ):
+                if delta.restart:
+                    captured_session_id = ""
+                    if emitted_content:
+                        emitted_content = False
+                        yield StreamDelta(content=_mid_answer_note(stage.name, stage.provider, delta.reasoning))
                 if delta.session_id:
                     captured_session_id = delta.session_id
+                if delta.content:
+                    emitted_content = True
                 yield delta
-        except (FileNotFoundError, QuotaLimitError, StageExecutionError, ValueError) as exc:
-            yield StreamDelta(is_error=True, error_text=str(exc))
+        except Exception as exc:  # noqa: BLE001 - one clear line, whatever went wrong
+            if _stopping(cancel_event, run_meta):
+                return
+            if not isinstance(exc, (StageFailure, FileNotFoundError, ValueError)):
+                self._log(f"single model {stage.name} harness error: {type(exc).__name__}: {exc}")
+            text = F.describe_failure(exc, stage.name) if isinstance(exc, StageFailure) else _attempt_reason(exc)
+            yield StreamDelta(is_error=True, error_text=text)
             return
+        if _stopping(cancel_event, run_meta):
+            return
+        captured_session_id = str(run_meta.get("session_id") or captured_session_id)
 
         if captured_session_id:
             self.sessions.set_provider_session(session_id, session_key, captured_session_id)
@@ -2377,6 +2509,9 @@ class HarnessOrchestrator:
         stage_before_merge = self._isolation_active() and cwd != self.cfg.workspace_dir
         base_ref = "HEAD"
         if is_git_repo and any(_stage_writes(branch) for branch in branches):
+            # Patches the runner saves between retries (.harness_tree/failed/) must never be
+            # merged back as branch work.
+            _ensure_git_exclude(cwd, ".harness_tree/")
             snap_sha, snap_err = landing.snapshot_worktree(
                 cwd,
                 author_name=self.cfg.git_author_name,
@@ -2394,7 +2529,7 @@ class HarnessOrchestrator:
             self._sweep_stale_branch_worktrees(wt_root, cwd)
 
         def _cancelled() -> bool:
-            return cancel_event is not None and cancel_event.is_set()
+            return _stopping(cancel_event)
 
         def _say(branch_idx: int, name: str, text: str) -> None:
             event_q.put(("delta", branch_idx, name, StreamDelta(reasoning=text)))
@@ -2446,17 +2581,31 @@ class HarnessOrchestrator:
 
                 candidates = self._stage_candidates(branch_stage)
                 attempts = self._candidate_attempts(candidates)
+                dead_providers: set[str] = set()
+                exhausted: set[int] = set()
+                failed_slots: dict[str, list[str]] = {}
+
+                def _next_after(pos: int) -> tuple[StageConfig, int] | None:
+                    for later in attempts[pos + 1 :]:
+                        if later[0].provider not in dead_providers and id(later[0]) not in exhausted:
+                            return later
+                    return None
+
+                tried = False
                 for att_idx, (cand, attempt_no) in enumerate(attempts):
                     if _cancelled():
                         branch_cancelled = True
                         break
-                    next_att = attempts[att_idx + 1] if att_idx + 1 < len(attempts) else None
+                    if cand.provider in dead_providers or id(cand) in exhausted:
+                        continue
 
                     if not self._cli_available(cand.provider):
                         last_err = (
                             f"CLI binary '{self.cfg.cli_command_for(cand.provider)}' "
                             f"for provider '{cand.provider}' not found in PATH."
                         )
+                        dead_providers.add(cand.provider)
+                        next_att = _next_after(att_idx)
                         if next_att is not None:
                             _say(
                                 branch_idx,
@@ -2494,10 +2643,11 @@ class HarnessOrchestrator:
                         + (f" · attempt {attempt_no + 1}" if attempt_no else "")
                         + "\n",
                     )
-                    if temp_wt is not None and temp_start and att_idx:
+                    if temp_wt is not None and temp_start and tried:
                         # A failed attempt's partial edits never leak into the retry.
                         landing.run_git(temp_wt, "reset", "--hard", "-q", temp_start)
                         landing.run_git(temp_wt, "clean", "-fdq")
+                    tried = True
 
                     branch_content_chunks = []
                     branch_usage = None
@@ -2511,7 +2661,14 @@ class HarnessOrchestrator:
                             resume_id="",
                             cancel_event=cancel_event,
                             meta=run_meta,
+                            exclude_slot_ids=tuple(failed_slots.get(cand.provider, [])),
+                            # The branch's temporary worktree is its own: reset it between the
+                            # runner's retries (another account after a crash or a limit).
+                            rollback_on_retry=temp_wt is not None,
                         ):
+                            if delta.restart:
+                                branch_content_chunks = []
+                                branch_usage = None
                             if delta.usage:
                                 branch_usage = delta.usage
                             if delta.reasoning:
@@ -2521,28 +2678,38 @@ class HarnessOrchestrator:
                                 event_q.put(("delta", branch_idx, branch_stage.name, StreamDelta(reasoning=delta.content)))
                             if delta.is_error:
                                 event_q.put(("delta", branch_idx, branch_stage.name, delta))
-                        if _cancelled():
+                        if _cancelled() or _stopping(None, run_meta):
                             last_err = "cancelled"
                             branch_cancelled = True
                             break
                         if not "".join(branch_content_chunks).strip() and branch_stage.mode != "exec":
-                            raise StageExecutionError(
-                                f"[{cand.provider}] returned no output", provider=cand.provider
-                            )
+                            raise _HarnessProblem(f"[{cand.provider}] returned no output")
                         self._log_attempt(stage, cand, run_meta, started, "ok", branch=branch_stage.name)
                         branch_succeeded = True
                         break
-                    except (FileNotFoundError, QuotaLimitError, StageExecutionError, ValueError) as exc:
-                        last_err = str(exc)
-                        self._log_attempt(stage, cand, run_meta, started, f"failed: {exc}", branch=branch_stage.name)
-                        if _cancelled():
+                    except Exception as exc:  # noqa: BLE001 - one branch's failure never stops the others
+                        if _cancelled() or _stopping(None, run_meta):
+                            last_err = "cancelled"
                             branch_cancelled = True
                             break
+                        reason = _attempt_reason(exc)
+                        kind, retry_same, provider_dead, fallback_ok = _attempt_policy(exc)
+                        last_err = reason
+                        self._log_attempt(stage, cand, run_meta, started, f"failed({kind}): {reason}", branch=branch_stage.name)
+                        if isinstance(exc, AccountStateError) or not fallback_ok:
+                            break
+                        if provider_dead:
+                            dead_providers.add(cand.provider)
+                        if not retry_same:
+                            exhausted.add(id(cand))
+                        if run_meta.get("slot_id"):
+                            failed_slots.setdefault(cand.provider, []).append(str(run_meta["slot_id"]))
+                        next_att = _next_after(att_idx)
                         if next_att is not None:
                             _say(
                                 branch_idx,
                                 branch_stage.name,
-                                f"\n⚠ [{branch_stage.name}] {cand.provider} failed ({_short(str(exc))}) "
+                                f"\n⚠ [{branch_stage.name}] {cand.provider} failed ({_short(reason)}) "
                                 f"→ {'retrying' if next_att[0] is cand else 'falling back to ' + next_att[0].provider + '/' + next_att[0].model}...\n",
                             )
                             continue
@@ -2919,21 +3086,33 @@ class HarnessOrchestrator:
     ) -> Generator[StreamDelta, None, dict[str, Any]]:
         """Run one (non-parallel) stage: every account/candidate in turn until one succeeds.
 
-        A crash, stall, timeout, sandbox or auth failure, quota, empty output, or a read-only
-        stage that changed files counts as a failed attempt; the next attempt (same provider,
-        another account when the runner supports it, then each fallback provider) starts
-        from the stage's starting state when the chat owns its worktree.
+        The runner handles the provider's accounts: quota/auth/rate limits roll over to the
+        next account, a missing resume session restarts fresh, and one crash/stall/empty
+        answer is retried (another account when there is one); each of those yields a
+        ``restart`` delta, which drops the text collected so far. What reaches this loop is a
+        typed failure (``failures.StageFailure``): the next fallback provider runs then. Only a
+        read-only stage that edited files, or a problem the harness found itself (no usable
+        output, a harness error), is retried on the same candidate (``stage_retries``).
+        Every retry starts from the stage's start state when the chat owns its worktree.
         """
         attempts = self._candidate_attempts(self._stage_candidates(stage))
         read_only = stage.mode in {"gate", "plan"}
         writes = _stage_writes(stage)
         errors: list[str] = []
         dead_providers: set[str] = set()
+        exhausted: set[int] = set()  # id() of candidates whose same-candidate retries are pointless
         failed_slots: dict[str, list[str]] = {}
+
+        def _remaining(after: int) -> list[tuple[StageConfig, int]]:
+            return [
+                a for a in attempts[after + 1 :]
+                if a[0].provider not in dead_providers and id(a[0]) not in exhausted
+            ]
+
         for att_idx, (cand, attempt_no) in enumerate(attempts):
-            if cancel_event is not None and cancel_event.is_set():
+            if _stopping(cancel_event):
                 return {"cancelled": True}
-            if cand.provider in dead_providers:
+            if cand.provider in dead_providers or id(cand) in exhausted:
                 continue
 
             if not self._cli_available(cand.provider):
@@ -2942,7 +3121,7 @@ class HarnessOrchestrator:
                     f"'{cand.provider}' not found in PATH"
                 )
                 dead_providers.add(cand.provider)
-                remaining = [a for a in attempts[att_idx + 1 :] if a[0].provider not in dead_providers]
+                remaining = _remaining(att_idx)
                 if remaining:
                     yield StreamDelta(
                         reasoning=(
@@ -2952,7 +3131,7 @@ class HarnessOrchestrator:
                     )
                 continue
 
-            if att_idx and own_worktree and pre_snap and writes:
+            if errors and own_worktree and pre_snap and writes:
                 ok, err = landing.restore_worktree_state(cwd, pre_snap)
                 if not ok:
                     yield StreamDelta(reasoning=f"\n⚠ Could not reset the worktree before retrying: {err}\n")
@@ -2960,7 +3139,11 @@ class HarnessOrchestrator:
             session_key = _provider_session_key(cand.provider, cand.mode)
             resume_id = self.sessions.get_provider_session(session_id, session_key) if attempt_no == 0 else ""
             pinned = self.sessions.get_provider_session(session_id, session_key + "@slot") if attempt_no == 0 else ""
-            stage_prompt, fresh_prompt = build_prompt(cand, bool(resume_id), att_idx > 0 and not own_worktree)
+            stage_prompt, fresh_prompt = build_prompt(cand, bool(resume_id), bool(errors) and not own_worktree)
+            if fresh_prompt is None and writes and not own_worktree:
+                # The runner's own retries (crash, other account) cannot reset a shared checkout:
+                # tell a restarted agent that a stopped attempt may have left edits behind.
+                fresh_prompt = build_prompt(cand, False, True)[0]
 
             header = _format_stage_header(stage_num, total_stages, cand)
             if attempt_no:
@@ -2974,6 +3157,9 @@ class HarnessOrchestrator:
             meta: dict[str, Any] = {}
             started = time.monotonic()
             emitted_content = False
+            problem = ""  # a failure the harness found after the CLI itself succeeded
+            changed: list[str] = []
+            output = ""
             try:
                 for delta in self._stream_stage(
                     cand,
@@ -2984,9 +3170,18 @@ class HarnessOrchestrator:
                     meta=meta,
                     preferred_slot_id=pinned,
                     fresh_prompt=fresh_prompt if fresh_prompt is not None else stage_prompt,
-                    read_only=read_only,
                     exclude_slot_ids=tuple(failed_slots.get(cand.provider, [])),
+                    rollback_on_retry=own_worktree and writes,
                 ):
+                    if delta.restart:
+                        # The runner starts this stage over (another account / fresh session):
+                        # what it said so far is void.
+                        chunks = []
+                        stage_usage = None
+                        captured = ""
+                        if show_content and emitted_content:
+                            emitted_content = False
+                            yield StreamDelta(content=_mid_answer_note(stage.name, cand.provider, delta.reasoning))
                     if delta.session_id:
                         captured = delta.session_id
                     if delta.usage:
@@ -3002,7 +3197,7 @@ class HarnessOrchestrator:
                             yield StreamDelta(reasoning=delta.content)
                     if delta.is_error:
                         yield StreamDelta(reasoning=f"\n⚠ {delta.error_text or 'CLI error'}\n")
-                if cancel_event is not None and cancel_event.is_set():
+                if _stopping(cancel_event, meta):
                     self._log_attempt(stage, cand, meta, started, "cancelled")
                     return {"cancelled": True}
                 output = "".join(chunks).strip()
@@ -3012,51 +3207,52 @@ class HarnessOrchestrator:
                     # A shared checkout's HEAD moves when landed work is fast-forwarded into it.
                     changed = [path for path in changed if path != "HEAD"]
                 if read_only and changed:
+                    # The runner's read-only guard undoes edits in a chat worktree; this catches
+                    # whatever is left (guard off in a legacy shared checkout).
                     shown = ", ".join(changed[:6])
                     if own_worktree and pre_snap:
                         landing.restore_worktree_state(cwd, pre_snap)
-                        raise StageExecutionError(
-                            f"read-only stage changed files ({shown}); undone", provider=cand.provider
+                        problem = f"[{cand.provider}] read-only stage changed files ({shown}); undone"
+                    elif not self._other_chats_running(session_id):
+                        problem = f"[{cand.provider}] read-only stage changed files ({shown}); check them"
+                    else:
+                        yield StreamDelta(
+                            reasoning=f"\n⚠ Files changed while the read-only {stage.name} ran (maybe another chat): {shown}\n"
                         )
-                    if not self._other_chats_running(session_id):
-                        raise StageExecutionError(
-                            f"read-only stage changed files ({shown}); check them", provider=cand.provider
-                        )
-                    yield StreamDelta(
-                        reasoning=f"\n⚠ Files changed while the read-only {stage.name} ran (maybe another chat): {shown}\n"
-                    )
-                if not output and (cand.mode != "exec" or not changed):
-                    raise StageExecutionError(f"[{cand.provider}] returned no output", provider=cand.provider)
+                if not problem and not output and (cand.mode != "exec" or not changed):
+                    problem = f"[{cand.provider}] returned no output"
             except Exception as exc:  # noqa: BLE001 - any failure of one attempt moves on to the next
-                if cancel_event is not None and cancel_event.is_set():
+                if _stopping(cancel_event, meta):
                     self._log_attempt(stage, cand, meta, started, "cancelled")
                     return {"cancelled": True}
-                reason = _short(str(exc) or type(exc).__name__, 300)
-                if not isinstance(exc, (FileNotFoundError, QuotaLimitError, StageExecutionError, ValueError)):
-                    reason = f"harness error {type(exc).__name__}: {reason}"
+                reason = _attempt_reason(exc)
+                kind, retry_same, provider_dead, fallback_ok = _attempt_policy(exc)
                 errors.append(reason)
-                self._log_attempt(stage, cand, meta, started, f"failed: {reason}")
-                if isinstance(exc, (QuotaLimitError, FileNotFoundError)):
+                self._log_attempt(stage, cand, meta, started, f"failed({kind}): {reason}")
+                if isinstance(exc, AccountStateError):
+                    # accounts.json is unusable: every provider would fail the same way.
+                    break
+                if not fallback_ok:
+                    return {"cancelled": True}
+                if provider_dead:
                     dead_providers.add(cand.provider)
+                if not retry_same:
+                    exhausted.add(id(cand))
                 if meta.get("slot_id"):
                     failed_slots.setdefault(cand.provider, []).append(str(meta["slot_id"]))
-                remaining = [a for a in attempts[att_idx + 1 :] if a[0].provider not in dead_providers]
-                next_att = remaining[0] if remaining else None
-                if next_att is not None:
-                    target = (
-                        f"retrying {cand.provider}" if next_att[0] is cand
-                        else f"falling back to {next_att[0].provider} / {next_att[0].model}"
-                    )
-                    if emitted_content:
-                        yield StreamDelta(
-                            content=f"\n\n⚠ {stage.name} ({cand.provider}) stopped mid-answer: {reason}. {target}…\n\n"
-                        )
-                    yield StreamDelta(
-                        reasoning=f"\n⚠ [{cand.provider}] Stage '{cand.name}' failed ({reason}) → {target}...\n"
-                    )
+                yield from self._announce_next(stage, cand, reason, _remaining(att_idx), emitted_content)
+                continue
+
+            if problem:
+                errors.append(problem)
+                self._log_attempt(stage, cand, meta, started, f"failed(harness): {problem}")
+                if meta.get("slot_id"):
+                    failed_slots.setdefault(cand.provider, []).append(str(meta["slot_id"]))
+                yield from self._announce_next(stage, cand, problem, _remaining(att_idx), emitted_content)
                 continue
 
             self._log_attempt(stage, cand, meta, started, "ok")
+            captured = str(meta.get("session_id") or captured)
             if captured:
                 self.sessions.set_provider_session(session_id, session_key, captured)
                 if meta.get("slot_id"):
@@ -3076,6 +3272,25 @@ class HarnessOrchestrator:
         else:
             error = f"{errors[0].rstrip('. ')}; {len(errors) - 1} more attempt(s) failed, last: {errors[-1].rstrip('. ')}"
         return {"succeeded": False, "error": error}
+
+    def _announce_next(
+        self,
+        stage: StageConfig,
+        cand: StageConfig,
+        reason: str,
+        remaining: list[tuple[StageConfig, int]],
+        emitted_content: bool,
+    ) -> Iterator[StreamDelta]:
+        """Say what runs next after a failed attempt (nothing when the stage is out of options)."""
+        if not remaining:
+            return
+        nxt = remaining[0][0]
+        target = f"retrying {cand.provider}" if nxt is cand else f"falling back to {nxt.provider} / {nxt.model}"
+        if emitted_content:
+            yield StreamDelta(
+                content=f"\n\n⚠ {stage.name} ({cand.provider}) stopped mid-answer: {reason}. {target}…\n\n"
+            )
+        yield StreamDelta(reasoning=f"\n⚠ [{cand.provider}] Stage '{cand.name}' failed ({reason}) → {target}...\n")
 
     def _run_test_commands(
         self,
@@ -3123,7 +3338,7 @@ class HarnessOrchestrator:
             next_note = started + _LAND_KEEPALIVE_S
             while proc.poll() is None:
                 now = time.monotonic()
-                if cancel_event is not None and cancel_event.is_set():
+                if _stopping(cancel_event):
                     cancelled = True
                 elif now - started > timeout:
                     timed_out = True
@@ -3396,7 +3611,7 @@ class HarnessOrchestrator:
         try:
             for idx in range(start_idx, total_stages):
                 stage = stages[idx]
-                if cancel_event is not None and cancel_event.is_set():
+                if _stopping(cancel_event):
                     return
 
                 stage_num = idx + 1
@@ -3502,7 +3717,7 @@ class HarnessOrchestrator:
                     # Read-only gates may run in the shared checkout; everything past the
                     # gate (plan files, edits, reviews) runs in the chat's own worktree.
                     if not (yield from self._ensure_turn_worktree(turn, cancel_event)):
-                        if not (cancel_event is not None and cancel_event.is_set()):
+                        if not _stopping(cancel_event):
                             _save(status=TURN_FAILED, error="could not set up the chat's worktree")
                         return
                     cwd = turn.cwd
@@ -3641,7 +3856,7 @@ class HarnessOrchestrator:
                 if writes:
                     reverted_now = yield from self._guard_stage_writes(stage, cwd, pre_head, own, turn)
 
-                if result.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+                if result.get("cancelled") or _stopping(cancel_event):
                     if own and cur_snap:
                         yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
                     return
@@ -3722,7 +3937,7 @@ class HarnessOrchestrator:
                             failures = yield from self._run_test_commands(cwd, cancel_event)
                             if own and test_snap:
                                 landing.restore_worktree_state(cwd, test_snap)  # drop files the tests wrote
-                            if cancel_event is not None and cancel_event.is_set():
+                            if _stopping(cancel_event):
                                 if own and cur_snap:
                                     yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
                                 return
@@ -3758,7 +3973,7 @@ class HarnessOrchestrator:
                                 pre_snap="",
                             )
                             yield from self._guard_stage_writes(stage, cwd, pre_fix_head, own, turn)
-                            if fix.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+                            if fix.get("cancelled") or _stopping(cancel_event):
                                 if own and cur_snap:
                                     yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
                                 return
@@ -3843,11 +4058,23 @@ class HarnessOrchestrator:
                 writes = _stage_writes(stage)
                 if writes and not (yield from self._ensure_turn_worktree(turn, cancel_event)):
                     return
+                own = writes and self._own_worktree(turn, turn.cwd)
+                start_snap = self._snapshot(turn.cwd) if own else ""
+                pre_head = landing.rev_parse(turn.cwd, "HEAD") if writes and (turn.cwd / ".git").exists() else ""
                 had_error = False
-                for delta in self._run_single_model(stage, messages, session_id, turn.cwd, cancel_event):
+                for delta in self._run_single_model(
+                    stage, messages, session_id, turn.cwd, cancel_event, rollback_on_retry=own
+                ):
                     had_error = had_error or delta.is_error
                     yield delta
-                if writes and not had_error:
+                if writes:
+                    yield from self._guard_stage_writes(stage, turn.cwd, pre_head, own, turn)
+                if had_error or _stopping(cancel_event):
+                    if own and start_snap:
+                        # Nothing half-done stays in the chat's worktree (saved as a patch).
+                        yield from self._restore_partial(turn.cwd, start_snap, f"failed {stage.name}", turn.slug)
+                    return
+                if writes:
                     turn.wrote = True
                     turn.completed = True
             else:
@@ -3860,7 +4087,7 @@ class HarnessOrchestrator:
                     stages = main_stages
                 yield from self._run_pipeline(stages, messages, session_id, turn.cwd, cancel_event, turn=turn, opts=opts)
 
-            if cancel_event is not None and cancel_event.is_set():
+            if _stopping(cancel_event):
                 return
             if turn.completed and turn.wrote and turn.in_worktree:
                 yield from self._commit_and_land(turn, model, messages, cancel_event)

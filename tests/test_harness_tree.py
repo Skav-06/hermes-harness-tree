@@ -3000,6 +3000,8 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
         "n = bump('plan')\n"
         "if 'PLAN_WRITES_ONCE' in req and n == 1:\n"
         "    Path('oops_' + feat + '.txt').write_text('planner wrote this\\n')\n"
+        "if 'PLAN_EDITS_ONCE' in req and n == 1:\n"
+        "    with open('check_ok.py', 'a') as fh: fh.write('# planner edit\\n')\n"
         "print(json.dumps({'type': 'thread.started', 'thread_id': 'r-plan'}), flush=True)\n"
         "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Plan: do it.'}}), flush=True)\n"
         "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
@@ -3194,8 +3196,8 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
         check(
             "a crashed Executor is retried (another account when available) from the stage's start state; the turn lands",
             not d_err
-            and "retrying agy" in d_reason
-            and "· retry 1" in d_reason
+            and "CLI failed (agent crashed) → retrying once" in d_reason
+            and "reset the worktree to the stage start before retrying" in d_reason
             and _calls("exec", "rt") == 2
             and "✓ Landed on v3.3" in d_content
             and _origin_has("rt.txt")
@@ -3215,17 +3217,32 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
             f"content={e_content[-400:]!r}",
         )
 
-        # A Planner that writes files breaks read-only: undone, retried, never committed.
+        # A Planner that leaves a stray new file: the file is removed, the plan stands, nothing leaks.
         f_reason, f_content, f_err = _turn(r_orch, "r-tree", "r-ro", [{"role": "user", "content": "FEATURE=ro PLAN_WRITES_ONCE"}])
         check(
-            "a read-only stage that changes files fails that attempt, the change is undone, the retry runs, nothing leaks",
+            "a read-only stage's stray new file is removed (the plan stands); it never reaches the commit",
             not f_err
-            and "read-only stage changed files (oops_ro.txt)" in f_reason
-            and _calls("plan", "ro") == 2
+            and "removed stray files from a read-only stage: created oops_ro.txt" in f_reason
+            and _calls("plan", "ro") == 1
             and "✓ Landed on v3.3" in f_content
             and not _origin_has("oops_ro.txt")
             and not (r_wt_root / "r-ro" / "oops_ro.txt").exists(),
             f"reason={f_reason[-400:]!r} content={f_content[-200:]!r}",
+        )
+
+        # A Planner that edits a tracked file breaks read-only: undone, retried fresh, never committed.
+        fe_reason, fe_content, fe_err = _turn(r_orch, "r-tree", "r-roedit", [{"role": "user", "content": "FEATURE=re PLAN_EDITS_ONCE"}])
+        check(
+            "a read-only stage that edits a tracked file fails that attempt (edit undone), the Planner is retried, nothing leaks",
+            not fe_err
+            and "changed files in a read-only stage (reverted)" in fe_reason
+            and "edited check_ok.py" in fe_reason
+            and "retrying codex" in fe_reason
+            and _calls("plan", "re") == 2
+            and "✓ Landed on v3.3" in fe_content
+            and "planner edit" not in _g(origin, "show", "v3.3:check_ok.py").stdout
+            and "planner edit" not in (r_wt_root / "r-roedit" / "check_ok.py").read_text(encoding="utf-8"),
+            f"reason={fe_reason[-600:]!r} content={fe_content[-200:]!r}",
         )
 
         # Harness test gate: failures go back to the Reviewer once, then pass.
@@ -3348,7 +3365,9 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
         v_reason, v_content, _ = _turn(r_orch, "r-gated", "r-gempty", [{"role": "user", "content": "FEATURE=ge GATE_EMPTY_ONCE do it"}])
         check(
             "an empty gate answer counts as a failure: retried, then the tree runs",
-            "returned no output" in v_reason and _calls("gate", "ge") == 2 and _calls("plan", "ge") == 1,
+            "returned no answer (the CLI exited without an answer) → retrying once" in v_reason
+            and _calls("gate", "ge") == 2
+            and _calls("plan", "ge") == 1,
             f"reason={v_reason[-300:]!r}",
         )
 

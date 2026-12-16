@@ -137,12 +137,23 @@ Customize pipelines, fallback providers, or single-harness entries in `config.ya
 
 ```bash
 python3 -m harness_tree accounts list [--provider codex|agy|claude] [--json]
-python3 -m harness_tree accounts add <provider> <slot_id> [--label ...] [--proxy ...] [--priority N] [--reserve]
+python3 -m harness_tree accounts add <provider> <slot_id> [--label ...] [--proxy ...] [--priority N] [--reserve|--no-reserve]
+python3 -m harness_tree accounts remove <provider> <slot_id>
 python3 -m harness_tree accounts login <provider> <slot_id>
+python3 -m harness_tree accounts login claude <slot_id> --setup-token
 python3 -m harness_tree accounts switch <provider> <slot_id>
-python3 -m harness_tree accounts bench <provider> <slot_id> [--cooldown 3600] [--reason "..."]
+python3 -m harness_tree accounts bench <provider> <slot_id> [--cooldown 90s|15m|6h|2d|1w|forever] [--reason "..."]
 python3 -m harness_tree accounts unbench <provider> <slot_id>
 ```
+
+`accounts.json` is the source of truth: the running server re-reads it when it changes, and every
+write is locked and atomic, so CLI edits are never overwritten. `add` on an existing slot changes
+only the options given. `remove` keeps the slot's login files. `list` shows each slot's real
+status: `ready`, `benched`, `no-credentials`, `login-expired`, `bad-credentials` or
+`login-failed`, with the fix (for example `run: accounts login claude claude-3`). Slots without a
+usable login are never picked (`HARNESS_TREE_REQUIRE_CREDENTIALS=0` turns that off). A corrupt
+`accounts.json` is moved aside to `accounts.json.corrupt-<time>`; until it is fixed or a slot is
+re-added, stages stop with one clear line and the account endpoints answer 503.
 
 ### Hermes Chat Tool (`harness_accounts`)
 
@@ -174,6 +185,9 @@ When loaded with Hermes plugin tool registration, `harness_accounts` allows insp
 | `HARNESS_TREE_HOST` | `127.0.0.1` | Listener address inside server process (`0.0.0.0` inside Docker container) |
 | `HARNESS_TREE_PORT` | `8320` | Listener port inside server process |
 | `HARNESS_TREE_API_KEY` | *(empty)* | Bearer token required on `/v1/*` endpoints when non-empty |
+| `HARNESS_TREE_API_KEY_SHA256` | *(empty)* | SHA-256 (hex) of the Bearer token: the server checks keys against it and never holds the plain key |
+| `HARNESS_TREE_REQUIRE_CREDENTIALS` | `1` | `0` lets the server pick account slots that have no login files |
+| `HARNESS_TREE_DUMPABLE` | *(unset)* | `1` keeps the server process dumpable (by default agents cannot read its memory or environment) |
 | `HARNESS_TREE_WORKSPACE` | `/workspace` | Target project directory for CLI execution |
 | `HARNESS_TREE_STATE_DIR` | `/srv/harness-auth` | Directory storing `accounts.json`, `sessions.json`, and slot homes |
 | `HARNESS_TREE_CLIPROXY_URL` | *(empty)* | Optional OpenAI-compatible fallback endpoint |
@@ -284,10 +298,20 @@ removed by the next parallel stage once they are 6 hours old (or twice `turn_tim
 One stage failing never takes the whole tree down with it.
 
 - **Retry, then fall back.** A crash, stall, timeout, auth or quota error, sandbox failure, empty
-  output, or a read-only stage (gate, Planner) that changed files is a failed attempt. The stage
-  runs again (`stage_retries`, on another account when one is free), then on each of its
-  `fallback_providers`. With per-chat worktrees every retry starts from the stage's starting state.
-  A final stage that dies mid-answer says so in the answer before the retry's answer follows.
+  output, or a read-only stage (gate, Planner) that changed files is a failed attempt. The runner
+  benches an account that hit a quota, rate, overload or login error and moves to the next
+  account; a crash, stall or empty answer gets one more run (on another account when one is
+  free); a lost resume session gets one fresh run. Then the stage moves on to each of its
+  `fallback_providers`. Failures only the harness sees (a read-only stage that edited tracked
+  files, an empty answer, a harness error) retry the same provider `stage_retries` times first.
+  Every retry starts from the stage's starting state (the dead attempt's edits are saved under
+  `.harness_tree/failed/`), and its text never reaches the next stage. A stage that dies
+  mid-answer says so in the answer before the retry's answer follows.
+- **Read-only stages.** The gate and the Planner run against a git snapshot of the checkout: after
+  each attempt any edit, commit, index change or branch switch is undone (`readonly_guard`). A stray
+  new file is just removed and the stage stands; anything else fails the attempt.
+- **No orphans.** Every agent CLI starts in its own process session; the harness tracks its whole
+  process tree and kills it after every attempt, on stop, stall, timeout and harness shutdown.
 - **Clean stop.** If every attempt fails, the turn ends with one line: which stage, and why
   (`✗ Stopped at Stage 3/4 · Executor: …`). Nothing is committed or landed, and the chat's worktree
   goes back to where the last finished stage left it (the unfinished edits are saved under

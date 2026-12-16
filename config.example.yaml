@@ -12,6 +12,9 @@ port: 8320
 # Optional bearer token required on /v1/* requests.
 # Prefer setting HARNESS_TREE_API_KEY via environment variable instead of committing secrets.
 api_key: ""
+# Or give the server only the key's SHA-256 (64 hex chars, env HARNESS_TREE_API_KEY_SHA256):
+# clients still send the plain key, but the box never holds it (agent CLIs share its uid).
+api_key_sha256: ""
 
 # Project repository root and isolated CLI credential/session state directory.
 workspace_dir: "/workspace"
@@ -68,12 +71,34 @@ stage_timeouts:
   exec: 5400
   review: 5400
 
-# When a stage fails (crash, stall, timeout, auth, quota, sandbox, empty output, a read-only
-# stage that changed files) it is tried again stage_retries more times (another account when
-# one is free), then on each fallback provider. If every attempt fails the turn stops with one
-# line naming the stage and why, nothing is committed or landed, the chat's worktree goes back
-# to where the last finished stage left it, and `continue` resumes from that stage.
+# When a stage fails the runner first handles it on the same provider: quota / rate / overload /
+# auth failures bench that account and roll over to the next one, a lost resume session gets one
+# fresh run, a crash / stall / empty answer gets one more run (on another account when one is
+# free). Timeouts and sandbox failures are not retried there. After that the stage moves on to
+# each fallback provider. Failures only the harness can see (a read-only stage that edited
+# tracked files, an empty answer, a harness error) retry the same provider stage_retries more
+# times first. If every attempt fails the turn stops with one line naming the stage and why,
+# nothing is committed or landed, the chat's worktree goes back to where the last finished stage
+# left it, and `continue` resumes from that stage.
 stage_retries: 1
+
+# Account benches per failure kind (seconds). auth_cooldown_s 0 = use quota_cooldown_s.
+rate_limit_cooldown_s: 300
+overload_cooldown_s: 60
+auth_cooldown_s: 0
+
+# Gate / Planner stages must not change the checkout. "auto": the runner snapshots the git
+# worktree before each attempt and undoes edits afterwards (a stray new file is just removed),
+# except in a shared checkout without worktree_isolation, where another chat's Executor may be
+# writing. "always" / "off" force it.
+readonly_guard: "auto"
+
+# Most agent CLIs running at once across all chats (0 = no limit).
+max_concurrent_cli: 0
+
+# codex runs with --dangerously-bypass-approvals-and-sandbox (its bwrap sandbox cannot start in
+# the container). true restores codex's own --sandbox flags.
+codex_native_sandbox: false
 
 # A client that disconnects mid-turn (Stop pressed, stream cut): after detach_grace_s without a
 # reconnect the turn is cancelled ("cancel") or left to finish in the background ("finish").

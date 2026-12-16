@@ -306,6 +306,10 @@ _AUTH_PHRASES: tuple[str, ...] = (
     "token refresh failed",
     "failed to refresh token",
     "permission_denied: the caller does not have permission",
+    # A rotated OAuth refresh token used by a second copy of the login (claude/codex).
+    "refresh token was already used",
+    "refresh_token_reused",
+    "log out and sign in again",
 )
 
 # Codex/Claude command sandbox that cannot start (bubblewrap without user namespaces) or an

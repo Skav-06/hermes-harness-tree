@@ -35,6 +35,7 @@ PROVIDER_NAME="harness-tree"
 
 MODE="${1:-}"
 if [ $# -gt 0 ]; then shift; fi
+ORIG_ARGS=("$@")
 TARGET_HOME=""
 TARGET_USER="javydev"
 WITH_PROVIDER=1
@@ -60,6 +61,28 @@ while [ $# -gt 0 ]; do
 done
 
 is_root() { [ "$(id -u)" -eq 0 ]; }
+
+# As root on the VPS, every write into the profile owner's Hermes home happens as that owner:
+# a root copy into a directory the owner controls could be redirected by a planted symlink.
+# The sources are staged in a private, world-readable temp dir and this script re-runs from
+# there under runuser.
+if [ "$MODE" = "vps" ] && [ -z "${JAVY_PLUGINS_AS_TARGET:-}" ] && is_root && [ "$TARGET_USER" != "root" ]; then
+  id "$TARGET_USER" >/dev/null 2>&1 || die "user not found: $TARGET_USER"
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="/home/$TARGET_USER/.hermes"
+  STAGE_DIR="$(mktemp -d)"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+  mkdir -p "$STAGE_DIR/deploy" "$STAGE_DIR/hermes_plugins"
+  cp "$REPO_ROOT/__init__.py" "$REPO_ROOT/plugin.yaml" "$STAGE_DIR/"
+  cp "${BASH_SOURCE[0]}" "$STAGE_DIR/deploy/install_hermes_plugins.sh"
+  cp -R "$ROUTER_SRC" "$STAGE_DIR/hermes_plugins/"
+  chmod -R a+rX,go-w "$STAGE_DIR"
+  log "running as $TARGET_USER (files are written by the profile owner, never by root)"
+  rc=0
+  runuser -u "$TARGET_USER" -- env JAVY_PLUGINS_AS_TARGET=1 HOME="$(dirname "$TARGET_HOME")" \
+    HERMES_HOME="$TARGET_HOME" bash "$STAGE_DIR/deploy/install_hermes_plugins.sh" vps \
+    "${ORIG_ARGS[@]}" || rc=$?
+  exit "$rc"
+fi
 
 # install_file SRC DST MODE: copy when different, back up the old copy first.
 install_file() {

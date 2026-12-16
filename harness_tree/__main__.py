@@ -158,6 +158,26 @@ def _terminate_child_sessions(grace_s: float = 5.0) -> int:
     return len(leaders)
 
 
+def _make_non_dumpable() -> str:
+    """prctl(PR_SET_DUMPABLE, 0): agent CLIs run as the same uid and must not read this
+    process's /proc/<pid>/environ or memory (the API key, cliproxy key). Children get a
+    normal dumpable flag back when they exec. ``HARNESS_TREE_DUMPABLE=1`` skips it."""
+    if os.environ.get("HARNESS_TREE_DUMPABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return "skipped (HARNESS_TREE_DUMPABLE=1)"
+    if not sys.platform.startswith("linux"):
+        return "not linux"
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        pr_set_dumpable = 4
+        if libc.prctl(pr_set_dumpable, 0, 0, 0, 0) != 0:
+            return f"prctl failed (errno {ctypes.get_errno()})"
+    except (OSError, AttributeError) as exc:
+        return f"prctl unavailable ({exc})"
+    return "ok"
+
+
 def _cmd_serve(args: argparse.Namespace, cfg: HarnessConfig) -> int:
     if getattr(args, "host", None):
         cfg.host = str(args.host)
@@ -169,6 +189,9 @@ def _cmd_serve(args: argparse.Namespace, cfg: HarnessConfig) -> int:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
 
+    dumpable = _make_non_dumpable()
+    if dumpable != "ok":
+        logging.getLogger(__name__).warning("server process stays dumpable: %s", dumpable)
     pool = _make_pool(cfg)
     server = create_server(cfg, pool=pool)
     bound_host, bound_port = server.server_address[:2]
@@ -178,6 +201,12 @@ def _cmd_serve(args: argparse.Namespace, cfg: HarnessConfig) -> int:
     except ValueError as exc:
         accounts_line = f"UNUSABLE - {exc}"
 
+    if cfg.api_key:
+        auth_line = "enabled (Bearer)"
+    elif cfg.api_key_sha256:
+        auth_line = "enabled (Bearer, key hash only)"
+    else:
+        auth_line = "disabled"
     isolation = (
         f"per-chat worktrees in {cfg.resolved_worktree_root}, land_mode={cfg.land_mode}"
         if cfg.worktree_isolation
@@ -190,7 +219,7 @@ def _cmd_serve(args: argparse.Namespace, cfg: HarnessConfig) -> int:
         f"  fan-out   : {cfg.exec_fanout} (max {cfg.exec_fanout_max} parallel Executors)\n"
         f"  state_dir : {cfg.state_dir}\n"
         f"  accounts  : {accounts_line}\n"
-        f"  auth      : {'enabled (Bearer)' if cfg.api_key else 'disabled'}\n"
+        f"  auth      : {auth_line}\n"
         f"  models    : {', '.join(model_ids)}",
         flush=True,
     )

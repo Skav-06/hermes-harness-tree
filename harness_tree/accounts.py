@@ -1271,7 +1271,9 @@ class AccountPool:
 
         env: dict[str, str] = {}
         for key, value in source.items():
-            if key.upper().startswith("HERMES_"):
+            # HERMES_* and the harness's own settings/secrets (HARNESS_TREE_API_KEY...) never
+            # reach an agent CLI: they run commands unsandboxed under the same uid.
+            if key.upper().startswith(("HERMES_", "HARNESS_TREE_")):
                 continue
             if key in drop_keys:
                 continue

@@ -59,10 +59,13 @@ RUN if [ "${INSTALL_CLAUDE_CODE}" = "true" ]; then \
 RUN groupadd --gid 1000 devbox \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash devbox \
     && mkdir -p /app /workspace /srv/harness-auth /etc/harness-tree \
-    && chown -R devbox:devbox /app /workspace /srv/harness-auth /etc/harness-tree
+    && chown -R devbox:devbox /workspace /srv/harness-auth /etc/harness-tree
 
+# Harness code stays root-owned and read-only to devbox: the agent CLIs run as the same uid
+# and must not be able to change the server that supervises them.
 WORKDIR /app
-COPY --chown=devbox:devbox harness_tree/ /app/harness_tree/
+COPY harness_tree/ /app/harness_tree/
+RUN chmod -R a+rX,go-w /app
 
 EXPOSE 8320
 

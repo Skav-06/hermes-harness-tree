@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import hmac
 import inspect
 import json
@@ -16,7 +17,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
-from .accounts import AccountPool, AccountSlot
+from .accounts import AccountPool, AccountSlot, AccountStateError
 from .config import HarnessConfig, StageConfig, save_config
 from .formatting import MarkdownStreamSanitizer
 from .pipeline import HarnessOrchestrator, report_usage
@@ -49,15 +50,19 @@ def add_slot_compat(
     *,
     provider: str,
     slot_id: str,
-    label: str = "",
-    home_dir: str = "",
-    proxy_url: str = "",
-    api_base_url: str = "",
-    api_key: str = "",
-    priority: int = 10,
-    reserve: bool = False,
+    label: str | None = None,
+    home_dir: str | None = None,
+    proxy_url: str | None = None,
+    api_base_url: str | None = None,
+    api_key: str | None = None,
+    priority: int | None = None,
+    reserve: bool | None = None,
 ) -> Any:
-    """Invoke AccountPool.add_slot compatibly whether it accepts an AccountSlot or kwargs."""
+    """Invoke AccountPool.add_slot compatibly whether it accepts an AccountSlot or kwargs.
+
+    ``None`` means "not given": re-adding an existing slot keeps that field's current value
+    (so a re-add without ``api_key`` never wipes the key).
+    """
     sig = inspect.signature(pool.add_slot)
     params = list(sig.parameters.values())
 
@@ -68,13 +73,13 @@ def add_slot_compat(
         slot = AccountSlot(
             id=slot_id,
             provider=provider,
-            label=label,
-            home_dir=home_dir,
-            proxy_url=proxy_url,
-            api_base_url=api_base_url,
-            api_key=api_key,
-            priority=priority,
-            reserve=reserve,
+            label=label or "",
+            home_dir=home_dir or "",
+            proxy_url=proxy_url or "",
+            api_base_url=api_base_url or "",
+            api_key=api_key or "",
+            priority=10 if priority is None else priority,
+            reserve=bool(reserve),
         )
         return pool.add_slot(slot)
 
@@ -99,10 +104,30 @@ def add_slot_compat(
         "reserve": reserve,
     }
     for key, value in optional_fields.items():
-        if key in param_names or has_var_kw:
+        if value is not None and (key in param_names or has_var_kw):
             kwargs[key] = value
 
     return pool.add_slot(**kwargs)
+
+
+def api_key_matches(cfg: HarnessConfig, supplied: str) -> bool:
+    """Bearer check against ``api_key`` or, without it, ``api_key_sha256`` (hex SHA-256).
+
+    The container can be given only the hash (HARNESS_TREE_API_KEY_SHA256), so agent CLIs
+    that run under the same uid and can read the server's environment never see the key.
+    """
+    ok = False
+    if cfg.api_key:
+        ok = hmac.compare_digest(supplied.encode("utf-8"), cfg.api_key.encode("utf-8"))
+    expected_hash = (getattr(cfg, "api_key_sha256", "") or "").strip().lower()
+    if expected_hash:
+        digest = hashlib.sha256(supplied.encode("utf-8")).hexdigest()
+        ok = hmac.compare_digest(digest, expected_hash) or ok
+    return ok
+
+
+def auth_required(cfg: HarnessConfig) -> bool:
+    return bool(cfg.api_key or (getattr(cfg, "api_key_sha256", "") or "").strip())
 
 
 def _make_sanitizer(cfg: HarnessConfig) -> MarkdownStreamSanitizer:
@@ -210,8 +235,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, {"error": err_obj})
 
     def _check_auth(self) -> bool:
-        expected = self.server.cfg.api_key
-        if not expected:
+        if not auth_required(self.server.cfg):
             return True
         auth_header = self.headers.get("Authorization", "")
         if not auth_header.startswith("Bearer "):
@@ -223,7 +247,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             )
             return False
         supplied = auth_header[len("Bearer ") :].strip()
-        if not hmac.compare_digest(supplied, expected):
+        if not api_key_matches(self.server.cfg, supplied):
             self._send_error_json(
                 HTTPStatus.UNAUTHORIZED,
                 "Invalid API key.",
@@ -268,7 +292,21 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return None
         return parsed
 
+    def _send_accounts_unusable(self, exc: Exception) -> None:
+        self._send_error_json(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            f"Account pool unusable: {exc}",
+            error_type="server_error",
+            code="accounts_unusable",
+        )
+
     def do_GET(self) -> None:
+        try:
+            self._do_get()
+        except AccountStateError as exc:
+            self._send_accounts_unusable(exc)
+
+    def _do_get(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
@@ -334,6 +372,12 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         self._send_error_json(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {path}", code="not_found")
 
     def do_POST(self) -> None:
+        try:
+            self._do_post()
+        except AccountStateError as exc:
+            self._send_accounts_unusable(exc)
+
+    def _do_post(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
@@ -432,22 +476,31 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                             parsed_singles[mid_str] = StageConfig.from_dict(raw_st, default_name=mid_str)
                         new_singles = parsed_singles
 
+                new_tests = list(self.server.cfg.test_commands)
+                new_forbidden = list(self.server.cfg.forbidden_prefixes)
                 if "test_commands" in body and body["test_commands"] is not None:
                     if not isinstance(body["test_commands"], list):
                         raise ValueError("'test_commands' must be a list of strings.")
-                    self.server.cfg.test_commands = [
-                        str(c) for c in body["test_commands"] if str(c).strip()
-                    ]
+                    new_tests = [str(c) for c in body["test_commands"] if str(c).strip()]
                 if "forbidden_prefixes" in body and body["forbidden_prefixes"] is not None:
                     if not isinstance(body["forbidden_prefixes"], list):
                         raise ValueError("'forbidden_prefixes' must be a list of strings.")
-                    self.server.cfg.forbidden_prefixes = [
-                        str(p) for p in body["forbidden_prefixes"] if str(p).strip()
-                    ]
+                    new_forbidden = [str(p) for p in body["forbidden_prefixes"] if str(p).strip()]
 
+                # Save first: a config that cannot be written (read-only mount) leaves the
+                # running tree exactly as it was.
+                candidate = dataclasses.replace(
+                    self.server.cfg,
+                    pipelines=new_pipelines,
+                    single_models=new_singles,
+                    test_commands=new_tests,
+                    forbidden_prefixes=new_forbidden,
+                )
+                saved_path = save_config(candidate)
+                self.server.cfg.test_commands = new_tests
+                self.server.cfg.forbidden_prefixes = new_forbidden
                 self.server.cfg.pipelines = new_pipelines
                 self.server.cfg.single_models = new_singles
-                saved_path = save_config(self.server.cfg)
                 payload = self.server.cfg.to_public_dict()
                 models = self.server.orchestrator.list_models()
         except ValueError as exc:
@@ -456,7 +509,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         except OSError as exc:
             self._send_error_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                f"Failed to persist config: {exc}",
+                f"Failed to persist config (nothing changed): {exc}",
                 error_type="server_error",
             )
             return
@@ -485,6 +538,8 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             result = self.server.pool.switch_preferred(provider, slot_id)
+        except AccountStateError:
+            raise
         except (KeyError, ValueError) as exc:
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
@@ -517,25 +572,33 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                 "Fields 'provider' and 'slot_id' (or 'id') are required.",
             )
             return
-        try:
-            priority = int(body.get("priority", 10))
-        except (TypeError, ValueError):
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "Field 'priority' must be an integer.")
-            return
+        priority: int | None = None
+        if body.get("priority") is not None:
+            try:
+                priority = int(body["priority"])
+            except (TypeError, ValueError):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "Field 'priority' must be an integer.")
+                return
+
+        def _field(name: str) -> str | None:
+            # A field left out of the body keeps the slot's current value on a re-add.
+            return None if body.get(name) is None else str(body[name])
 
         try:
             added = add_slot_compat(
                 self.server.pool,
                 provider=provider,
                 slot_id=slot_id,
-                label=str(body.get("label", "")),
-                home_dir=str(body.get("home_dir", "")),
-                proxy_url=str(body.get("proxy_url", "")),
-                api_base_url=str(body.get("api_base_url", "")),
-                api_key=str(body.get("api_key", "")),
+                label=_field("label"),
+                home_dir=_field("home_dir"),
+                proxy_url=_field("proxy_url"),
+                api_base_url=_field("api_base_url"),
+                api_key=_field("api_key"),
                 priority=priority,
-                reserve=bool(body.get("reserve", False)),
+                reserve=None if body.get("reserve") is None else bool(body["reserve"]),
             )
+        except AccountStateError:
+            raise
         except (TypeError, ValueError) as exc:
             self._send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
             return
@@ -566,7 +629,9 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            result = self.server.pool.bench_slot(provider, slot_id, reason, cooldown_s=cooldown_s)
+            result = self.server.pool.bench_slot(provider, slot_id, reason, cooldown_s=cooldown_s, kind="manual")
+        except AccountStateError:
+            raise
         except (KeyError, ValueError) as exc:
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
@@ -603,6 +668,8 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
 
         try:
             result = self.server.pool.unbench_slot(provider, slot_id)
+        except AccountStateError:
+            raise
         except (KeyError, ValueError) as exc:
             self._send_error_json(HTTPStatus.NOT_FOUND, str(exc))
             return
@@ -879,6 +946,7 @@ def create_server(
         auth_root=cfg.state_dir,
         cliproxy_url=cfg.cliproxy_url,
         cliproxy_api_key=cfg.cliproxy_api_key,
+        require_credentials=True,
     )
     orchestrator = HarnessOrchestrator(cfg, active_pool)
     for warning in forbidden_prefix_warnings(cfg):

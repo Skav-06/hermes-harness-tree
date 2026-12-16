@@ -811,6 +811,35 @@ def _log_attempt(stage: StageConfig, slot_id: str, attempt_no: int, res: _Attemp
     )
 
 
+def _bench(pool: AccountPool, provider: str, slot_id: str, reason: str, cooldown_s: float, kind: str) -> None:
+    """Bench a slot with its failure kind (the pool caps overload/rate benches; never raises)."""
+    text = F.redact(reason)[:500]
+    try:
+        pool.bench_slot(provider, slot_id, text, cooldown_s=cooldown_s, kind=kind)
+    except TypeError:  # an older pool without ``kind``
+        pool.bench_slot(provider, slot_id, text, cooldown_s=cooldown_s)
+    except Exception:  # noqa: BLE001 - benching is best effort; the stage carries on
+        log.exception("could not bench %s/%s", provider, slot_id)
+
+
+def _no_slot_detail(pool: AccountPool | None, provider: str, registered: list[dict[str, Any]]) -> str:
+    """Why no account of ``provider`` can run now, from the pool's own status lines."""
+    try:
+        rows = pool.list_slots(provider=provider) if pool is not None else registered
+    except Exception:  # noqa: BLE001 - fall back to what was listed at the stage start
+        rows = registered
+    parts: list[str] = []
+    for row in rows or []:
+        status = str(row.get("status") or ("benched" if row.get("benched_until") else "?"))
+        detail = str(row.get("status_detail") or "").strip()
+        if row.get("reserve") and status == "ready":
+            status, detail = "reserve", "reserve account (allow_reserve_accounts is off)"
+        parts.append(f"{row.get('id')}: {detail or status}")
+    if not parts:
+        return f"No available {provider} account slots."
+    return f"No usable {provider} account ({len(parts)} slot(s)): " + "; ".join(parts[:6])
+
+
 def stream_stage(
     cfg: HarnessConfig,
     pool: AccountPool,
@@ -826,6 +855,7 @@ def stream_stage(
     readonly_guard: bool | None = None,
     rollback_on_retry: bool = False,
     raise_on_cancel: bool = False,
+    exclude_slot_ids: tuple[str, ...] | list[str] | set[str] = (),
 ) -> Iterator[StreamDelta]:
     """Execute a CLI stage, stream deltas live, and retry on other accounts when that can help.
 
@@ -850,7 +880,11 @@ def stream_stage(
 
     Cancel (``cancel_event`` or server shutdown) kills the CLI tree and returns, or raises
     kind ``cancelled`` when ``raise_on_cancel``. ``meta`` receives ``slot_id`` (pin the next
-    resume to it), ``attempts``, ``outcome``, ``failure`` and ``readonly``.
+    resume to it), ``attempts``, ``outcome``, ``failure``, ``session_id`` and ``readonly``.
+
+    ``exclude_slot_ids``: accounts that already failed this stage (a caller's earlier
+    attempt); other accounts are preferred, these are used only when nothing else is left.
+    An unusable ``accounts.json`` raises :class:`accounts.AccountStateError` (a ValueError).
     """
     if not cwd.exists():
         raise FileNotFoundError(f"Working directory does not exist: {cwd}")
@@ -895,6 +929,7 @@ def stream_stage(
             guard_snap=guard_snap,
             write_snap=write_snap,
             raise_on_cancel=raise_on_cancel,
+            avoid_slot_ids={str(x).strip() for x in exclude_slot_ids or () if str(x).strip()},
         )
     finally:
         if guard_snap is not None and meta.pop("readonly_pending", False):
@@ -922,6 +957,7 @@ def _stage_attempts(
     guard_snap: stage_guard.WorktreeSnapshot | None,
     write_snap: stage_guard.WorktreeSnapshot | None,
     raise_on_cancel: bool,
+    avoid_slot_ids: set[str] | None = None,
 ) -> Iterator[StreamDelta]:
     provider = stage.provider.strip().lower()
     registered_slots = pool.list_slots(provider=stage.provider) if pool is not None else []
@@ -930,7 +966,9 @@ def _stage_attempts(
     # (crash/stall/empty answer) and one retry of a transient spawn failure.
     max_attempts = (len(registered_slots) if use_pool else 1) + 3
     excluded_ids: set[str] = set()
-    soft_failed_ids: set[str] = set()
+    # Accounts that failed softly (crash/stall/empty, or a caller's earlier attempt): avoided
+    # while another account is free, used again when nothing else is left.
+    soft_failed_ids: set[str] = set(avoid_slot_ids or ())
     active_resume_id = resume_id
     active_prompt = prompt
     resume_retry_done = False
@@ -1022,7 +1060,7 @@ def _stage_attempts(
                 raise _final(last_failure)
             raise _final(_fail(
                 F.NO_ACCOUNTS,
-                f"No available account slots (all {len(registered_slots)} benched or reserved).",
+                _no_slot_detail(pool, stage.provider, registered_slots),
                 slot_id="",
                 rc=None,
                 attempts=attempt_no - 1,
@@ -1146,7 +1184,7 @@ def _stage_attempts(
         # 2. Account limits: bench (short for throttling/overload) and roll over.
         if kind in (F.QUOTA, F.RATE, F.OVERLOAD):
             if slot is not None and pool is not None:
-                pool.bench_slot(stage.provider, sid, F.redact(reason)[:500], cooldown_s=_cooldown_for(cfg, kind))
+                _bench(pool, stage.provider, sid, reason, _cooldown_for(cfg, kind), kind)
                 excluded_ids.add(sid)
                 last_failure = _fail(
                     kind,
@@ -1176,7 +1214,7 @@ def _stage_attempts(
         # 3. Login problems: bench this account, try the next.
         if kind == F.AUTH:
             if slot is not None and pool is not None:
-                pool.bench_slot(stage.provider, sid, F.redact(reason)[:500], cooldown_s=_cooldown_for(cfg, kind))
+                _bench(pool, stage.provider, sid, reason, _cooldown_for(cfg, kind), kind)
                 excluded_ids.add(sid)
                 if _has_other_slot():
                     _log_attempt(stage, sid, attempt_no, res, "bench+rollover(auth)")

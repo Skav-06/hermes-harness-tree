@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -234,6 +235,9 @@ class HarnessConfig:
     host: str = "127.0.0.1"
     port: int = 8320
     api_key: str = ""
+    # Hex SHA-256 of the API key: lets the container hold only the hash (agent CLIs run as the
+    # same uid and could read a plain key from the server's environment).
+    api_key_sha256: str = ""
     workspace_dir: Path = field(default_factory=lambda: Path("/workspace"))
     state_dir: Path = field(default_factory=lambda: Path("/srv/harness-auth"))
     worktree_isolation: bool = False
@@ -275,6 +279,19 @@ class HarnessConfig:
     main_gate_model: str = "agy-carbon-medium"
     allow_reserve_accounts: bool = False
     quota_cooldown_s: float = 3600.0
+    # Shorter benches for throttling (HTTP 429) and provider overload (529); a rejected login
+    # is benched for ``auth_cooldown_s`` (0 = same as quota_cooldown_s).
+    rate_limit_cooldown_s: float = 300.0
+    overload_cooldown_s: float = 60.0
+    auth_cooldown_s: float = 0.0
+    # Server-wide cap on agent CLIs running at once (0 = no cap; also HARNESS_TREE_MAX_CONCURRENT_CLI).
+    max_concurrent_cli: int = 0
+    # Read-only check of gate/plan stages: "auto" (chat worktrees, and the main checkout when
+    # worktree_isolation is on), "always", or "off".
+    readonly_guard: str = "auto"
+    # codex runs with --dangerously-bypass-approvals-and-sandbox (the container is the sandbox;
+    # bubblewrap cannot start in it). True brings codex's own --sandbox back.
+    codex_native_sandbox: bool = False
     cliproxy_url: str = ""
     cliproxy_api_key: str = ""
     forbidden_prefixes: list[str] = field(default_factory=list)
@@ -346,6 +363,12 @@ class HarnessConfig:
             "main_gate_model": self.main_gate_model,
             "allow_reserve_accounts": self.allow_reserve_accounts,
             "quota_cooldown_s": self.quota_cooldown_s,
+            "rate_limit_cooldown_s": self.rate_limit_cooldown_s,
+            "overload_cooldown_s": self.overload_cooldown_s,
+            "auth_cooldown_s": self.auth_cooldown_s,
+            "max_concurrent_cli": self.max_concurrent_cli,
+            "readonly_guard": self.readonly_guard,
+            "codex_native_sandbox": self.codex_native_sandbox,
             "forbidden_prefixes": list(self.forbidden_prefixes),
             "test_commands": list(self.test_commands),
             "pipelines": {
@@ -441,6 +464,25 @@ def _parse_non_negative_int(name: str, value: Any, maximum: int) -> int:
     return number
 
 
+def _parse_readonly_guard(value: Any) -> str:
+    # Unquoted YAML `off` / `on` load as booleans.
+    if value is False:
+        return "off"
+    if value is True:
+        return "always"
+    text = str(value).strip().lower()
+    if text in {"auto", "always", "off"}:
+        return text
+    raise ValueError(f"'readonly_guard' must be 'auto', 'always' or 'off', got {value!r}")
+
+
+def _parse_sha256_hex(value: Any) -> str:
+    text = str(value).strip().lower()
+    if text and not re.fullmatch(r"[0-9a-f]{64}", text):
+        raise ValueError("'api_key_sha256' must be 64 hex characters (sha256 of the API key)")
+    return text
+
+
 def _parse_optional_path(value: Any) -> Path | None:
     text = str(value).strip() if value is not None else ""
     return Path(text).expanduser() if text else None
@@ -505,6 +547,8 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.port = int(data["port"])
     if "api_key" in data and data["api_key"] is not None:
         cfg.api_key = str(data["api_key"])
+    if "api_key_sha256" in data and data["api_key_sha256"] is not None:
+        cfg.api_key_sha256 = _parse_sha256_hex(data["api_key_sha256"])
     if "workspace_dir" in data and data["workspace_dir"] is not None:
         cfg.workspace_dir = Path(str(data["workspace_dir"])).expanduser()
     if "state_dir" in data and data["state_dir"] is not None:
@@ -559,6 +603,15 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.allow_reserve_accounts = _parse_bool(data["allow_reserve_accounts"])
     if "quota_cooldown_s" in data and data["quota_cooldown_s"] is not None:
         cfg.quota_cooldown_s = float(data["quota_cooldown_s"])
+    for key in ("rate_limit_cooldown_s", "overload_cooldown_s", "auth_cooldown_s"):
+        if key in data and data[key] is not None:
+            setattr(cfg, key, max(0.0, float(data[key])))
+    if "max_concurrent_cli" in data and data["max_concurrent_cli"] is not None:
+        cfg.max_concurrent_cli = _parse_non_negative_int("max_concurrent_cli", data["max_concurrent_cli"], 64)
+    if "readonly_guard" in data and data["readonly_guard"] is not None:
+        cfg.readonly_guard = _parse_readonly_guard(data["readonly_guard"])
+    if "codex_native_sandbox" in data and data["codex_native_sandbox"] is not None:
+        cfg.codex_native_sandbox = _parse_bool(data["codex_native_sandbox"])
     if "cliproxy_url" in data and data["cliproxy_url"] is not None:
         cfg.cliproxy_url = str(data["cliproxy_url"])
     if "cliproxy_api_key" in data and data["cliproxy_api_key"] is not None:
@@ -609,6 +662,8 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
 def _apply_env_overrides(cfg: HarnessConfig) -> None:
     if (api_key := os.environ.get("HARNESS_TREE_API_KEY")) is not None:
         cfg.api_key = api_key
+    if (api_key_hash := os.environ.get("HARNESS_TREE_API_KEY_SHA256")) is not None and api_key_hash.strip():
+        cfg.api_key_sha256 = _parse_sha256_hex(api_key_hash)
     if (host := os.environ.get("HARNESS_TREE_HOST")) is not None and host.strip():
         cfg.host = host.strip()
     if (port := os.environ.get("HARNESS_TREE_PORT")) is not None and port.strip():

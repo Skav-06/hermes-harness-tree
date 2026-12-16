@@ -447,7 +447,9 @@ STUDIO_HTML = """<!doctype html>
 
   function renderAccounts() {
     const pop = document.getElementById("acctPopover");
-    const readyCount = state.accounts.filter((a) => !(a.benched_until > Date.now() / 1000)).length;
+    // "selectable"/"status" come from the pool (login files checked, benches, rejected logins).
+    const isReady = (a) => (a.selectable !== undefined ? !!a.selectable : !(a.benched_until > Date.now() / 1000));
+    const readyCount = state.accounts.filter(isReady).length;
     document.getElementById("acctBtn").textContent = "Accounts (" + readyCount + "/" + state.accounts.length + ")";
     pop.innerHTML = "";
     const head = document.createElement("div");
@@ -464,11 +466,18 @@ STUDIO_HTML = """<!doctype html>
     const now = Date.now() / 1000;
     state.accounts.forEach((acc) => {
       const benched = Number(acc.benched_until || 0) > now;
+      const ready = isReady(acc);
       const row = document.createElement("div");
       row.className = "acct-row";
       const left = document.createElement("div");
       left.className = "acct-id";
-      left.innerHTML = '<span class="dot ' + (benched ? "off" : "ok") + '"></span><span>' + acc.provider + " · " + acc.id + "</span>";
+      left.title = String(acc.status_detail || acc.status || "");
+      const dot = document.createElement("span");
+      dot.className = "dot " + (ready ? "ok" : "off");
+      const name = document.createElement("span");
+      name.textContent = acc.provider + " · " + acc.id + (acc.status && acc.status !== "ready" ? " (" + acc.status + ")" : "");
+      left.appendChild(dot);
+      left.appendChild(name);
       const right = document.createElement("div");
       right.style.display = "flex";
       right.style.gap = "4px";
