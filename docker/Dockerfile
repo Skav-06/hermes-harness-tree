@@ -8,9 +8,15 @@ ARG INSTALL_CLAUDE_CODE=true
 ARG INSTALL_CODEX=true
 ARG INSTALL_AGY_CMD=""
 
+# PYTHONNOUSERSITE: no python in the box (server, test commands) imports the devbox user site
+# (~/.local/lib/python3.*/site-packages): agents can write there, so a planted .pth would run.
+# GIT_CONFIG_GLOBAL: every git in the box reads a root-owned, read-only global config instead of
+# ~/.gitconfig, which agents could fill with core.hooksPath / core.fsmonitor commands.
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1 \
+    GIT_CONFIG_GLOBAL=/usr/local/etc/harness-tree/gitconfig \
     PYTHONPATH=/app \
     HARNESS_TREE_HOST=0.0.0.0 \
     HARNESS_TREE_PORT=8320 \
@@ -54,6 +60,16 @@ RUN if [ "${INSTALL_CLAUDE_CODE}" = "true" ]; then \
         sh -c "${INSTALL_AGY_CMD}"; \
     fi \
     && npm cache clean --force
+
+# The global git config GIT_CONFIG_GLOBAL names: root-owned and read-only (not under
+# /etc/harness-tree, which devbox owns). Commit identities come from the repo config or the
+# harness's git_author_* settings, never from here.
+RUN mkdir -p /usr/local/etc/harness-tree \
+    && printf '%s\n' '# Global git config for javy-dev-box (root-owned, read-only: see docker/Dockerfile).' \
+        > /usr/local/etc/harness-tree/gitconfig \
+    && chown -R root:root /usr/local/etc/harness-tree \
+    && chmod 0755 /usr/local/etc/harness-tree \
+    && chmod 0444 /usr/local/etc/harness-tree/gitconfig
 
 # Unprivileged runtime user (uid/gid 1000) and isolated runtime directories
 RUN groupadd --gid 1000 devbox \

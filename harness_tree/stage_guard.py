@@ -2,8 +2,9 @@
 
 ``take_snapshot`` records a git checkout's state without touching it: HEAD, the checked-out
 branch, a tree object of every non-ignored file (built in a throwaway index, so uncommitted
-and untracked work is captured), the index, the repo config and hooks. ``check_snapshot``
-compares the checkout with that record, and ``restore_snapshot`` puts every difference back.
+and untracked work is captured), the index, the repo config and hooks, and the global git
+config. ``check_snapshot`` compares the checkout with that record, and ``restore_snapshot``
+puts every difference back.
 
 Ignored files and ``.harness_tree/`` are out of scope (the harness writes plans there).
 Untracked files over ``BIG_UNTRACKED_BYTES`` are compared by size/mtime only.
@@ -25,6 +26,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .gitsafe import git_cmd, git_env, global_config_files
+
 HARNESS_DIR = ".harness_tree"
 BIG_UNTRACKED_BYTES = 32 * 1024 * 1024
 _MAX_LISTED = 12
@@ -36,10 +39,12 @@ def _git(
     env: dict[str, str] | None = None,
     input_bytes: bytes | None = None,
     timeout: float = 120.0,
+    hooks_off: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
-    full_env = dict(os.environ)
+    """git with the harness's safe config (``gitsafe``). ``hooks_off=False`` keeps the
+    repository's ``core.hooksPath``: only for queries that run nothing (``--git-path hooks``)."""
+    full_env = git_env()
     full_env["GIT_OPTIONAL_LOCKS"] = "0"
-    full_env["GIT_TERMINAL_PROMPT"] = "0"
     full_env["LC_ALL"] = "C"
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
         full_env.pop(key, None)
@@ -47,7 +52,7 @@ def _git(
         full_env.update(env)
     try:
         return subprocess.run(
-            ["git", *args],
+            git_cmd(*args) if hooks_off else ["git", "-c", "core.fsmonitor=false", *args],
             cwd=str(cwd),
             env=full_env,
             input=input_bytes,
@@ -238,8 +243,19 @@ def _repo_meta_paths(top: Path) -> tuple[list[Path], Path | None]:
         files.append(common / "config")
     if gitdir is not None:
         files.append(gitdir / "config.worktree")
-    hooks = _abs_git_path(top, _out(_git(top, "rev-parse", "--git-path", "hooks")))
+    # The hooks dir an agent's git would run (the repo's core.hooksPath, else .git/hooks).
+    hooks = _abs_git_path(top, _out(_git(top, "rev-parse", "--git-path", "hooks", hooks_off=False)))
+    # The global git config agent CLIs and their commands read (the harness's own git never
+    # does): a read-only stage that plants core.hooksPath or core.fsmonitor there would get code
+    # run by a later writing stage. Kernel-sandboxed stages cannot write it at all.
+    files.extend(Path(raw) for raw in global_config_files())
     return files, hooks
+
+
+def _meta_label(path: Path) -> str:
+    if str(path) in global_config_files():
+        return f"global git config {path}"
+    return path.name
 
 
 def _read_hooks(hooks_dir: Path | None) -> dict[str, tuple[bytes, int]]:
@@ -388,7 +404,7 @@ def check_snapshot(snap: WorktreeSnapshot) -> GuardReport:
         except OSError:
             now = None
         if now != snap.config_files.get(str(path)):
-            report.meta_changed.append(path.name)
+            report.meta_changed.append(_meta_label(path))
     if _read_hooks(hooks_dir if hooks_dir is not None else snap.hooks_dir) != snap.hooks:
         report.meta_changed.append("hooks")
     return report
