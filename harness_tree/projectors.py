@@ -23,6 +23,14 @@ _QUOTA_ERROR_PHRASES: tuple[str, ...] = (
     "overloaded_error",
     "too many requests",
     "limit reached",
+    # Claude Code subscription caps: "You've hit your weekly limit · resets 11am (UTC)",
+    # "5-hour limit reached", "Claude usage limit reached".
+    "hit your weekly limit",
+    "hit your session limit",
+    "hit your limit",
+    "weekly limit",
+    "5-hour limit",
+    "session limit reached",
 )
 
 _AUTH_ERROR_PHRASES: tuple[str, ...] = (

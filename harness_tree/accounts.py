@@ -386,6 +386,15 @@ class AccountPool:
                 env["CODEX_HOME"] = slot.home_dir
             elif provider_norm == "claude":
                 env["CLAUDE_CONFIG_DIR"] = slot.home_dir
+                # A long-lived token from `claude setup-token` is an independent login:
+                # it never rotates, so it cannot log out the same account elsewhere.
+                token_file = Path(slot.home_dir) / ".oauth-token"
+                try:
+                    token = token_file.read_text(encoding="utf-8").strip() if token_file.is_file() else ""
+                except OSError:
+                    token = ""
+                if token:
+                    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
             elif provider_norm == "agy":
                 env["HOME"] = slot.home_dir
                 if not env.get("DBUS_SESSION_BUS_ADDRESS") and not env.get("SSH_CONNECTION"):
