@@ -3,19 +3,34 @@
 Zero-core-edit integration that registers ``harness-tree`` as a live-streaming
 OpenAI-compatible model provider inside Hermes Agent and optionally exposes the
 ``harness_accounts`` chat tool for inspecting or switching CLI account slots.
+
+Every chat request carries three extra_body fields for the harness:
+
+- ``harness_session_id``: the physical Hermes session id (compression rotates it).
+- ``harness_conversation_id``: the logical chat id, stable across compression and resets;
+  the harness keys sessions, worktrees and branches on it.
+- ``harness_chat_role``: ``"main"`` for the profile's hidden "Bot Chat" (the Javy Dev main
+  chat), ``"task"`` for every other chat. Left out when it cannot be read, so the harness
+  keeps its legacy behaviour.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Optional
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8320/v1"
 DEFAULT_API_KEY_ENV = "HARNESS_TREE_API_KEY"
@@ -68,11 +83,173 @@ class HarnessTreeProviderProfile(_BaseProviderProfile):
     def build_extra_body(
         self, *, session_id: str | None = None, **context: Any
     ) -> dict[str, Any]:
-        """Forward Hermes session ID so Harness Tree keeps CLI thread state per chat."""
+        """Forward the chat identity so Harness Tree keeps CLI thread state per chat.
+
+        Hermes calls this for every chat-completions request with the agent's physical
+        ``session_id`` (agent/transports/chat_completions.py:599-603, fed by
+        agent/chat_completion_helpers.py:1454). Auxiliary calls (titles, compression) pass
+        no session id and get no harness fields.
+        """
         del context
-        if session_id:
-            return {"harness_session_id": session_id}
-        return {}
+        if not session_id:
+            return {}
+        body: dict[str, Any] = {"harness_session_id": session_id}
+        try:
+            conversation_id, role = resolve_chat_identity(str(session_id))
+        except Exception:  # never let identity lookup break a model call
+            logger.debug("harness-tree: chat identity lookup failed", exc_info=True)
+            conversation_id, role = None, None
+        if conversation_id:
+            body["harness_conversation_id"] = conversation_id
+        if role in CHAT_ROLES:
+            body["harness_chat_role"] = role
+        return body
+
+
+# ---------------------------------------------------------------------------
+# Chat identity: logical conversation id and main/task role.
+#
+# Kept in sync with hermes_plugins/javy-task-router/__init__.py (same rules; the two
+# plugins load from separate directories and cannot import each other).
+# Only stable Hermes plugin APIs are used (hermes_cli/data/plugin_api.json):
+# ``gateway.session_context:get_session_env`` and ``persistence_assembly``.
+# ---------------------------------------------------------------------------
+
+#: Bot Mode's canonical chat title (persistence/conversation/sessions.py:137-138). The
+#: Javy Dev main chat is the hidden row that holds it.
+BOT_CHAT_TITLE = "Bot Chat"
+#: Chat-id prefix of a locally created session (persistence/conversation/sessions.py:140-141).
+LOCAL_CHAT_PREFIX = "local-"
+CHAT_ROLES = ("main", "task")
+_ROLE_CACHE_TTL_S = 60.0
+_STORE_PATIENCE_S = 2.0
+_CACHE_MAX = 4096
+
+_identity_lock = threading.Lock()
+# physical session id -> logical conversation id (a physical id never changes conversation)
+_conversation_cache: dict[str, str] = {}
+# logical conversation id -> (monotonic expiry, role)
+_role_cache: dict[str, tuple[float, str]] = {}
+
+
+def _session_env(name: str) -> str:
+    """A session variable of the running turn via the stable ``get_session_env``; '' outside Hermes."""
+    try:
+        from gateway.session_context import get_session_env  # type: ignore[import-not-found]
+    except Exception:
+        return ""
+    try:
+        return str(get_session_env(name, "") or "").strip()
+    except Exception:
+        return ""
+
+
+def _bound_chat_id() -> str:
+    """The running turn's logical chat id, '' when unknown.
+
+    For a local (CLI/TUI/Desktop) session the gateway binds ``HERMES_SESSION_CHAT_ID`` to the
+    logical session id (gateway/run.py:3681-3715 binds ``source.chat_id``;
+    gateway/session_local_recovery.py:45-54 builds local sources with that id).
+    """
+    value = _session_env("HERMES_SESSION_CHAT_ID")
+    return value if value.startswith(LOCAL_CHAT_PREFIX) else ""
+
+
+@contextlib.contextmanager
+def _open_store() -> Iterator[Any]:
+    """A read-only handle on the profile's session store (apps/docs/.../developer-guide/plugins/index.md:327,377)."""
+    from persistence_assembly import open_persistence_reader, profile_scope  # type: ignore[import-not-found]
+
+    profile = _session_env("HERMES_SESSION_PROFILE")  # set only for a served secondary profile
+    scope = profile_scope(profile) if profile else profile_scope()
+    with open_persistence_reader(
+        scope.profile_dir, patience_s=_STORE_PATIENCE_S, record_init_error=False
+    ) as store:
+        yield store
+
+
+def _logical_conversation_id(store: Any, session_id: str) -> tuple[str, list[str]]:
+    """``(logical id, every id of the conversation)`` for a physical session id.
+
+    ``bindings.conversation_ids`` lists the creation id first, then each compression/reset
+    segment (persistence/authority/bindings.py:312-314). A row no receipt covers falls back to
+    its ``chat_id`` (compression children carry the owner there:
+    persistence/sqlite/conversation/_store/local.py:54-66), then the compression root.
+    """
+    ids = [str(x) for x in (store.bindings.conversation_ids(session_id) or ()) if x]
+    if not ids:
+        ids = [session_id]
+    logical = ids[0]
+    if logical == session_id and len(ids) == 1:
+        row = store.sessions.get(session_id)
+        owner = str(getattr(row, "chat_id", "") or "") if row is not None else ""
+        if owner.startswith(LOCAL_CHAT_PREFIX) and owner != session_id and store.sessions.get(owner) is not None:
+            logical = owner
+        else:
+            chain = [str(x) for x in (store.lineage.lineage(session_id) or ()) if x]
+            if chain:
+                logical = chain[0]
+        if logical not in ids:
+            ids.insert(0, logical)
+    return logical, ids
+
+
+def _is_main_chat(store: Any, session_id: str, conversation_ids: list[str]) -> bool:
+    """Whether the session is the profile's hidden canonical "Bot Chat".
+
+    Hermes's own rule (gateway/session_local_migration.py:159-176, ``canonical_bot_chat``):
+    the row holding the exact title, or a later segment of that conversation. Restricted to a
+    hidden holder: a visible "Bot Chat" (minted by a delivery or ``chat -c``) is an ordinary
+    chat. ``get_by_title`` already skips a deliberately archived (retired) Bot Chat
+    (persistence/conversation/sessions.py:1159-1161).
+    """
+    titled = store.sessions.get_by_title(BOT_CHAT_TITLE)
+    if titled is None or not bool(getattr(titled, "hidden", False)):
+        return False
+    holder = str(titled.session_id)
+    if holder == session_id or holder in conversation_ids:
+        return True
+    return session_id in {str(x) for x in (store.lineage.chain(titled.session_id) or ())}
+
+
+def resolve_chat_identity(session_id: str) -> tuple[Optional[str], Optional[str]]:
+    """``(conversation_id, role)`` for a physical Hermes session id.
+
+    ``role`` is ``"main"``, ``"task"`` or ``None`` when the store cannot be read.
+    ``conversation_id`` is ``None`` only when neither the store nor the turn's bound chat id
+    names one (outside Hermes); the harness then keys on ``harness_session_id``.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return None, None
+    now = time.monotonic()
+    with _identity_lock:
+        conversation = _conversation_cache.get(sid)
+        cached = _role_cache.get(conversation) if conversation else None
+    if conversation and cached and cached[0] > now:
+        return conversation, cached[1]
+    try:
+        with _open_store() as store:
+            conversation, ids = _logical_conversation_id(store, sid)
+            role = "main" if _is_main_chat(store, sid, ids) else "task"
+    except Exception as exc:
+        logger.debug("harness-tree: session store unreadable for %s: %s", sid, exc)
+        return (conversation or _bound_chat_id() or None), None
+    with _identity_lock:
+        if len(_conversation_cache) > _CACHE_MAX:
+            _conversation_cache.clear()
+        if len(_role_cache) > _CACHE_MAX:
+            _role_cache.clear()
+        _conversation_cache[sid] = conversation
+        _role_cache[conversation] = (now + _ROLE_CACHE_TTL_S, role)
+    return conversation, role
+
+
+def _clear_identity_cache() -> None:
+    """Forget cached identities (tests; a renamed or retired Bot Chat is re-read after the TTL anyway)."""
+    with _identity_lock:
+        _conversation_cache.clear()
+        _role_cache.clear()
 
 
 def _strip_yaml_scalar(raw_value: str) -> str:
@@ -609,9 +786,12 @@ __all__ = [
     "DEFAULT_MODEL",
     "HARNESS_ACCOUNTS_SCHEMA",
     "HARNESS_TREE_CONFIG_SCHEMA",
+    "BOT_CHAT_TITLE",
+    "CHAT_ROLES",
     "HarnessTreeProviderProfile",
     "PROVIDER_PROFILE",
     "build_profile",
+    "resolve_chat_identity",
     "harness_accounts_handler",
     "harness_tree_config_handler",
     "register",

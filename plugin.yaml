@@ -1,5 +1,5 @@
 name: harness-tree
-version: "0.1.0"
+version: "0.2.0"
 manifest_version: 2
 kind: model-provider
 requires_hermes: ">=0.22.5"
