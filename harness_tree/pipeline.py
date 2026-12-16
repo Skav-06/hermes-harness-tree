@@ -412,12 +412,25 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "\n\n...[truncated; see full file on disk]"
 
 
+def _provider_session_key(provider: str, mode: str) -> str:
+    """Isolate gate/plan/review CLI sessions from exec so sandboxes and efforts never bleed."""
+    norm_mode = (mode or "exec").strip().lower()
+    if norm_mode == "exec":
+        return provider
+    return f"{provider}:{norm_mode}"
+
+
 def _build_gate_prompt(user_prompt: str, *, force_qa: bool = False) -> str:
+    fmt_rule = (
+        "Formatting: Write file and code references in plain backticks (e.g. `cdp.py`), "
+        "NEVER as markdown file:// links. Only use `![alt](/workspace/v3/path.png)` when displaying an image."
+    )
     if force_qa:
         lines = [
             "You are the Front-Door Q&A & Repo Memory Concierge for software development.",
             "Operate strictly in READ-ONLY mode. NEVER create, edit, or delete files.",
             "Inspect the workspace (`CLAUDE.md`, `AGENTS.md`, docs, `git log`, relevant source files) as needed so your answer is grounded in exact repo state.",
+            fmt_rule,
             f"Answer the user directly and concisely. NEVER output `{FORWARD_MARKER}`.",
             "",
             "User Request:",
@@ -437,6 +450,7 @@ def _build_gate_prompt(user_prompt: str, *, force_qa: bool = False) -> str:
         "Rules:",
         f"- If (A): DO NOT read files or run any tools. Immediately output ONLY `{FORWARD_MARKER}` and stop.",
         f"- If (B): Inspect workspace files, docs (`CLAUDE.md`, `AGENTS.md`), or `git log` read-only as needed for accuracy, then answer the user directly and concisely. Do NOT output `{FORWARD_MARKER}`.",
+        f"- {fmt_rule}",
         "",
         "User Request:",
         user_prompt,
@@ -546,6 +560,8 @@ def _build_reviewer_prompt(
     lines.extend(
         [
             "",
+            "Formatting: Write file and code references in plain backticks (e.g. `cdp.py`), "
+            "NEVER as markdown file:// links. Only use `![alt](/workspace/v3/path.png)` when displaying an image.",
             "Conclude with a clear, factual final response summarizing:",
             "- What was implemented or fixed",
             "- Verification commands run and their exact results",
@@ -670,7 +686,8 @@ class HarnessOrchestrator:
         cwd: Path,
         cancel_event: threading.Event | None,
     ) -> Iterator[StreamDelta]:
-        resume_id = self.sessions.get_provider_session(session_id, stage.provider)
+        session_key = _provider_session_key(stage.provider, stage.mode)
+        resume_id = self.sessions.get_provider_session(session_id, session_key)
         prompt = _extract_user_prompt(messages, include_context=not bool(resume_id))
         if not prompt:
             yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
@@ -695,7 +712,7 @@ class HarnessOrchestrator:
             return
 
         if captured_session_id:
-            self.sessions.set_provider_session(session_id, stage.provider, captured_session_id)
+            self.sessions.set_provider_session(session_id, session_key, captured_session_id)
 
         if stage.mode not in {"plan", "gate"} and self.cfg.forbidden_prefixes:
             reverted = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
@@ -1209,7 +1226,7 @@ class HarnessOrchestrator:
                     )
                     return
 
-                session_key = f"{cand.provider}:gate" if cand.mode == "gate" else cand.provider
+                session_key = _provider_session_key(cand.provider, cand.mode)
                 resume_id = self.sessions.get_provider_session(session_id, session_key)
                 include_context = (
                     (not bool(resume_id))
@@ -1327,7 +1344,7 @@ class HarnessOrchestrator:
                 return
 
             if captured_session_id:
-                active_session_key = f"{active_provider}:gate" if stage.mode == "gate" else active_provider
+                active_session_key = _provider_session_key(active_provider, stage.mode)
                 self.sessions.set_provider_session(session_id, active_session_key, captured_session_id)
 
             _add_usage(total_usage, stage_usage)

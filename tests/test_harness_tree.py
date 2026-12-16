@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from harness_tree.accounts import AccountPool  # noqa: E402
 from harness_tree.config import HarnessConfig, StageConfig, load_config  # noqa: E402
+from harness_tree.formatting import MarkdownStreamSanitizer, sanitize_markdown_text  # noqa: E402
 from harness_tree.projectors import (  # noqa: E402
     AgyStreamProjector,
     ClaudeStreamProjector,
@@ -26,7 +27,11 @@ from harness_tree.projectors import (  # noqa: E402
     is_quota_or_rate_error,
     make_projector,
 )
-from harness_tree.runner import build_cli_command, enforce_forbidden_paths  # noqa: E402
+from harness_tree.runner import (  # noqa: E402
+    build_cli_command,
+    enforce_forbidden_paths,
+    normalize_effort_for_cli,
+)
 from harness_tree.server import create_server  # noqa: E402
 
 results: list[tuple[str, bool, str]] = []
@@ -885,6 +890,179 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
             "You are a context compressor. Summarize concisely." in plain_sys_prompt,
             plain_sys_prompt,
         )
+
+        # ---------------------------------------------------------------- 5. Reasoning-effort & session isolation
+        codex_resume_cmd = build_cli_command(
+            cfg,
+            StageConfig(name="Planner", provider="codex", model="gpt-astra-6.3", effort="xhigh", mode="plan", sandbox="read-only"),
+            "follow up plan",
+            resume_id="thr_abc",
+        )
+        check(
+            "codex exec resume preserves --model gpt-6.3-astra and -c model_reasoning_effort=\"xhigh\"",
+            codex_resume_cmd[1:5] == ["exec", "resume", "thr_abc", "--json"]
+            and "--model" in codex_resume_cmd
+            and "gpt-6.3-astra" in codex_resume_cmd
+            and 'model_reasoning_effort="xhigh"' in codex_resume_cmd
+            and codex_resume_cmd[-1] == "follow up plan",
+            str(codex_resume_cmd),
+        )
+
+        check(
+            "normalize_effort_for_cli clamps ultra/minimal/none/extra-high safely per CLI",
+            normalize_effort_for_cli("codex", "gpt-6.3-astra", "ultra") == "max"
+            and normalize_effort_for_cli("codex", "gpt-6.3-astra", "minimal") == "low"
+            and normalize_effort_for_cli("codex", "gpt-6.3-astra", "none") == "low"
+            and normalize_effort_for_cli("codex", "gpt-6.3-astra", "extra high") == "xhigh"
+            and normalize_effort_for_cli("codex", "gpt-5.2-codex", "max") == "xhigh"
+            and normalize_effort_for_cli("claude", "opus", "ultra") == "max"
+            and normalize_effort_for_cli("claude", "opus", "minimal") == "low"
+            and normalize_effort_for_cli("claude", "opus", "none") == "low"
+            and normalize_effort_for_cli("agy", "gemini-4-neon-xhigh", "ultra") == "max"
+            and normalize_effort_for_cli("agy", "gemini-4-carbon", "minimal") == "low",
+            "clamping mismatch",
+        )
+
+        # Outer Hermes reasoning_effort / reasoning fields must NOT override per-stage Agent Tree efforts
+        req_outer_eff = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps({
+                "model": "harness-tree",
+                "stream": False,
+                "reasoning_effort": "minimal",
+                "reasoning": {"enabled": True, "effort": "low"},
+                "harness_session_id": "hermes-outer-eff-test",
+                "messages": [{"role": "user", "content": "Upgrade app.py with outer effort ignored"}],
+            }).encode("utf-8"),
+            headers=hdrs,
+        )
+        oe_resp = json.loads(urllib.request.urlopen(req_outer_eff, timeout=30).read())
+        oe_reason = oe_resp["choices"][0]["message"].get("reasoning_content") or ""
+        check(
+            "outer Hermes reasoning_effort/reasoning fields are ignored and per-stage efforts stay xhigh/max",
+            "(codex / gpt-6.3-astra · xhigh)" in oe_reason
+            and "(agy / gemini-4-neon-xhigh · xhigh)" in oe_reason
+            and "(claude / opus · max)" in oe_reason,
+            oe_reason[:300],
+        )
+
+        # Separate codex:plan vs codex:review sessions in a 2-stage codex pipeline
+        codex_dual_stages = [
+            {"name": "Plan", "provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "mode": "plan", "sandbox": "read-only"},
+            {"name": "Verify", "provider": "codex", "model": "gpt-6.3-astra", "effort": "xhigh", "mode": "review", "sandbox": "workspace-write"},
+        ]
+        urllib.request.urlopen(
+            urllib.request.Request(
+                f"{base}/v1/tree",
+                data=json.dumps({"action": "upsert_pipeline", "pipeline_id": "codex-dual-mode", "stages": codex_dual_stages}).encode("utf-8"),
+                headers=hdrs,
+            ),
+            timeout=10,
+        ).read()
+        urllib.request.urlopen(
+            urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "codex-dual-mode",
+                    "stream": False,
+                    "harness_session_id": "hermes-codex-dual",
+                    "messages": [{"role": "user", "content": "Plan and verify"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            ),
+            timeout=20,
+        ).read()
+        dual_sess = json.loads((cfg.state_dir / "sessions.json").read_text(encoding="utf-8")).get("hermes-codex-dual") or {}
+        check(
+            "pipeline isolates codex:plan and codex:review sessions instead of colliding on bare codex",
+            dual_sess.get("codex:plan") == "codex-t1" and dual_sess.get("codex:review") == "codex-t1",
+            str(dual_sess),
+        )
+
+        # ---------------------------------------------------------------- 6. MarkdownStreamSanitizer & inline images
+        import base64 as _b64
+        tiny_png = _b64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+        )
+        logo_path = ws / "icon-512.png"
+        logo_path.write_bytes(tiny_png)
+
+        # Split-chunk streaming sanitizer test
+        raw_md = (
+            "Clicks via ([cdp.py](file:///workspace/v3/app/cdp.py#L10-L20) · "
+            "[`flow_driver.py`](file:///workspace/v3/flow_driver.py) · "
+            "[Screenshot (1).py](file:///workspace/v3/Screenshot (1).py)) and [icon-512.png](file://"
+            + str(logo_path)
+            + ")\n"
+            + f"![Javy Logo](file://{logo_path})\n"
+            + "See [Docs](https://example.com/docs), arr[0], [1] note, "
+            + "inline `[keep.py](file:///workspace/v3/keep.py)`, "
+            + "and ![leak](file:///etc/hosts)\n"
+            + "```markdown\n[fenced.py](file:///workspace/v3/fenced.py)\n```\n"
+        )
+        san = MarkdownStreamSanitizer(ws)
+        streamed_out = "".join(san.feed(raw_md[i : i + 7]) for i in range(0, len(raw_md), 7)) + san.flush()
+        expected_b64 = _b64.b64encode(tiny_png).decode("ascii")
+        check(
+            "MarkdownStreamSanitizer cleans split-chunk file:// links, inlines workspace PNGs, preserves web/code, blocks /etc",
+            "(`cdp.py` · `flow_driver.py` · `Screenshot (1).py`) and `icon-512.png`" in streamed_out
+            and f"![Javy Logo](data:image/png;base64,{expected_b64})" in streamed_out
+            and "[Docs](https://example.com/docs)" in streamed_out
+            and "arr[0], [1] note" in streamed_out
+            and "`[keep.py](file:///workspace/v3/keep.py)`" in streamed_out
+            and "[fenced.py](file:///workspace/v3/fenced.py)" in streamed_out
+            and "file:///etc/hosts" not in streamed_out
+            and "data:" not in streamed_out.split("and `leak`")[1] if "and `leak`" in streamed_out else False,
+            streamed_out[:400],
+        )
+
+        # Live SSE E2E test confirming server.py sanitizes file:// links & inlines workspace PNGs
+        fake_md_cli = bins / "fake_md_cli"
+        fake_md_cli.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"logo = {str(logo_path)!r}\n"
+            "chunks = [\n"
+            "  'Files: [cdp.',\n"
+            "  'py](file:///workspace/v3/cdp.py#L4) ',\n"
+            "  'and ![Logo](file://' + logo + ')\\n',\n"
+            "]\n"
+            "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'md-1'}), flush=True)\n"
+            "for ch in chunks:\n"
+            "    print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': ch}}}), flush=True)\n"
+            "print(json.dumps({'type': 'result', 'session_id': 'md-1', 'is_error': False, 'result': ''.join(chunks)}), flush=True)\n",
+            encoding="utf-8",
+        )
+        fake_md_cli.chmod(0o755)
+        orig_claude_cmd = cfg.cli_commands["claude"]
+        cfg.cli_commands["claude"] = str(fake_md_cli)
+        try:
+            req_md_sse = urllib.request.Request(
+                f"{base}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "claude-opus",
+                    "stream": True,
+                    "harness_session_id": "hermes-md-sse",
+                    "messages": [{"role": "user", "content": "show logo and files"}],
+                }).encode("utf-8"),
+                headers=hdrs,
+            )
+            md_sse_content = ""
+            with urllib.request.urlopen(req_md_sse, timeout=20) as resp:
+                for raw_ln in resp:
+                    ln = raw_ln.decode("utf-8").strip()
+                    if ln.startswith("data: ") and ln != "data: [DONE]":
+                        ev = json.loads(ln[6:])
+                        md_sse_content += (ev["choices"][0].get("delta") or {}).get("content") or ""
+            check(
+                "Live SSE server sanitizes split file:// links to backticks and inlines workspace PNGs as data URIs",
+                "Files: `cdp.py`" in md_sse_content
+                and f"![Logo](data:image/png;base64,{expected_b64})" in md_sse_content
+                and "file:///" not in md_sse_content,
+                md_sse_content[:300],
+            )
+        finally:
+            cfg.cli_commands["claude"] = orig_claude_cmd
     finally:
         srv.shutdown()
         srv.server_close()

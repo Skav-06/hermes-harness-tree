@@ -46,6 +46,67 @@ class StageExecutionError(RuntimeError):
         self.timed_out = timed_out
 
 
+EFFORT_LADDER: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+_EFFORT_ALIASES: dict[str, str] = {
+    "extra_high": "xhigh",
+    "extra-high": "xhigh",
+    "extra high": "xhigh",
+    "x-high": "xhigh",
+    "disabled": "none",
+    "off": "none",
+}
+
+_CODEX_ASTRA_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_CODEX_LEGACY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh")
+_CLAUDE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_AGY_CARBON_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+
+
+def _clamp_effort(eff: str, allowed: tuple[str, ...]) -> str:
+    """Return ``eff`` verbatim if in ``allowed``, else nearest weaker supported level."""
+    if eff in allowed:
+        return eff
+    if eff not in EFFORT_LADDER:
+        return eff
+    pool = tuple(lvl for lvl in allowed if lvl != "none") or allowed if eff != "none" else allowed
+    target_idx = EFFORT_LADDER.index(eff)
+    weaker = [lvl for lvl in pool if lvl in EFFORT_LADDER and EFFORT_LADDER.index(lvl) <= target_idx]
+    if weaker:
+        return weaker[-1]
+    return pool[0]
+
+
+def normalize_effort_for_cli(provider: str, model: str, effort: str) -> str:
+    """Normalize and clamp reasoning effort to the target CLI's supported wire vocabulary."""
+    raw = (effort or "").strip().lower()
+    if not raw:
+        return ""
+    eff = _EFFORT_ALIASES.get(raw, raw)
+    prov = (provider or "").strip().lower()
+    m_low = (model or "").strip().lower()
+
+    if prov == "codex":
+        if "astra" in m_low or m_low.startswith(("gpt-6", "gpt-5.6")):
+            return _clamp_effort(eff, _CODEX_ASTRA_EFFORTS)
+        return _clamp_effort(eff, _CODEX_LEGACY_EFFORTS)
+    if prov == "claude":
+        return _clamp_effort(eff, _CLAUDE_EFFORTS)
+    if prov == "agy":
+        return _clamp_effort(eff, _AGY_EFFORTS)
+    return eff
+
+
 def build_cli_command(
     cfg: HarnessConfig,
     stage: StageConfig,
@@ -57,16 +118,23 @@ def build_cli_command(
     provider = stage.provider.strip().lower()
 
     if provider == "codex":
-        if resume_id:
-            return [cli_bin, "exec", "resume", resume_id, "--json", prompt]
         codex_aliases = {
             "gpt-astra-6.3": "gpt-6.3-astra",
             "astra-6.3": "gpt-6.3-astra",
         }
         codex_model = codex_aliases.get((stage.model or "").strip().lower(), stage.model)
+        norm_effort = normalize_effort_for_cli("codex", codex_model, stage.effort)
+        if resume_id:
+            cmd = [cli_bin, "exec", "resume", resume_id, "--json"]
+            if codex_model:
+                cmd.extend(["--model", codex_model])
+            if norm_effort:
+                cmd.extend(["-c", f'model_reasoning_effort="{norm_effort}"'])
+            cmd.append(prompt)
+            return cmd
         cmd = [cli_bin, "exec", "--json", "--model", codex_model]
-        if stage.effort:
-            cmd.extend(["-c", f'model_reasoning_effort="{stage.effort}"'])
+        if norm_effort:
+            cmd.extend(["-c", f'model_reasoning_effort="{norm_effort}"'])
         if stage.sandbox:
             cmd.extend(["--sandbox", stage.sandbox])
         cmd.append(prompt)
@@ -75,9 +143,12 @@ def build_cli_command(
     if provider == "agy":
         raw_model = (stage.model or "").strip()
         m_low = raw_model.lower()
+        norm_effort = normalize_effort_for_cli("agy", raw_model, stage.effort)
         if m_low in {"gemini-4-carbon", "carbon"}:
-            eff_low = (stage.effort or "").strip().lower()
-            carbon_eff = eff_low if eff_low in {"low", "medium", "high"} else "medium"
+            carbon_eff = _clamp_effort(norm_effort or "medium", _AGY_CARBON_EFFORTS)
+            agy_model = f"gemini-4-carbon-{carbon_eff}"
+        elif m_low in {"gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high"} and norm_effort:
+            carbon_eff = _clamp_effort(norm_effort, _AGY_CARBON_EFFORTS)
             agy_model = f"gemini-4-carbon-{carbon_eff}"
         else:
             agy_model = raw_model
@@ -90,8 +161,8 @@ def build_cli_command(
             agy_model,
         ]
         has_effort_suffix = m_norm.endswith(("-none", "-low", "-medium", "-high", "-xhigh", "-max"))
-        if stage.effort and not has_effort_suffix and m_norm != "gemini-pro-orchestrator":
-            cmd.extend(["--effort", stage.effort])
+        if norm_effort and not has_effort_suffix and m_norm != "gemini-pro-orchestrator":
+            cmd.extend(["--effort", norm_effort])
         cmd.extend([
             "--output-format",
             "stream-json",
@@ -106,20 +177,23 @@ def build_cli_command(
         return cmd
 
     if provider == "claude":
+        norm_effort = normalize_effort_for_cli("claude", stage.model, stage.effort)
         cmd = [
             cli_bin,
             "-p",
             prompt,
             "--model",
             stage.model,
-            "--effort",
-            stage.effort,
+        ]
+        if norm_effort:
+            cmd.extend(["--effort", norm_effort])
+        cmd.extend([
             "--output-format",
             "stream-json",
             "--verbose",
             "--include-partial-messages",
             "--forward-subagent-text",
-        ]
+        ])
         if stage.mode in {"plan", "gate"}:
             cmd.extend(["--permission-mode", "plan"])
         else:

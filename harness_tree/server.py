@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .accounts import AccountPool, AccountSlot
 from .config import HarnessConfig, StageConfig, save_config
+from .formatting import MarkdownStreamSanitizer
 from .pipeline import HarnessOrchestrator, _normalize_usage
 from .studio import render_studio_html
 
@@ -592,6 +593,10 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
+        # Outer OpenAI/Hermes reasoning_effort & reasoning fields from the desktop chat-bar pill
+        # are intentionally accepted (no 400) and ignored so per-stage Agent Tree efforts
+        # (e.g. Carbon medium -> Astra xhigh -> Neon xhigh -> Opus max) and single-model presets
+        # are never downgraded or bloated by the outer UI dropdown.
         model = str(body.get("model", "")).strip()
         messages = body.get("messages")
         stream = bool(body.get("stream", False))
@@ -635,6 +640,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
 
             sent_role = False
             latest_usage: dict[str, int] | None = None
+            md_sanitizer = MarkdownStreamSanitizer(self.server.cfg.workspace_dir)
             stream_gen = self.server.orchestrator.run_stream(
                 model,
                 messages,
@@ -649,15 +655,17 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                         if norm:
                             latest_usage = norm
 
+                    clean_content = md_sanitizer.feed(delta.content) if delta.content else ""
+
                     delta_payload: dict[str, Any] = {}
-                    if not sent_role and (delta.reasoning or delta.content or delta.is_error):
+                    if not sent_role and (delta.reasoning or clean_content or delta.is_error):
                         delta_payload["role"] = "assistant"
                         sent_role = True
 
                     if delta.reasoning:
                         delta_payload["reasoning_content"] = delta.reasoning
-                    if delta.content:
-                        delta_payload["content"] = delta.content
+                    if clean_content:
+                        delta_payload["content"] = clean_content
                     if delta.is_error:
                         err_msg = delta.error_text or "Execution failed."
                         existing = delta_payload.get("content", "")
@@ -680,6 +688,29 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                         ],
                     }
                     if not self._write_sse_chunk(chunk):
+                        cancel_event.set()
+                        return
+
+                tail_content = md_sanitizer.flush()
+                if tail_content:
+                    tail_delta: dict[str, Any] = {"content": tail_content}
+                    if not sent_role:
+                        tail_delta["role"] = "assistant"
+                        sent_role = True
+                    tail_chunk = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": tail_delta,
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    if not self._write_sse_chunk(tail_chunk):
                         cancel_event.set()
                         return
 
@@ -767,7 +798,8 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                     pass
 
         full_reasoning = "".join(reasoning_parts)
-        full_content = "".join(content_parts)
+        md_sanitizer = MarkdownStreamSanitizer(self.server.cfg.workspace_dir)
+        full_content = md_sanitizer.feed("".join(content_parts)) + md_sanitizer.flush()
 
         if errors and not full_content.strip():
             self._send_error_json(
