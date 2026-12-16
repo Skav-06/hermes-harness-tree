@@ -19,7 +19,8 @@ from . import __version__
 from .accounts import AccountPool, AccountSlot
 from .config import HarnessConfig, StageConfig, save_config
 from .formatting import MarkdownStreamSanitizer
-from .pipeline import HarnessOrchestrator, _normalize_usage
+from .pipeline import HarnessOrchestrator, report_usage
+from .turns import TurnManager
 from .studio import render_studio_html
 
 logger = logging.getLogger(__name__)
@@ -128,8 +129,43 @@ class HarnessHTTPServer(ThreadingHTTPServer):
         self.cfg = cfg
         self.pool = pool
         self.orchestrator = orchestrator
+        self.turns = TurnManager(orchestrator, cfg)
         self._config_lock = threading.RLock()
+        self._turns_stopped = False
         super().__init__(server_address, handler_cls)
+
+    def stop_turns(self, timeout: float = 8.0) -> None:
+        """Stop every running chat turn (recorded as interrupted, resumable); idempotent."""
+        if self._turns_stopped:
+            return
+        self._turns_stopped = True
+        try:
+            self.turns.shutdown(timeout=timeout)
+        except Exception:  # noqa: BLE001 - shutting down must never raise
+            logger.exception("stopping running turns failed")
+
+    def shutdown(self) -> None:
+        self.stop_turns()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.stop_turns()
+        super().server_close()
+
+
+def forbidden_prefix_warnings(cfg: HarnessConfig) -> list[str]:
+    """Configured forbidden prefixes that protect nothing (plain paths missing from the repo)."""
+    warnings: list[str] = []
+    root = cfg.workspace_dir
+    if not root.is_dir():
+        return warnings
+    for prefix in cfg.forbidden_prefixes or []:
+        text = str(prefix).strip().strip("/")
+        if not text or any(ch in text for ch in "*?["):
+            continue
+        if not (root / text).exists():
+            warnings.append(f"forbidden prefix {text!r} does not exist in {root} (it protects nothing)")
+    return warnings
 
 
 class HarnessRequestHandler(BaseHTTPRequestHandler):
@@ -266,6 +302,8 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                     **payload,
                     "accounts": [slot_to_dict(s, redact_secrets=True) for s in slots],
                     "models": models,
+                    "turns": self.server.turns.active(),
+                    "warnings": forbidden_prefix_warnings(self.server.cfg),
                 },
             )
             return
@@ -594,6 +632,24 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return False
 
+    def _chunk(self, completion_id: str, created: int, model: str, delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+        return {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+
+    def _write_sse_comment(self, text: str = "keepalive") -> bool:
+        """SSE comment line (ignored by OpenAI clients); keeps proxies awake, detects disconnects."""
+        try:
+            self.wfile.write(f": {text}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return False
+
     def _handle_chat_completions(self) -> None:
         body = self._read_json_body()
         if body is None:
@@ -612,6 +668,12 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             or body.get("user")
             or ""
         ).strip()
+        conversation_id = str(
+            body.get("harness_conversation_id") or self.headers.get("X-Harness-Conversation-Id") or ""
+        ).strip()
+        chat_role = str(body.get("harness_chat_role") or self.headers.get("X-Harness-Chat-Role") or "").strip().lower()
+        if chat_role not in {"main", "task"}:
+            chat_role = ""
 
         if not model:
             self._send_error_json(HTTPStatus.BAD_REQUEST, "Field 'model' is required.")
@@ -632,176 +694,141 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        # Sessions, worktrees and branches are keyed on the logical conversation id (stable
+        # across Hermes compression); a chat that was keyed on the physical id keeps its state.
+        chat_key = conversation_id or session_id
+        if conversation_id and session_id and conversation_id != session_id:
+            adopted = self.server.orchestrator.sessions.adopt(conversation_id, [session_id])
+            if adopted:
+                logger.info("chat %s adopted the session record of %s", conversation_id, adopted)
+
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        cancel_event = threading.Event()
+        run, direct_reply = self.server.turns.open(chat_key, model, messages, chat_role)
 
         if stream:
+            self._stream_turn(run, direct_reply, model, messages, completion_id, created)
+        else:
+            self._complete_turn(run, direct_reply, model, messages, completion_id, created)
+
+    def _stream_turn(
+        self,
+        run: Any,
+        direct_reply: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        completion_id: str,
+        created: int,
+    ) -> None:
+        try:
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
-
-            sent_role = False
-            latest_usage: dict[str, int] | None = None
-            md_sanitizer = _make_sanitizer(self.server.cfg)
-            stream_gen = self.server.orchestrator.run_stream(
-                model,
-                messages,
-                session_id=session_id,
-                cancel_event=cancel_event,
-            )
-
-            try:
-                for delta in stream_gen:
-                    if delta.usage:
-                        norm = _normalize_usage(delta.usage)
-                        if norm:
-                            latest_usage = norm
-
-                    clean_content = md_sanitizer.feed(delta.content) if delta.content else ""
-
-                    delta_payload: dict[str, Any] = {}
-                    if not sent_role and (delta.reasoning or clean_content or delta.is_error):
-                        delta_payload["role"] = "assistant"
-                        sent_role = True
-
-                    if delta.reasoning:
-                        delta_payload["reasoning_content"] = delta.reasoning
-                    if clean_content:
-                        delta_payload["content"] = clean_content
-                    if delta.is_error:
-                        err_msg = delta.error_text or "Execution failed."
-                        existing = delta_payload.get("content", "")
-                        delta_payload["content"] = f"{existing}\n[Harness Error] {err_msg}\n"
-
-                    if not delta_payload:
-                        continue
-
-                    chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": delta_payload,
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    if not self._write_sse_chunk(chunk):
-                        cancel_event.set()
-                        return
-
-                tail_content = md_sanitizer.flush()
-                if tail_content:
-                    tail_delta: dict[str, Any] = {"content": tail_content}
-                    if not sent_role:
-                        tail_delta["role"] = "assistant"
-                        sent_role = True
-                    tail_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": tail_delta,
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    if not self._write_sse_chunk(tail_chunk):
-                        cancel_event.set()
-                        return
-
-                if not sent_role:
-                    role_chunk = {
-                        "id": completion_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "delta": {"role": "assistant", "content": ""},
-                                "finish_reason": None,
-                            }
-                        ],
-                    }
-                    if not self._write_sse_chunk(role_chunk):
-                        cancel_event.set()
-                        return
-
-                final_chunk: dict[str, Any] = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                }
-                if latest_usage:
-                    final_chunk["usage"] = latest_usage
-
-                if self._write_sse_chunk(final_chunk):
-                    try:
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
-                        pass
-            finally:
-                cancel_event.set()
-                close_fn = getattr(stream_gen, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+        except OSError:
+            if run is not None:
+                self.server.turns.release(run)
             return
 
-        # Non-streaming aggregation
+        sent_role = False
+        content_text: list[str] = []
+        cli_usage: dict[str, Any] | None = None
+        md_sanitizer = _make_sanitizer(self.server.cfg)
+        finished = False
+
+        def _emit(delta_payload: dict[str, Any]) -> bool:
+            nonlocal sent_role
+            if not sent_role:
+                delta_payload = {"role": "assistant", **delta_payload}
+                sent_role = True
+            return self._write_sse_chunk(self._chunk(completion_id, created, model, delta_payload))
+
+        try:
+            if run is None:
+                content_text.append(direct_reply)
+                clean = md_sanitizer.feed(direct_reply) + md_sanitizer.flush()
+                if not _emit({"content": clean}):
+                    return
+            else:
+                for delta in self.server.turns.stream(run):
+                    if delta is None:
+                        if not self._write_sse_comment():
+                            return
+                        continue
+                    if delta.usage:
+                        cli_usage = delta.usage
+                    clean_content = md_sanitizer.feed(delta.content) if delta.content else ""
+                    payload: dict[str, Any] = {}
+                    if delta.reasoning:
+                        payload["reasoning_content"] = delta.reasoning
+                    if clean_content:
+                        payload["content"] = clean_content
+                        content_text.append(delta.content)
+                    if delta.is_error:
+                        err_msg = delta.error_text or "Execution failed."
+                        payload["content"] = f"{payload.get('content', '')}\n[Harness Error] {err_msg}\n"
+                        content_text.append(err_msg)
+                    if payload and not _emit(payload):
+                        return
+                tail_content = md_sanitizer.flush()
+                if tail_content and not _emit({"content": tail_content}):
+                    return
+            if not sent_role and not _emit({"content": ""}):
+                return
+            finished = True
+        except Exception as exc:  # noqa: BLE001 - the stream must still end with a finish chunk
+            logger.exception("chat stream failed")
+            _emit({"content": f"\n\n✗ Harness error while streaming ({type(exc).__name__}: {exc})."})
+            finished = True
+        finally:
+            if run is not None:
+                self.server.turns.release(run)
+        if not finished:
+            return
+        final_chunk = self._chunk(completion_id, created, model, {}, "stop")
+        final_chunk["usage"] = report_usage(messages, "".join(content_text), cli_usage)
+        if self._write_sse_chunk(final_chunk):
+            try:
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+
+    def _complete_turn(
+        self,
+        run: Any,
+        direct_reply: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        completion_id: str,
+        created: int,
+    ) -> None:
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
         errors: list[str] = []
-        latest_usage = None
-
-        stream_gen = self.server.orchestrator.run_stream(
-            model,
-            messages,
-            session_id=session_id,
-            cancel_event=cancel_event,
-        )
-        try:
-            for delta in stream_gen:
-                if delta.reasoning:
-                    reasoning_parts.append(delta.reasoning)
-                if delta.content:
-                    content_parts.append(delta.content)
-                if delta.usage:
-                    norm = _normalize_usage(delta.usage)
-                    if norm:
-                        latest_usage = norm
-                if delta.is_error:
-                    errors.append(delta.error_text or "Execution failed.")
-        finally:
-            cancel_event.set()
-            close_fn = getattr(stream_gen, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+        cli_usage: dict[str, Any] | None = None
+        if run is None:
+            content_parts.append(direct_reply)
+        else:
+            try:
+                for delta in self.server.turns.stream(run):
+                    if delta is None:
+                        continue
+                    if delta.reasoning:
+                        reasoning_parts.append(delta.reasoning)
+                    if delta.content:
+                        content_parts.append(delta.content)
+                    if delta.usage:
+                        cli_usage = delta.usage
+                    if delta.is_error:
+                        errors.append(delta.error_text or "Execution failed.")
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("chat completion failed")
+                errors.append(f"harness error ({type(exc).__name__}: {exc})")
+            finally:
+                self.server.turns.release(run)
 
         full_reasoning = "".join(reasoning_parts)
         md_sanitizer = _make_sanitizer(self.server.cfg)
@@ -837,12 +864,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                     "finish_reason": "stop",
                 }
             ],
-            "usage": latest_usage
-            or {
-                "prompt_tokens": 0,
-                "completion_tokens": 0,
-                "total_tokens": 0,
-            },
+            "usage": report_usage(messages, "".join(content_parts), cli_usage),
         }
         self._send_json(HTTPStatus.OK, response_payload)
 
@@ -859,6 +881,8 @@ def create_server(
         cliproxy_api_key=cfg.cliproxy_api_key,
     )
     orchestrator = HarnessOrchestrator(cfg, active_pool)
+    for warning in forbidden_prefix_warnings(cfg):
+        logger.warning("%s", warning)
     return HarnessHTTPServer(
         (cfg.host, cfg.port),
         HarnessRequestHandler,

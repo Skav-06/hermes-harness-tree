@@ -123,15 +123,16 @@ def _default_single_models() -> dict[str, StageConfig]:
             mode="exec",
             sandbox="workspace-write",
         ),
-        "claude-fable": StageConfig(
-            name="Claude Fable Max",
-            provider="claude",
-            model="fable",
-            effort="max",
-            mode="exec",
-            sandbox="workspace-write",
-        ),
     }
+
+
+def _default_stage_timeouts() -> dict[str, float]:
+    """Per-stage CLI wall-clock limits (s). Reviews and executors run long; a gate never should."""
+    return {"gate": 900.0, "plan": 3600.0, "exec": 5400.0, "review": 5400.0}
+
+
+STAGE_MODES: tuple[str, ...] = ("gate", "plan", "exec", "review")
+DETACH_POLICIES: tuple[str, ...] = ("cancel", "finish")
 
 
 @dataclass
@@ -249,7 +250,29 @@ class HarnessConfig:
     exec_fanout: str = "off"
     exec_fanout_max: int = 4
     stall_timeout_s: float = 300.0
+    # Default CLI wall-clock limit; ``stage_timeouts`` overrides it per stage mode.
     turn_timeout_s: float = 1800.0
+    stage_timeouts: dict[str, float] = field(default_factory=_default_stage_timeouts)
+    # Extra attempts of the same stage candidate (another account when the runner supports it)
+    # after a crash, stall, timeout or empty output, before its fallback providers run.
+    stage_retries: int = 1
+    # The harness runs ``test_commands`` itself after the Reviewer (in the chat's worktree);
+    # failures go back to the Reviewer up to ``test_fix_rounds`` times, then fail the verdict.
+    test_timeout_s: float = 1200.0
+    test_env: dict[str, str] = field(default_factory=dict)
+    test_fix_rounds: int = 1
+    # A client that disconnects mid-turn (Stop, or a cut stream Hermes will retry): after
+    # ``detach_grace_s`` without a reconnect the turn is cancelled ("cancel") or left to finish
+    # in the background ("finish"); a retry of the same turn attaches and replays its output.
+    detach_policy: str = "cancel"
+    detach_grace_s: float = 45.0
+    replay_keep_s: float = 900.0
+    heartbeat_s: float = 10.0
+    # Advertised in /v1/models so Hermes sizes its own history against it.
+    context_length: int = 1_000_000
+    # Main chat (harness_chat_role=main) answers through this read-only model when the
+    # pipeline has no gate stage.
+    main_gate_model: str = "agy-carbon-medium"
     allow_reserve_accounts: bool = False
     quota_cooldown_s: float = 3600.0
     cliproxy_url: str = ""
@@ -279,8 +302,22 @@ class HarnessConfig:
     def land_queue_dir(self) -> Path:
         return self.state_dir / "land-queue"
 
+    @property
+    def turns_state_dir(self) -> Path:
+        """Per-chat turn records (stage progress, failures, interrupted turns)."""
+        return self.state_dir / "turns"
+
     def cli_command_for(self, provider: str) -> str:
         return self.cli_commands.get(provider, provider)
+
+    def stage_timeout_for(self, mode: str) -> float:
+        """CLI wall-clock limit for a stage of ``mode`` (``turn_timeout_s`` when not configured)."""
+        value = self.stage_timeouts.get((mode or "exec").strip().lower()) if self.stage_timeouts else None
+        try:
+            number = float(value) if value is not None else float(self.turn_timeout_s)
+        except (TypeError, ValueError):
+            number = float(self.turn_timeout_s)
+        return max(0.0, number)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Serialize non-secret configuration for REST APIs and the Flowchart Studio UI."""
@@ -297,6 +334,16 @@ class HarnessConfig:
             "exec_fanout_max": self.exec_fanout_max,
             "stall_timeout_s": self.stall_timeout_s,
             "turn_timeout_s": self.turn_timeout_s,
+            "stage_timeouts": dict(self.stage_timeouts),
+            "stage_retries": self.stage_retries,
+            "test_timeout_s": self.test_timeout_s,
+            "test_env": dict(self.test_env),
+            "test_fix_rounds": self.test_fix_rounds,
+            "detach_policy": self.detach_policy,
+            "detach_grace_s": self.detach_grace_s,
+            "replay_keep_s": self.replay_keep_s,
+            "context_length": self.context_length,
+            "main_gate_model": self.main_gate_model,
             "allow_reserve_accounts": self.allow_reserve_accounts,
             "quota_cooldown_s": self.quota_cooldown_s,
             "forbidden_prefixes": list(self.forbidden_prefixes),
@@ -356,6 +403,41 @@ def _parse_exec_fanout_max(value: Any) -> int:
         raise ValueError(f"'exec_fanout_max' must be an integer, got {value!r}") from None
     if not 2 <= number <= 16:
         raise ValueError(f"'exec_fanout_max' must be between 2 and 16, got {number}")
+    return number
+
+
+def _parse_stage_timeouts(value: Any) -> dict[str, float]:
+    if not isinstance(value, dict):
+        raise ValueError("'stage_timeouts' must be a mapping of stage mode -> seconds")
+    out = _default_stage_timeouts()
+    for raw_mode, raw_secs in value.items():
+        mode = str(raw_mode).strip().lower()
+        if mode not in STAGE_MODES:
+            raise ValueError(f"'stage_timeouts' has unknown stage mode {raw_mode!r} (use {', '.join(STAGE_MODES)})")
+        try:
+            secs = float(raw_secs)
+        except (TypeError, ValueError):
+            raise ValueError(f"'stage_timeouts.{mode}' must be a number of seconds, got {raw_secs!r}") from None
+        if secs < 0:
+            raise ValueError(f"'stage_timeouts.{mode}' must be >= 0")
+        out[mode] = secs
+    return out
+
+
+def _parse_detach_policy(value: Any) -> str:
+    text = str(value).strip().lower()
+    if text not in DETACH_POLICIES:
+        raise ValueError(f"'detach_policy' must be one of {', '.join(DETACH_POLICIES)}, got {value!r}")
+    return text
+
+
+def _parse_non_negative_int(name: str, value: Any, maximum: int) -> int:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"'{name}' must be an integer, got {value!r}") from None
+    if not 0 <= number <= maximum:
+        raise ValueError(f"'{name}' must be between 0 and {maximum}, got {number}")
     return number
 
 
@@ -449,6 +531,30 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.stall_timeout_s = float(data["stall_timeout_s"])
     if "turn_timeout_s" in data and data["turn_timeout_s"] is not None:
         cfg.turn_timeout_s = float(data["turn_timeout_s"])
+    if "stage_timeouts" in data and data["stage_timeouts"] is not None:
+        cfg.stage_timeouts = _parse_stage_timeouts(data["stage_timeouts"])
+    if "stage_retries" in data and data["stage_retries"] is not None:
+        cfg.stage_retries = _parse_non_negative_int("stage_retries", data["stage_retries"], 5)
+    if "test_timeout_s" in data and data["test_timeout_s"] is not None:
+        cfg.test_timeout_s = max(1.0, float(data["test_timeout_s"]))
+    if "test_env" in data and data["test_env"] is not None:
+        if not isinstance(data["test_env"], dict):
+            raise ValueError("'test_env' must be a mapping of NAME -> value")
+        cfg.test_env = {str(k): str(v) for k, v in data["test_env"].items() if str(k).strip()}
+    if "test_fix_rounds" in data and data["test_fix_rounds"] is not None:
+        cfg.test_fix_rounds = _parse_non_negative_int("test_fix_rounds", data["test_fix_rounds"], 3)
+    if "detach_policy" in data and data["detach_policy"] is not None:
+        cfg.detach_policy = _parse_detach_policy(data["detach_policy"])
+    if "detach_grace_s" in data and data["detach_grace_s"] is not None:
+        cfg.detach_grace_s = max(0.0, float(data["detach_grace_s"]))
+    if "replay_keep_s" in data and data["replay_keep_s"] is not None:
+        cfg.replay_keep_s = max(0.0, float(data["replay_keep_s"]))
+    if "heartbeat_s" in data and data["heartbeat_s"] is not None:
+        cfg.heartbeat_s = max(1.0, float(data["heartbeat_s"]))
+    if "context_length" in data and data["context_length"] is not None:
+        cfg.context_length = max(0, int(data["context_length"]))
+    if "main_gate_model" in data and data["main_gate_model"] is not None:
+        cfg.main_gate_model = str(data["main_gate_model"]).strip()
     if "allow_reserve_accounts" in data and data["allow_reserve_accounts"] is not None:
         cfg.allow_reserve_accounts = _parse_bool(data["allow_reserve_accounts"])
     if "quota_cooldown_s" in data and data["quota_cooldown_s"] is not None:
@@ -475,25 +581,29 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
             if command is not None and str(command).strip():
                 cfg.cli_commands[str(provider)] = str(command).strip()
 
+    # A config file that lists pipelines / single models replaces the built-in presets, so a
+    # preset deleted from the file (or in Studio) never comes back on the next start.
     if "pipelines" in data and data["pipelines"] is not None:
         if not isinstance(data["pipelines"], dict):
             raise ValueError("'pipelines' must be a mapping of pipeline_name -> stage list")
+        pipelines: dict[str, list[StageConfig]] = {}
         for pipeline_name, raw_stages in data["pipelines"].items():
             if not isinstance(raw_stages, list):
                 raise ValueError(f"Pipeline {pipeline_name!r} must define a list of stages")
-            cfg.pipelines[str(pipeline_name)] = [
+            pipelines[str(pipeline_name)] = [
                 StageConfig.from_dict(stage_dict, default_name=f"Stage {idx + 1}")
                 for idx, stage_dict in enumerate(raw_stages)
             ]
+        if pipelines:
+            cfg.pipelines = pipelines
 
     if "single_models" in data and data["single_models"] is not None:
         if not isinstance(data["single_models"], dict):
             raise ValueError("'single_models' must be a mapping of model_id -> stage config")
-        for model_id, raw_stage in data["single_models"].items():
-            cfg.single_models[str(model_id)] = StageConfig.from_dict(
-                raw_stage,
-                default_name=str(model_id),
-            )
+        cfg.single_models = {
+            str(model_id): StageConfig.from_dict(raw_stage, default_name=str(model_id))
+            for model_id, raw_stage in data["single_models"].items()
+        }
 
 
 def _apply_env_overrides(cfg: HarnessConfig) -> None:

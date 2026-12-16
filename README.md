@@ -128,9 +128,8 @@ hermes model --provider harness-tree
 | `agy-neon-xhigh` | Single harness | Antigravity Neon XHigh (`gemini-4-neon-xhigh`, effort `xhigh`; default auxiliary model) |
 | `agy-carbon-high` | Single harness | Antigravity Carbon High (`gemini-pro-orchestrator`, effort `high`) |
 | `claude-opus` | Single harness | Claude Code Opus (`opus`, effort `max`) |
-| `claude-fable` | Single harness | Claude Code Fable (`fable`, effort `max`) |
 
-Customize pipelines, fallback providers, or single-harness entries in `config.yaml` (see [`config.example.yaml`](config.example.yaml)).
+Customize pipelines, fallback providers, or single-harness entries in `config.yaml` (see [`config.example.yaml`](config.example.yaml)). When the file lists `pipelines` or `single_models`, that list replaces the built-in presets (a preset removed there stays removed).
 
 ## Multi-Account CLI & Hermes Tool
 
@@ -280,12 +279,63 @@ Temporary branch worktrees live in `<worktree_root>/.branches/` under worktree i
 `<state_dir>/branch_worktrees/`) and are removed when the branch finishes; leftovers from a crash are
 removed by the next parallel stage once they are 6 hours old (or twice `turn_timeout_s`, if longer).
 
+## When an agent stops: retries, clean failure, resume
+
+One stage failing never takes the whole tree down with it.
+
+- **Retry, then fall back.** A crash, stall, timeout, auth or quota error, sandbox failure, empty
+  output, or a read-only stage (gate, Planner) that changed files is a failed attempt. The stage
+  runs again (`stage_retries`, on another account when one is free), then on each of its
+  `fallback_providers`. With per-chat worktrees every retry starts from the stage's starting state.
+  A final stage that dies mid-answer says so in the answer before the retry's answer follows.
+- **Clean stop.** If every attempt fails, the turn ends with one line: which stage, and why
+  (`✗ Stopped at Stage 3/4 · Executor: …`). Nothing is committed or landed, and the chat's worktree
+  goes back to where the last finished stage left it (the unfinished edits are saved under
+  `.harness_tree/failed/`).
+- **Resume.** Every turn's progress is recorded in `<state_dir>/turns/<chat>.json` after each stage.
+  Reply `continue` (or `retry`, `resume`) to resume from the failed stage with the kept plan: the
+  Planner is not run again. `start over` re-runs the task from the Planner. A harness restart marks
+  running turns interrupted, and the next `continue` picks them up the same way.
+- **One turn per chat.** A client retry of the same turn (same chat, same messages) attaches to the
+  running turn and replays its output, so a cut stream never starts a second tree. Another message
+  while a turn runs is answered at once (`⏳ Still working on … (Stage 3/4 · Executor, 12 min)`) and
+  not run; `stop` cancels the running turn, `status` reports it. When the client disconnects, the
+  turn is cancelled after `detach_grace_s` unless it reconnects (`detach_policy: finish` lets it
+  finish in the background). Cancelling kills the CLI's whole process group.
+- **Parallel branches.** A file whose merge would conflict with another branch's edits is left as
+  it was (never with conflict markers), named in the answer and the Reviewer's summary, and its
+  patch kept under `.harness_tree/fanout/`; the turn is then forced to FAIL so it cannot land half
+  merged. A failed branch is reported the same way. Stop never merges a killed branch's edits.
+- **Guards.** After every writing stage, commits an agent made itself are undone in the chat's
+  worktree (the changes stay; the harness commits them) and forbidden paths are reverted, so the
+  Reviewer sees exactly what would land. After a PASS review the harness runs `test_commands`
+  itself; failures go back to the Reviewer (`test_fix_rounds`), and a still-failing gate fails the
+  verdict.
+- **Usage.** `usage.prompt_tokens` is the size of the conversation Hermes sent (what Hermes's own
+  compression can act on), not the CLIs' cumulative token use; those totals are in
+  `usage.harness_usage`. `/v1/models` advertises `context_length`.
+
+## Main chat and task chats
+
+The Hermes plugin sends `harness_session_id` (physical session), `harness_conversation_id`
+(logical, stable across Hermes compression; sessions, worktrees and branches are keyed on it) and
+`harness_chat_role`:
+
+- `main`: the gate answers questions and never edits code. A dev task gets
+  `Dev task → do it here or in a new chat?` with a `::javy-route{title="…"}` line. `here` runs the
+  tree on that task in the main chat; `new` is handled by the Hermes router plugin (if it reaches the
+  harness, the answer says how to open the chat by hand).
+- `task`: the first message goes straight to the Planner; follow-ups go through the gate, which
+  answers questions itself (it sees the tree's last report) and forwards anything that changes code.
+- absent: gate, then tree (as before).
+
 ## HTTP API Endpoints
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | Public | Liveness check returning version and workspace path |
-| `GET` | `/v1/models` | Bearer (if configured) | OpenAI-compatible model and pipeline catalog |
+| `GET` | `/v1/models` | Bearer (if configured) | OpenAI-compatible model and pipeline catalog (with `context_length`) |
+| `GET` | `/v1/tree` | Bearer (if configured) | Config, accounts, running turns (`turns`) and config `warnings` |
 | `POST` | `/v1/chat/completions` | Bearer (if configured) | OpenAI-compatible chat completions (SSE streaming & non-streaming) |
 | `GET` | `/v1/accounts` | Bearer (if configured) | List configured account slots (redacted) with optional `?provider=` filter |
 | `POST` | `/v1/accounts/switch` | Bearer (if configured) | Promote `{"provider", "slot_id"}` to active preferred slot |

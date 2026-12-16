@@ -257,6 +257,182 @@ def snapshot_worktree(worktree: Path, *, author_name: str, author_email: str) ->
     return commit.stdout.strip(), ""
 
 
+def restore_worktree_state(worktree: Path, snapshot_sha: str) -> tuple[bool, str]:
+    """Make the worktree's files exactly the snapshot's (see :func:`snapshot_worktree`).
+
+    ``HEAD`` stays where it is and the index is reset to it, so changes the snapshot holds
+    show up as uncommitted edits again. Files created after the snapshot are deleted, files
+    deleted after it come back. Ignored files and ``.harness_tree/`` are never touched.
+    Only call this in a worktree no other writer uses (a chat's own worktree).
+    """
+    if not snapshot_sha:
+        return False, "no snapshot"
+    # Stage everything first so `read-tree -u` knows (and removes) files created since.
+    add = run_git(worktree, "add", "-A")
+    if add.returncode != 0:
+        return False, f"git add failed: {git_error(add)}"
+    run_git(worktree, "rm", "-r", "--cached", "--quiet", "--ignore-unmatch", "--", HARNESS_DIR_NAME)
+    read = run_git(worktree, "read-tree", "-u", "--reset", snapshot_sha)
+    if read.returncode != 0:
+        return False, f"git read-tree failed: {git_error(read)}"
+    reset = run_git(worktree, "reset", "-q")
+    if reset.returncode != 0:
+        return False, f"git reset failed: {git_error(reset)}"
+    return True, ""
+
+
+def snapshot_diff(worktree: Path, old_sha: str, new_sha: str) -> bytes:
+    """Binary patch from one snapshot (or commit) to another ("" bytes when equal or on error)."""
+    if not old_sha or not new_sha or old_sha == new_sha:
+        return b""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--binary", "--no-renames", old_sha, new_sha],
+            cwd=str(worktree),
+            capture_output=True,
+            check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return b""
+    return proc.stdout if proc.returncode == 0 else b""
+
+
+def snapshot_tree(worktree: Path, snapshot_sha: str) -> str:
+    """Tree id of a snapshot commit ("" if it does not resolve)."""
+    if not snapshot_sha:
+        return ""
+    proc = run_git(worktree, "rev-parse", "--verify", "--quiet", f"{snapshot_sha}^{{tree}}")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def local_commits(cwd: Path, since: str, head: str = "HEAD") -> list[str]:
+    """Commits in ``since..head`` that no remote-tracking ref contains (made here, not pulled)."""
+    if not since:
+        return []
+    proc = run_git(cwd, "rev-list", f"{since}..{head}", "--not", "--remotes")
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def fold_agent_commits(cwd: Path, pre_head: str) -> tuple[list[str], str]:
+    """Undo commits an agent made since ``pre_head`` while keeping their changes (``reset --soft``).
+
+    Agents must never commit: the harness reviews, commits and lands. Returns
+    ``(folded_commit_ids, problem)``. Nothing is touched (and ``problem`` explains why) when
+    HEAD left ``pre_head``'s history or any new commit is already on a remote (pulled, not made
+    by the agent, or already pushed).
+    """
+    head = rev_parse(cwd, "HEAD")
+    if not pre_head or not head or head == pre_head:
+        return [], ""
+    if not is_ancestor(cwd, pre_head, head):
+        return [], f"HEAD moved off {pre_head[:7]} to {head[:7]} (history rewritten during the stage)"
+    total = run_git(cwd, "rev-list", "--count", f"{pre_head}..{head}")
+    local = local_commits(cwd, pre_head, head)
+    try:
+        count = int(total.stdout.strip() or "0")
+    except ValueError:
+        count = -1
+    if not local:
+        return [], ""  # only pulled/remote commits: not the agent's
+    if count != len(local):
+        return [], (
+            f"{len(local)} local commit(s) since {pre_head[:7]} are mixed with commits already on a remote; "
+            "left as they are"
+        )
+    soft = run_git(cwd, "reset", "--soft", pre_head)
+    if soft.returncode != 0:
+        return [], f"could not undo agent commits: {git_error(soft)}"
+    return local, ""
+
+
+def paths_changed_in(cwd: Path, commits: list[str]) -> list[str]:
+    """Every path the given commits touch (renames split into delete + add)."""
+    paths: set[str] = set()
+    for sha in commits:
+        proc = run_git(cwd, "show", "--name-only", "--no-renames", "--format=", "-z", sha)
+        if proc.returncode == 0:
+            paths.update(name for name in proc.stdout.split("\0") if name.strip())
+    return sorted(path.strip() for path in paths if not _is_harness_path(path))
+
+
+_FINGERPRINT_MAX_ENTRIES = 20000
+
+
+def _stat_token(path: Path) -> str:
+    try:
+        st = path.lstat()
+    except OSError:
+        return "missing"
+    return f"{st.st_size}:{st.st_mtime_ns}:{st.st_mode}"
+
+
+def state_fingerprint(cwd: Path) -> dict[str, str] | None:
+    """``{path: stat}`` of every changed/untracked path plus ``{"HEAD": sha}``; ``None`` if unknown.
+
+    Two fingerprints differ when a file or HEAD changed in between (``.harness_tree/`` and
+    ignored files excluded). Cheap: only dirty paths are looked at (size, mtime, mode), and a
+    tree with more than 20000 dirty paths is not fingerprinted at all.
+    """
+    head = rev_parse(cwd, "HEAD")
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=str(cwd),
+            capture_output=True,
+            check=False,
+        )
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out: dict[str, str] = {"HEAD": head}
+    tokens = proc.stdout.decode("utf-8", errors="replace").split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status, path = entry[:2], entry[3:]
+        if ("R" in status or "C" in status) and idx < len(tokens):
+            idx += 1  # the rename's source path
+        if _is_harness_path(path):
+            continue
+        if len(out) > _FINGERPRINT_MAX_ENTRIES:
+            return None
+        out["file:" + path] = status + ":" + _stat_token(cwd / path)
+    return out
+
+
+def fingerprint_changes(before: dict[str, str] | None, after: dict[str, str] | None) -> list[str]:
+    """Paths (and ``HEAD``) that differ between two :func:`state_fingerprint` results."""
+    if before is None or after is None:
+        return []
+    changed: list[str] = []
+    for key in sorted(set(before) | set(after)):
+        if before.get(key) != after.get(key):
+            changed.append(key[len("file:"):] if key.startswith("file:") else key)
+    return changed
+
+
+def save_harness_patch(cwd: Path, subdir: str, name: str, patch: bytes) -> Path | None:
+    """Keep a patch under ``.harness_tree/<subdir>/`` (never committed); ``None`` on failure."""
+    if not patch.strip():
+        return None
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-") or "patch"
+    out_dir = cwd / HARNESS_DIR_NAME / subdir
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"{safe_name}-{stamp}-{os.urandom(2).hex()}.patch"
+        path.write_bytes(patch)
+    except OSError:
+        return None
+    return path
+
+
 def stage_changes(worktree: Path, squash_onto: str = "") -> str:
     """Stage every change except ``.harness_tree/``; return an error message or "".
 

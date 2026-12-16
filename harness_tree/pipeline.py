@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,7 +37,12 @@ _WORKTREE_RETENTION_S = 14 * 24 * 3600
 _LAND_POLL_INTERVAL_S = 0.5
 _LAND_KEEPALIVE_S = 15.0
 _COMMIT_SUBJECT_MAX = 72
-_BRANCH_WORKTREE_MIN_AGE_S = 6 * 3600
+_TEST_OUTPUT_TAIL = 3000
+_NO_MAIN_GATE = (
+    "✗ This chat is the main chat (answers only), but no read-only gate model is set up: "
+    "add a gate stage to the pipeline or set `main_gate_model` in the harness config."
+)
+_FINAL_REPORT_NOTE_CHARS = 3000
 
 
 class SessionStore:
@@ -128,6 +136,301 @@ class SessionStore:
         if not session_id or not provider or not provider_session_id:
             return
         self.update(session_id, **{provider: provider_session_id})
+
+    def adopt(self, session_id: str, old_ids: tuple[str, ...] | list[str]) -> str:
+        """Copy an older key's record to ``session_id`` when it has none yet; returns the key adopted.
+
+        Hermes compression rotates the physical session id while the logical conversation id
+        stays; chats that were keyed on the physical id keep their CLI sessions and worktree.
+        """
+        with self._lock:
+            if not session_id or session_id in self._data:
+                return ""
+            for old in old_ids:
+                old = str(old or "").strip()
+                if old and old != session_id and old in self._data:
+                    self._data[session_id] = dict(self._data[old])
+                    self._save()
+                    return old
+        return ""
+
+
+TURN_RUNNING = "running"
+TURN_DONE = "done"
+TURN_FAILED = "failed"
+TURN_CANCELLED = "cancelled"
+TURN_INTERRUPTED = "interrupted"
+TURN_QUESTION = "question"
+_RESUMABLE = (TURN_FAILED, TURN_CANCELLED, TURN_INTERRUPTED)
+_MAX_RECORD_TEXT = 200_000
+
+
+class TurnStateStore:
+    """One JSON record per chat for its last tree turn: progress, failure, what can be resumed.
+
+    Written after every stage, so a crash, a restart, a Stop or a failed stage always leaves a
+    record saying where the turn got to; the next message can resume from the last finished
+    stage instead of re-running the Planner.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self._root = root
+        self._lock = threading.RLock()
+
+    def path_for(self, chat_key: str) -> Path:
+        return self._root / f"{_chat_slug(chat_key)}.json"
+
+    def load(self, chat_key: str) -> dict[str, Any]:
+        if not chat_key:
+            return {}
+        with self._lock:
+            data = landing.read_json(self.path_for(chat_key))
+        return data if isinstance(data, dict) and data.get("chat") == chat_key else {}
+
+    def save(self, chat_key: str, record: dict[str, Any]) -> None:
+        if not chat_key:
+            return
+        record = dict(record)
+        record["chat"] = chat_key
+        record["version"] = 1
+        record["updated"] = time.time()
+        for key in ("plan_text", "exec_summary", "prompt_ctx", "prompt_plain", "final_text"):
+            value = record.get(key)
+            if isinstance(value, str) and len(value) > _MAX_RECORD_TEXT:
+                record[key] = value[:_MAX_RECORD_TEXT] + "\n...[truncated]"
+        with self._lock:
+            try:
+                landing.write_json_atomic(self.path_for(chat_key), record, mode=0o600)
+            except OSError:
+                pass  # progress records are best effort; the turn itself goes on
+
+    def update(self, chat_key: str, **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            record = self.load(chat_key)
+            record.update(fields)
+            self.save(chat_key, record)
+            return record
+
+    def all_records(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            try:
+                entries = sorted(self._root.glob("*.json"))
+            except OSError:
+                return out
+            for path in entries:
+                data = landing.read_json(path)
+                if isinstance(data, dict) and data.get("chat"):
+                    out.append(data)
+        return out
+
+
+def _message_role_text(messages: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role", "")).strip().lower()
+        out.append((role, _extract_text_content(msg.get("content")).strip()))
+    return out
+
+
+def turn_fingerprint(model: str, messages: list[dict[str, Any]]) -> str:
+    """Identity of one user turn: the model plus every non-system message up to the last user one.
+
+    A Hermes retry of a cut stream re-sends the same history (maybe with the partial reply
+    after the last user message), so it gets the same fingerprint; any new turn adds a
+    user message and gets a new one. System prompts are left out (they carry the time).
+    """
+    pairs = [(role, text) for role, text in _message_role_text(messages) if role not in {"system", "developer"}]
+    last_user = max((i for i, (role, text) in enumerate(pairs) if role == "user" and text), default=-1)
+    if last_user >= 0:
+        pairs = pairs[: last_user + 1]
+    raw = json.dumps([model, pairs], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:32]
+
+
+def last_user_text(messages: list[dict[str, Any]]) -> str:
+    for role, text in reversed(_message_role_text(messages)):
+        if role == "user" and text:
+            return text
+    return ""
+
+
+def _normalize_answer(text: str) -> str:
+    cleaned = re.sub(r"[`*_.!?,;:'\"()\[\]]+", " ", (text or "").strip().lower())
+    return " ".join(cleaned.split())
+
+
+HERE_ANSWERS = frozenset({"here", "h", "1", "do it here", "here please", "run it here"})
+NEW_ANSWERS = frozenset({"new", "n", "2", "new chat", "in a new chat"})
+CONTINUE_ANSWERS = frozenset({
+    "continue", "retry", "resume", "go on", "try again", "keep going", "carry on", "continue please",
+    "retry please", "please continue", "please retry", "continue the tree", "resume the tree",
+})
+RESTART_ANSWERS = frozenset({"start over", "restart", "retry from scratch", "from scratch", "redo all"})
+STOP_ANSWERS = frozenset({"stop", "cancel", "abort", "stop it", "cancel it", "stop the tree", "/stop", "!stop"})
+STATUS_ANSWERS = frozenset({"status", "/status", "!status", "progress"})
+ROUTE_DIRECTIVE = "::javy-route{"
+_WITHHELD_PREFIX = "[message withheld"
+_NEW_TASK_RE = re.compile(r"^\s*!new\s+(.+)$", re.IGNORECASE | re.DOTALL)
+_FORWARD_RE = re.compile(r"\\?\[?\s*\\?\*?\s*FORWARD[\s\\_-]*TO[\s\\_-]*TREE\s*\\?\]?", re.IGNORECASE)
+
+
+def gate_wants_tree(text: str) -> bool:
+    """True when gate output asks to forward, however the model escaped or bolded the marker."""
+    return bool(text) and bool(_FORWARD_RE.search(text))
+
+
+def strip_forward_marker(text: str) -> str:
+    return _FORWARD_RE.sub("", text or "").strip()
+
+
+def route_title(task: str) -> str:
+    """Gist of a task for ``::javy-route{title="..."}``: one line, <= 60 chars, no quotes/braces."""
+    first = ""
+    for line in (task or "").splitlines():
+        if line.strip():
+            first = line
+            break
+    cleaned = re.sub(r"[\"'{}\\`]+", "", first)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > 60:
+        cut = cleaned[:60]
+        space = cut.rfind(" ")
+        cleaned = (cut[:space] if space >= 30 else cut).rstrip(" ,.;:-")
+    return cleaned or "Dev task"
+
+
+def route_question(task: str) -> str:
+    return (
+        "Dev task → do it here or in a new chat?\n\n"
+        f'{ROUTE_DIRECTIVE}title="{route_title(task)}"}}\n\n'
+        "Reply `here` or `new`."
+    )
+
+
+def new_chat_fallback(task: str) -> str:
+    return (
+        "Couldn't open a new chat automatically. Click + next to Javy Editing and paste:\n\n"
+        + (task or "").strip()
+    )
+
+
+def _is_answer_or_placeholder(text: str) -> bool:
+    norm = _normalize_answer(text)
+    return (
+        not norm
+        or norm in HERE_ANSWERS
+        or norm in NEW_ANSWERS
+        or text.strip().lower().startswith(_WITHHELD_PREFIX)
+    )
+
+
+def parse_main_route(messages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]], str]:
+    """Main-chat answers to the route question.
+
+    Returns ``(action, messages, task)``: ``("here", <messages cut back to the task>, task)``,
+    ``("new", [], task)`` (the new-chat plugin did not catch it), ``("nothing_pending", [], "")``
+    or ``("", messages, "")`` for an ordinary message.
+    """
+    idx_user = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and str(msg.get("role", "")).strip().lower() == "user":
+            if _extract_text_content(msg.get("content")).strip():
+                idx_user = idx
+                break
+    if idx_user == -1:
+        return "", messages, ""
+    raw = _extract_text_content(messages[idx_user].get("content")).strip()
+    bang = _NEW_TASK_RE.match(raw)
+    if bang:
+        return "new", [], bang.group(1).strip()
+    norm = _normalize_answer(raw)
+    if norm not in HERE_ANSWERS and norm not in NEW_ANSWERS:
+        return "", messages, ""
+
+    idx_asst = -1
+    for idx in range(idx_user - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, dict) and str(msg.get("role", "")).strip().lower() == "assistant":
+            if _extract_text_content(msg.get("content")).strip():
+                idx_asst = idx
+                break
+    pending = idx_asst != -1 and ROUTE_DIRECTIVE in _extract_text_content(messages[idx_asst].get("content"))
+    if not pending:
+        if norm in {"new", "new chat"}:
+            return "nothing_pending", [], ""
+        return "", messages, ""
+
+    idx_task = -1
+    for idx in range(idx_asst - 1, -1, -1):
+        msg = messages[idx]
+        if not isinstance(msg, dict) or str(msg.get("role", "")).strip().lower() != "user":
+            continue
+        text = _extract_text_content(msg.get("content")).strip()
+        if text and not _is_answer_or_placeholder(text):
+            idx_task = idx
+            break
+    if idx_task == -1:
+        return ("nothing_pending" if norm in NEW_ANSWERS else ""), [], ""
+    task = _extract_text_content(messages[idx_task].get("content")).strip()
+    if norm in NEW_ANSWERS:
+        return "new", [], task
+    return "here", list(messages[: idx_task + 1]), task
+
+
+def _is_first_user_turn(messages: list[dict[str, Any]]) -> bool:
+    """True when no assistant reply precedes the (only) user message: a task chat's opening task."""
+    pairs = _message_role_text(messages)
+    users = [text for role, text in pairs if role == "user" and text]
+    assistants = [text for role, text in pairs if role == "assistant" and text]
+    return len(users) == 1 and not assistants
+
+
+def estimate_tokens(text: str) -> int:
+    """Rough token count (bytes / 4), the same order Hermes uses for its own estimates."""
+    if not text:
+        return 0
+    return max(1, len(text.encode("utf-8", errors="replace")) // 4)
+
+
+def request_prompt_tokens(messages: list[dict[str, Any]]) -> int:
+    """Size of the conversation Hermes sent: the only context Hermes's compression can shrink."""
+    total = 0
+    for _role, text in _message_role_text(messages):
+        total += estimate_tokens(text) + 4
+    return total
+
+
+def report_usage(
+    messages: list[dict[str, Any]],
+    content_text: str,
+    cli_usage: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """OpenAI ``usage`` for a harness turn.
+
+    ``prompt_tokens`` is the size of the request Hermes sent (not the CLIs' cumulative usage:
+    summing every stage's calls, cache reads included, reported tens of millions of tokens and
+    made Hermes compress a tiny chat). The CLIs' real totals go in ``harness_usage``.
+    """
+    prompt = request_prompt_tokens(messages)
+    completion = estimate_tokens(content_text)
+    usage: dict[str, Any] = {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+    norm = _normalize_usage(cli_usage) if cli_usage else None
+    if norm or (isinstance(cli_usage, dict) and cli_usage.get("stages")):
+        usage["harness_usage"] = {
+            "cli_prompt_tokens": (norm or {}).get("prompt_tokens", 0),
+            "cli_completion_tokens": (norm or {}).get("completion_tokens", 0),
+            "cli_total_tokens": (norm or {}).get("total_tokens", 0),
+            "stages": list((cli_usage or {}).get("stages") or []),
+        }
+    return usage
 
 
 def _extract_text_content(content: Any) -> str:
@@ -490,6 +793,35 @@ def _branch_file_patch(temp_wt: Path, since: list[str], path: str) -> bytes:
     return proc.stdout or b""
 
 
+def _backup_files(cwd: Path, files: list[str]) -> dict[str, bytes | None]:
+    """Current bytes of each path (``None`` = missing) so a failed merge can put them back."""
+    out: dict[str, bytes | None] = {}
+    for path in files:
+        target = cwd / path
+        try:
+            out[path] = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+        except OSError:
+            out[path] = None
+    return out
+
+
+def _undo_conflicted(cwd: Path, paths: list[str], backup: dict[str, bytes | None]) -> None:
+    """Put conflicted files back exactly as they were before the merge (no conflict markers)."""
+    for path in paths:
+        landing.run_git(cwd, "reset", "-q", "--", f":(literal){path}")
+        target = cwd / path
+        original = backup.get(path)
+        try:
+            if original is None:
+                if target.is_file() or target.is_symlink():
+                    target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(original)
+        except OSError:
+            pass
+
+
 def _merge_branch_patch(
     cwd: Path,
     temp_wt: Path,
@@ -501,9 +833,10 @@ def _merge_branch_patch(
 ) -> dict[str, Any]:
     """Merge one parallel branch's patch into ``cwd`` without ever dropping the whole package.
 
-    Returns ``conflicted`` (files merged with conflict markers), ``failed`` (files not applied
-    at all), ``error`` (git's own words) and ``conflict_digests`` (content right after the merge,
-    so a later check can tell whether anyone resolved the conflict).
+    Files whose 3-way merge conflicts with another branch's edits are put back exactly as they
+    were (never left with conflict markers) and reported as not applied. Returns ``failed``
+    (files not applied), ``conflicted`` (the subset of ``failed`` that conflicted), ``error``
+    (git's own words) and ``conflict_digests`` (always empty now; kept for callers).
     """
     before = set(landing.unmerged_paths(cwd))
     if stage_first:
@@ -511,6 +844,7 @@ def _merge_branch_patch(
         keep = [f":(exclude,literal){path}" for path in sorted(before)]
         landing.run_git(cwd, "add", "-A", "--", ".", *keep)
     info: dict[str, Any] = {"conflicted": [], "failed": [], "error": "", "conflict_digests": {}}
+    backup = _backup_files(cwd, files)
     whole = _apply_patch_bytes(cwd, patch_bytes, three_way=True)
     if whole.returncode == 0:
         return info
@@ -518,7 +852,9 @@ def _merge_branch_patch(
     failed: list[str] = []
     if conflicted:
         # `--3way` applied the patch and left conflict markers where both sides edited the same
-        # lines; a plain re-apply would only fail on the files it already applied.
+        # lines: the clean files stay merged, the conflicting ones go back to their pre-merge state.
+        _undo_conflicted(cwd, conflicted, backup)
+        failed.extend(conflicted)
         error = _stderr_tail(whole)
     else:
         # Nothing was applied (git apply is all-or-nothing): go file by file so one file that
@@ -532,7 +868,10 @@ def _merge_branch_patch(
             if three.returncode == 0:
                 continue
             if path in set(landing.unmerged_paths(cwd)) - before:
+                _undo_conflicted(cwd, [path], backup)
                 conflicted.append(path)
+                failed.append(path)
+                errors.append(_stderr_tail(three))
                 continue
             plain = _apply_patch_bytes(cwd, file_patch, three_way=False)
             if plain.returncode == 0:
@@ -540,10 +879,9 @@ def _merge_branch_patch(
             failed.append(path)
             errors.append(_stderr_tail(plain) or _stderr_tail(three))
         error = " / ".join(err for err in errors if err) or _stderr_tail(whole)
-    info["conflicted"] = conflicted
-    info["failed"] = failed
+    info["conflicted"] = sorted(set(conflicted))
+    info["failed"] = sorted(set(failed))
     info["error"] = error[:600]
-    info["conflict_digests"] = {path: landing.file_digest(cwd / path) for path in conflicted}
     return info
 
 
@@ -605,6 +943,56 @@ def _truncate(text: str, limit: int) -> str:
     return text[:limit] + "\n\n...[truncated; see full file on disk]"
 
 
+def _short(text: str, limit: int = 240) -> str:
+    """One line, at most ``limit`` chars (for status lines and logs)."""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: max(0, limit - 1)].rstrip() + "…"
+
+
+def _no_ai_credits(stage: StageConfig) -> StageConfig:
+    """agy candidates always run with Google AI credits off (``useG1Credits: false``)."""
+    if stage.provider != "agy":
+        return stage
+    extra = dict(stage.extra_settings or {})
+    if extra.get("useG1Credits") is False:
+        return stage
+    extra["useG1Credits"] = False
+    return replace(stage, extra_settings=extra)
+
+
+def _stream_stage_params() -> frozenset[str]:
+    target = stream_stage
+    cached = getattr(target, "__harness_params__", None)
+    if isinstance(cached, frozenset):
+        return cached
+    try:
+        names = frozenset(inspect.signature(target).parameters)
+    except (TypeError, ValueError):
+        names = frozenset()
+    try:
+        setattr(target, "__harness_params__", names)
+    except (AttributeError, TypeError):
+        pass
+    return names
+
+
+@dataclass
+class _RunOptions:
+    """How one request runs: routing role, resume point, bookkeeping ids."""
+
+    model: str = ""
+    chat_role: str = ""
+    fingerprint: str = ""
+    run_id: str = ""
+    force_tree: bool = False
+    gate_only: bool = False  # main chat: the gate answers, dev tasks get the route question
+    route_task: str = ""  # task text the route question names
+    resume: dict[str, Any] | None = None
+    restart: bool = False
+    gate_note: str = ""
+    offer_line: str = ""  # appended once to a gate answer: the last tree turn can be resumed
+
+
 def _provider_session_key(provider: str, mode: str) -> str:
     """Isolate gate/plan/review CLI sessions from exec so sandboxes and efforts never bleed."""
     norm_mode = (mode or "exec").strip().lower()
@@ -613,18 +1001,33 @@ def _provider_session_key(provider: str, mode: str) -> str:
     return f"{provider}:{norm_mode}"
 
 
-def _build_gate_prompt(user_prompt: str, *, force_qa: bool = False, image_root: Path | str = "/workspace/v3") -> str:
+_READ_ONLY_RULE = (
+    "Operate strictly in READ-ONLY mode: never create, edit, move or delete files, never run git "
+    "commands that change anything, and never read credential, token, account or `.env` files. "
+    "The harness checks the workspace after you and fails this stage if anything changed."
+)
+
+
+def _build_gate_prompt(
+    user_prompt: str,
+    *,
+    force_qa: bool = False,
+    image_root: Path | str = "/workspace/v3",
+    context_note: str = "",
+) -> str:
     fmt_rule = (
         "Formatting: Write file and code references in plain backticks (e.g. `cdp.py`), "
         f"NEVER as markdown file:// links. Only use `![alt]({image_root}/path.png)` when displaying an image."
     )
+    note_lines = ["", context_note.strip()] if context_note.strip() else []
     if force_qa:
         lines = [
             "You are the Front-Door Q&A & Repo Memory Concierge for software development.",
-            "Operate strictly in READ-ONLY mode. NEVER create, edit, or delete files.",
+            _READ_ONLY_RULE,
             "Inspect the workspace (`CLAUDE.md`, `AGENTS.md`, docs, `git log`, relevant source files) as needed so your answer is grounded in exact repo state.",
             fmt_rule,
             f"Answer the user directly and concisely. NEVER output `{FORWARD_MARKER}`.",
+            *note_lines,
             "",
             "User Request:",
             user_prompt,
@@ -633,17 +1036,19 @@ def _build_gate_prompt(user_prompt: str, *, force_qa: bool = False, image_root: 
 
     lines = [
         "You are Stage 1 (Front-Door Q&A & Memory Gate) of a multi-stage software engineering pipeline.",
-        "Operate strictly in READ-ONLY mode. NEVER create, edit, or delete files.",
+        _READ_ONLY_RULE,
         "",
         "STEP 1 — INSTANT ROUTING CHECK (decide BEFORE calling any tools):",
         "Classify the user's latest message into (A) or (B):",
-        "(A) Implementation / coding / bugfix / UI / refactor / config / test / deploy request — including short approvals like 'yes build it', 'apply that fix', or 'do it'.",
-        "(B) Catch-up question, repo/history memory lookup ('how did we build X?', 'what changed?', 'remind me'), status check, or architectural discussion where no file changes are requested yet.",
+        "(A) Implementation / coding / bugfix / UI / refactor / config / test / deploy request — including short approvals like 'yes build it', 'apply that fix', or 'do it', and answers to a question the Planner asked.",
+        "(B) Catch-up question, repo/history memory lookup ('how did we build X?', 'what changed?', 'did it pass?', 'remind me'), status check, or architectural discussion where no file changes are requested yet.",
+        "When unsure between (A) and (B), choose (A).",
         "",
         "Rules:",
         f"- If (A): DO NOT read files or run any tools. Immediately output ONLY `{FORWARD_MARKER}` and stop.",
         f"- If (B): Inspect workspace files, docs (`CLAUDE.md`, `AGENTS.md`), or `git log` read-only as needed for accuracy, then answer the user directly and concisely. Do NOT output `{FORWARD_MARKER}`.",
         f"- {fmt_rule}",
+        *note_lines,
         "",
         "User Request:",
         user_prompt,
@@ -661,6 +1066,7 @@ def _build_planner_prompt(
         "You are Stage 1 (Planner) of a 3-stage software engineering pipeline.",
         "Operate in READ-ONLY planning mode. Inspect the relevant codebase files and produce a",
         "concrete, actionable implementation plan for the Executor stage.",
+        _READ_ONLY_RULE,
         "",
         "Requirements for your plan:",
         "1. Summarize the goal and exact files/symbols to inspect or change.",
@@ -737,6 +1143,7 @@ def _build_reviewer_prompt(
     *,
     harness_commits: bool = False,
     image_root: Path | str = "/workspace/v3",
+    test_feedback: str = "",
 ) -> str:
     lines = [
         "You are Stage 3 (Reviewer & Tester) of a 3-stage software engineering pipeline.",
@@ -773,9 +1180,14 @@ def _build_reviewer_prompt(
 
     if test_commands:
         lines.append("")
-        lines.append("Configured Test / Verification Commands (run and verify):")
+        lines.append(
+            "Configured Test / Verification Commands (run them; the harness also runs every one of them "
+            "itself after you finish, and a failure fails the turn):"
+        )
         for cmd in test_commands:
             lines.append(f"- `{cmd}`")
+    if test_feedback.strip():
+        lines.extend(["", test_feedback.strip()])
 
     lines.extend(
         [
@@ -852,6 +1264,14 @@ class HarnessOrchestrator:
         # Serializes repo-level git admin (worktree add/remove, branch -D) across chats.
         self._git_admin_lock = threading.Lock()
         self._stash_watch = landing.StashWatch()
+        # Temporary parallel-branch worktrees in use right now (never swept).
+        self._active_branch_wts: set[Path] = set()
+        # Chats with a pipeline/single-model run in progress (read-only checks in a shared
+        # checkout only fail a stage when no other chat could have changed the files).
+        self._running_chats: dict[str, int] = {}
+        self._shutting_down = False
+        self.turn_states = TurnStateStore(cfg.turns_state_dir)
+        self.interrupted_on_boot = self._mark_interrupted_turns()
 
     def list_models(self) -> list[dict[str, Any]]:
         """Return OpenAI /v1/models compatible descriptors for pipelines and single models."""
@@ -874,7 +1294,58 @@ class HarnessOrchestrator:
                     "owned_by": stage.provider,
                 }
             )
+        context_length = int(self.cfg.context_length or 0)
+        if context_length > 0:
+            for entry in models:
+                entry["context_length"] = context_length
         return models
+
+    # ------------------------------------------------------------ turn records / restarts
+
+    def _mark_interrupted_turns(self) -> list[str]:
+        """Turns recorded as running belong to a harness process that is gone: mark them interrupted."""
+        marked: list[str] = []
+        for record in self.turn_states.all_records():
+            if record.get("status") != TURN_RUNNING:
+                continue
+            chat = str(record.get("chat") or "")
+            self.turn_states.update(
+                chat,
+                status=TURN_INTERRUPTED,
+                error="the harness restarted while this turn was running",
+                interrupted_at=time.time(),
+            )
+            marked.append(chat)
+        if marked:
+            self._log(f"marked {len(marked)} in-flight turn(s) interrupted after a restart: {', '.join(marked)}")
+        return marked
+
+    def begin_shutdown(self) -> None:
+        """Turns stopped from now on are recorded as interrupted (resumable), not cancelled."""
+        self._shutting_down = True
+
+    @staticmethod
+    def _log(message: str) -> None:
+        try:
+            print(f"[harness-tree] {message}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass
+
+    def turn_status_line(self, chat_key: str) -> str:
+        """``Stage 3/4 · Executor, 12 min`` for a chat's running (or last) tree turn."""
+        record = self.turn_states.load(chat_key)
+        if not record:
+            return ""
+        parts: list[str] = []
+        if record.get("stage_name"):
+            parts.append(
+                f"Stage {int(record.get('stage_idx', 0)) + 1}/{record.get('total_stages', '?')} · {record['stage_name']}"
+            )
+        started = float(record.get("started") or 0)
+        if started:
+            minutes = int(max(0.0, time.time() - started) // 60)
+            parts.append(f"{minutes} min")
+        return ", ".join(parts)
 
     # ------------------------------------------------------------ per-chat worktree isolation
 
@@ -1612,68 +2083,92 @@ class HarnessOrchestrator:
         )
         yield StreamDelta(content=f"\n\n{text}\n")
 
-    def _run_isolated_turn(
-        self,
-        model: str,
-        messages: list[dict[str, Any]],
-        session_id: str,
-        cancel_event: threading.Event | None,
-    ) -> Iterator[StreamDelta]:
-        turn = self._open_turn(session_id)
-        try:
-            yield from self._prepare_turn(turn)
-
-            if model in self.cfg.single_models:
-                stage = self.cfg.single_models[model]
-                writes = _stage_writes(stage)
-                if writes and not (yield from self._ensure_turn_worktree(turn, cancel_event)):
-                    return
-                had_error = False
-                for delta in self._run_single_model(stage, messages, session_id, turn.cwd, cancel_event):
-                    had_error = had_error or delta.is_error
-                    yield delta
-                if writes and not had_error:
-                    turn.wrote = True
-                    turn.completed = True
-            else:
-                yield from self._run_pipeline(
-                    self.cfg.pipelines[model],
-                    messages,
-                    session_id,
-                    turn.cwd,
-                    cancel_event,
-                    turn=turn,
-                )
-
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            if turn.completed and turn.wrote and turn.in_worktree:
-                yield from self._commit_and_land(turn, model, messages, cancel_event)
-        finally:
-            self._close_turn(turn)
-
     def _stage_candidates(self, stage: StageConfig) -> list[StageConfig]:
-        candidates = [stage]
+        candidates = [_no_ai_credits(stage)]
         for fb in stage.fallback_providers:
             fb_provider = str(fb.get("provider", "")).strip()
             fb_model = str(fb.get("model", "")).strip()
             if not fb_provider or not fb_model:
                 continue
+            if isinstance(fb.get("extra_settings"), dict):
+                extra = dict(fb["extra_settings"])
+            elif fb_provider == stage.provider:
+                extra = dict(stage.extra_settings)
+            else:
+                extra = {}
             candidates.append(
-                StageConfig(
-                    name=str(fb.get("name") or stage.name),
-                    provider=fb_provider,
-                    model=fb_model,
-                    effort=str(fb.get("effort") or stage.effort),
-                    mode=str(fb.get("mode") or stage.mode),
-                    sandbox=str(fb.get("sandbox") or stage.sandbox),
-                    extra_settings=dict(stage.extra_settings)
-                    if fb_provider == stage.provider
-                    else {},
-                    fallback_providers=[],
+                _no_ai_credits(
+                    StageConfig(
+                        name=str(fb.get("name") or stage.name),
+                        provider=fb_provider,
+                        model=fb_model,
+                        effort=str(fb.get("effort") or stage.effort),
+                        mode=str(fb.get("mode") or stage.mode),
+                        sandbox=str(fb.get("sandbox") or stage.sandbox),
+                        extra_settings=extra,
+                        fallback_providers=[],
+                    )
                 )
             )
         return candidates
+
+    def _candidate_attempts(self, candidates: list[StageConfig]) -> list[tuple[StageConfig, int]]:
+        """Each candidate once plus ``stage_retries`` more tries, before the next fallback."""
+        retries = max(0, int(self.cfg.stage_retries or 0))
+        return [(cand, attempt) for cand in candidates for attempt in range(1 + retries)]
+
+    def _stage_cfg(self, mode: str) -> HarnessConfig:
+        """The config a CLI run of this stage mode sees (its own wall-clock limit)."""
+        timeout = self.cfg.stage_timeout_for(mode)
+        if timeout == self.cfg.turn_timeout_s:
+            return self.cfg
+        return replace(self.cfg, turn_timeout_s=timeout)
+
+    def _stream_stage(
+        self,
+        cand: StageConfig,
+        prompt: str,
+        cwd: Path,
+        *,
+        resume_id: str,
+        cancel_event: threading.Event | None,
+        meta: dict[str, Any],
+        preferred_slot_id: str = "",
+        fresh_prompt: str | None = None,
+        read_only: bool = False,
+        exclude_slot_ids: tuple[str, ...] = (),
+    ) -> Iterator[StreamDelta]:
+        """``runner.stream_stage`` with this stage's timeout and the runner features it supports."""
+        kwargs: dict[str, Any] = {
+            "resume_id": resume_id,
+            "cancel_event": cancel_event,
+            "preferred_slot_id": preferred_slot_id,
+            "fresh_prompt": fresh_prompt,
+            "meta": meta,
+        }
+        params = _stream_stage_params()
+        if read_only and "read_only" in params:
+            kwargs["read_only"] = True
+        if exclude_slot_ids and "exclude_slot_ids" in params:
+            kwargs["exclude_slot_ids"] = tuple(exclude_slot_ids)
+        return stream_stage(self._stage_cfg(cand.mode), self.pool, cand, prompt, cwd, **kwargs)
+
+    def _log_attempt(
+        self,
+        stage: StageConfig,
+        cand: StageConfig,
+        meta: dict[str, Any],
+        started: float,
+        outcome: str,
+        *,
+        branch: str = "",
+    ) -> None:
+        slot = str(meta.get("slot_id") or "-")
+        label = f"{stage.name}/{branch}" if branch else stage.name
+        self._log(
+            f"stage={label!r} provider={cand.provider} model={cand.model} slot={slot} "
+            f"secs={time.monotonic() - started:.1f} outcome={_short(outcome, 300)}"
+        )
 
     def _cli_available(self, provider: str) -> bool:
         cli_bin = self.cfg.cli_command_for(provider)
@@ -1775,28 +2270,33 @@ class HarnessOrchestrator:
         )
 
     def _branch_worktree_root(self) -> Path:
-        """Where temporary parallel-branch worktrees go.
+        """Where temporary parallel-branch worktrees go: ``<worktree_root>/.branches``.
 
-        Under worktree isolation they sit next to the chat worktrees (``<worktree_root>/.branches``)
-        so the path is the same on the host and in the container; otherwise in the state dir.
+        Always next to the chat worktrees (same path on the host and in the container), never
+        under the auth/state mount.
         """
-        if self._isolation_active():
-            return self.cfg.resolved_worktree_root / ".branches"
-        return self.cfg.state_dir / "branch_worktrees"
+        return self.cfg.resolved_worktree_root / ".branches"
 
     def _sweep_stale_branch_worktrees(self, wt_root: Path, repo: Path) -> None:
-        """Remove temporary branch worktrees left behind by a crashed run (older than any turn)."""
+        """Remove temporary branch worktrees no running branch of this process owns.
+
+        Only this harness process creates them, and every live one is registered in
+        ``_active_branch_wts`` until its branch finished; anything else is a leftover of a crash
+        or restart. (Never judged by mtime: a long silent branch would look stale.)
+        """
         if not wt_root.is_dir():
             return
-        max_age = max(float(_BRANCH_WORKTREE_MIN_AGE_S), 2.0 * float(self.cfg.turn_timeout_s or 0))
-        cutoff = time.time() - max_age
         try:
             entries = list(wt_root.iterdir())
         except OSError:
             return
+        with self._turns_lock:
+            active = {str(path) for path in self._active_branch_wts}
         for entry in entries:
+            if str(entry) in active:
+                continue
             try:
-                if not entry.is_dir() or entry.stat().st_mtime > cutoff:
+                if not entry.is_dir():
                     continue
             except OSError:
                 continue
@@ -1836,7 +2336,7 @@ class HarnessOrchestrator:
         stage_num: int,
         total_stages: int,
         is_final_stage: bool,
-        messages: list[dict[str, Any]],
+        user_prompt: str,
         session_id: str,
         cwd: Path,
         plan_path: Path | None,
@@ -1845,7 +2345,6 @@ class HarnessOrchestrator:
         last_reverted_paths: list[str],
         cancel_event: threading.Event | None,
         result_box: dict[str, Any],
-        include_context: bool = False,
         branch_preambles: list[str] | None = None,
         review_base: str = "",
     ) -> Iterator[StreamDelta]:
@@ -1854,9 +2353,11 @@ class HarnessOrchestrator:
         Writing branches in a git repo each get a temporary detached worktree that starts
         from the current state of ``cwd`` (uncommitted and untracked changes included);
         their patches are merged back into ``cwd`` with ``git apply --3way`` as they finish
-        (file by file when the whole patch cannot be applied; a patch that does not fully merge
-        is saved under ``.harness_tree/fanout/``). ``branch_preambles`` replaces the default
-        per-branch scope line (used by fan-out).
+        (file by file when the whole patch cannot be applied). A file that conflicts with
+        another branch's edits is left as it was (no conflict markers) and reported; the
+        branch's full patch is saved under ``.harness_tree/fanout/``. A cancelled branch's
+        edits are never merged. ``branch_preambles`` replaces the default per-branch scope
+        line (used by fan-out).
         """
         branches = stage.branches
         yield StreamDelta(
@@ -1892,6 +2393,12 @@ class HarnessOrchestrator:
                 )
             self._sweep_stale_branch_worktrees(wt_root, cwd)
 
+        def _cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
+
+        def _say(branch_idx: int, name: str, text: str) -> None:
+            event_q.put(("delta", branch_idx, name, StreamDelta(reasoning=text)))
+
         def _worker(branch_idx: int, branch_stage: StageConfig) -> None:
             branch_cwd = cwd
             temp_wt: Path | None = None
@@ -1901,10 +2408,17 @@ class HarnessOrchestrator:
             apply_error = ""
             merge_info: dict[str, Any] = {}
             temp_start = ""
+            branch_succeeded = False
+            branch_cancelled = False
+            branch_content_chunks: list[str] = []
+            branch_usage: dict[str, Any] | None = None
+            last_err = ""
 
             try:
                 if needs_write and is_git_repo:
                     wt_dir = wt_root / f"{safe_slug}_{stage_num}_{branch_idx}_{uuid.uuid4().hex[:6]}"
+                    with self._turns_lock:
+                        self._active_branch_wts.add(wt_dir)
                     try:
                         wt_root.mkdir(parents=True, exist_ok=True)
                         wt_proc = landing.run_git(cwd, "worktree", "add", "--detach", str(wt_dir), base_ref)
@@ -1915,18 +2429,15 @@ class HarnessOrchestrator:
                         branch_cwd = wt_dir
                         temp_start = landing.rev_parse(wt_dir, "HEAD")
                     else:
-                        event_q.put((
-                            "delta",
+                        with self._turns_lock:
+                            self._active_branch_wts.discard(wt_dir)
+                        _say(
                             branch_idx,
                             branch_stage.name,
-                            StreamDelta(
-                                reasoning=(
-                                    f"\n⚠ [{branch_stage.name}] No temporary worktree "
-                                    f"({landing.git_error(wt_proc)}); running in place, "
-                                    "one writing branch at a time\n"
-                                )
-                            ),
-                        ))
+                            f"\n⚠ [{branch_stage.name}] No temporary worktree "
+                            f"({landing.git_error(wt_proc)}); running in place, "
+                            "one writing branch at a time\n",
+                        )
                         write_lock.acquire()
                         locked_non_git = True
                 elif needs_write:
@@ -1934,43 +2445,26 @@ class HarnessOrchestrator:
                     locked_non_git = True
 
                 candidates = self._stage_candidates(branch_stage)
-                branch_succeeded = False
-                branch_content_chunks: list[str] = []
-                branch_usage: dict[str, Any] | None = None
-                last_err = ""
-
-                for cand_idx, cand in enumerate(candidates):
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
-                    has_more = cand_idx + 1 < len(candidates)
-                    next_cand = candidates[cand_idx + 1] if has_more else None
+                attempts = self._candidate_attempts(candidates)
+                for att_idx, (cand, attempt_no) in enumerate(attempts):
+                    if _cancelled():
+                        branch_cancelled = True
+                        break
+                    next_att = attempts[att_idx + 1] if att_idx + 1 < len(attempts) else None
 
                     if not self._cli_available(cand.provider):
-                        if next_cand is not None:
-                            event_q.put((
-                                "delta",
-                                branch_idx,
-                                branch_stage.name,
-                                StreamDelta(
-                                    reasoning=(
-                                        f"\n⚠ [{cand.provider}] CLI not found → "
-                                        f"falling back to {next_cand.provider}/{next_cand.model}...\n"
-                                    )
-                                ),
-                            ))
-                            continue
                         last_err = (
                             f"CLI binary '{self.cfg.cli_command_for(cand.provider)}' "
                             f"for provider '{cand.provider}' not found in PATH."
                         )
-                        break
-
-                    user_prompt = _extract_user_prompt(
-                        messages,
-                        include_context=include_context,
-                    )
-                    if not user_prompt:
-                        last_err = "Empty prompt in request messages."
+                        if next_att is not None:
+                            _say(
+                                branch_idx,
+                                branch_stage.name,
+                                f"\n⚠ [{cand.provider}] CLI not found → "
+                                f"falling back to {next_att[0].provider}/{next_att[0].model}...\n",
+                            )
+                            continue
                         break
 
                     stage_prompt = self._build_stage_prompt(
@@ -1993,87 +2487,69 @@ class HarnessOrchestrator:
                         )
                     branch_prompt = preamble + "\n\n" + stage_prompt
 
-                    event_q.put((
-                        "delta",
+                    _say(
                         branch_idx,
                         branch_stage.name,
-                        StreamDelta(
-                            reasoning=(
-                                f"\n▸ [{branch_stage.name}] "
-                                f"{cand.provider} / {cand.model} ({cand.effort})\n"
-                            )
-                        ),
-                    ))
+                        f"\n▸ [{branch_stage.name}] {cand.provider} / {cand.model} ({cand.effort})"
+                        + (f" · attempt {attempt_no + 1}" if attempt_no else "")
+                        + "\n",
+                    )
+                    if temp_wt is not None and temp_start and att_idx:
+                        # A failed attempt's partial edits never leak into the retry.
+                        landing.run_git(temp_wt, "reset", "--hard", "-q", temp_start)
+                        landing.run_git(temp_wt, "clean", "-fdq")
 
-                    emitted_meaningful = False
                     branch_content_chunks = []
                     branch_usage = None
-
+                    started = time.monotonic()
+                    run_meta: dict[str, Any] = {}
                     try:
-                        for delta in stream_stage(
-                            self.cfg,
-                            self.pool,
+                        for delta in self._stream_stage(
                             cand,
                             branch_prompt,
                             branch_cwd,
                             resume_id="",
                             cancel_event=cancel_event,
+                            meta=run_meta,
                         ):
                             if delta.usage:
                                 branch_usage = delta.usage
                             if delta.reasoning:
-                                emitted_meaningful = True
-                                event_q.put((
-                                    "delta",
-                                    branch_idx,
-                                    branch_stage.name,
-                                    StreamDelta(reasoning=delta.reasoning),
-                                ))
+                                event_q.put(("delta", branch_idx, branch_stage.name, StreamDelta(reasoning=delta.reasoning)))
                             if delta.content:
-                                emitted_meaningful = True
                                 branch_content_chunks.append(delta.content)
-                                event_q.put((
-                                    "delta",
-                                    branch_idx,
-                                    branch_stage.name,
-                                    StreamDelta(reasoning=delta.content),
-                                ))
+                                event_q.put(("delta", branch_idx, branch_stage.name, StreamDelta(reasoning=delta.content)))
                             if delta.is_error:
                                 event_q.put(("delta", branch_idx, branch_stage.name, delta))
-
+                        if _cancelled():
+                            last_err = "cancelled"
+                            branch_cancelled = True
+                            break
+                        if not "".join(branch_content_chunks).strip() and branch_stage.mode != "exec":
+                            raise StageExecutionError(
+                                f"[{cand.provider}] returned no output", provider=cand.provider
+                            )
+                        self._log_attempt(stage, cand, run_meta, started, "ok", branch=branch_stage.name)
                         branch_succeeded = True
                         break
-                    except (FileNotFoundError, QuotaLimitError, StageExecutionError) as exc:
-                        can_fb = next_cand is not None and (
-                            isinstance(exc, (FileNotFoundError, QuotaLimitError))
-                            or not emitted_meaningful
-                        )
-                        if can_fb and next_cand is not None:
-                            event_q.put((
-                                "delta",
+                    except (FileNotFoundError, QuotaLimitError, StageExecutionError, ValueError) as exc:
+                        last_err = str(exc)
+                        self._log_attempt(stage, cand, run_meta, started, f"failed: {exc}", branch=branch_stage.name)
+                        if _cancelled():
+                            branch_cancelled = True
+                            break
+                        if next_att is not None:
+                            _say(
                                 branch_idx,
                                 branch_stage.name,
-                                StreamDelta(
-                                    reasoning=(
-                                        f"\n⚠ [{branch_stage.name}] {cand.provider} failed ({exc}) "
-                                        f"→ falling back to {next_cand.provider}/{next_cand.model}...\n"
-                                    )
-                                ),
-                            ))
+                                f"\n⚠ [{branch_stage.name}] {cand.provider} failed ({_short(str(exc))}) "
+                                f"→ {'retrying' if next_att[0] is cand else 'falling back to ' + next_att[0].provider + '/' + next_att[0].model}...\n",
+                            )
                             continue
-                        last_err = str(exc)
-                        break
-                    except ValueError as exc:
-                        last_err = str(exc)
                         break
 
-                if branch_succeeded and temp_wt is not None:
-                    subprocess.run(
-                        ["git", "add", "-A"],
-                        cwd=str(temp_wt),
-                        capture_output=True,
-                        check=False,
-                    )
+                if (branch_succeeded or branch_cancelled) and temp_wt is not None:
+                    landing.run_git(temp_wt, "add", "-A")
                     # Diff against the branch's start commit, so commits an agent made in
                     # its temporary worktree are part of the patch too. No rename detection:
                     # every file is its own add/delete/modify, so files can be applied one by one.
@@ -2089,64 +2565,71 @@ class HarnessOrchestrator:
                         check=False,
                     )
                     patch_bytes = diff_proc.stdout or b""
-                    cancelled = cancel_event is not None and cancel_event.is_set()
-                    if patch_bytes.strip() and cancelled:
+                    if branch_cancelled or _cancelled():
+                        branch_succeeded = False
+                        last_err = "cancelled"
+                    if patch_bytes.strip() and (branch_cancelled or _cancelled()):
                         # A killed Executor's half-done edits are never merged; keep them on disk.
                         saved = _save_branch_patch(cwd, safe_slug, stage_num, branch_stage.name, patch_bytes)
-                        event_q.put((
-                            "delta",
+                        _say(
                             branch_idx,
                             branch_stage.name,
-                            StreamDelta(
-                                reasoning=(
-                                    f"\n⚠ [{branch_stage.name}] cancelled: partial edits not merged"
-                                    + (f" (patch saved at {saved})" if saved else "")
-                                    + "\n"
-                                )
-                            ),
-                        ))
+                            f"\n⚠ [{branch_stage.name}] cancelled: partial edits not merged"
+                            + (f" (patch saved at {saved})" if saved else "")
+                            + "\n",
+                        )
+                        branch_succeeded = False
+                        last_err = "cancelled"
                     elif patch_bytes.strip():
                         with write_lock:
-                            merge_info = _merge_branch_patch(
-                                cwd,
-                                temp_wt,
-                                since,
-                                patch_bytes,
-                                changed_files,
-                                stage_first=stage_before_merge,
-                            )
-                        if merge_info.get("conflicted") or merge_info.get("failed"):
+                            if _cancelled():
+                                merge_info = {"failed": list(changed_files), "conflicted": [], "error": "cancelled"}
+                            else:
+                                merge_info = _merge_branch_patch(
+                                    cwd,
+                                    temp_wt,
+                                    since,
+                                    patch_bytes,
+                                    changed_files,
+                                    stage_first=stage_before_merge,
+                                )
+                        if merge_info.get("failed"):
                             saved = _save_branch_patch(cwd, safe_slug, stage_num, branch_stage.name, patch_bytes)
                             merge_info["saved"] = str(saved or "")
                             notes: list[str] = []
-                            if merge_info.get("conflicted"):
+                            conflicted = set(merge_info.get("conflicted") or [])
+                            if conflicted:
                                 notes.append(
-                                    "conflict markers in " + ", ".join(merge_info["conflicted"])
-                                    + " (merged with another branch's edits; resolve them, unresolved "
-                                    "conflicts block landing)"
+                                    "NOT applied (conflict with another branch's edits; left as before, "
+                                    "no conflict markers): " + ", ".join(sorted(conflicted))
                                 )
-                            if merge_info.get("failed"):
-                                notes.append(
-                                    "NOT applied: " + ", ".join(merge_info["failed"])
-                                    + " (that work is missing from the worktree; this turn will not auto-land)"
-                                )
+                            others = [path for path in merge_info["failed"] if path not in conflicted]
+                            if others:
+                                notes.append("NOT applied: " + ", ".join(others))
+                            notes.append("that work is missing from the worktree; this turn will not auto-land")
                             if saved:
                                 notes.append(f"full patch saved at {saved}")
                             if merge_info.get("error"):
                                 notes.append(f"git: {merge_info['error']}")
                             apply_error = "; ".join(notes)
-                            event_q.put((
-                                "delta",
+                            _say(
                                 branch_idx,
                                 branch_stage.name,
-                                StreamDelta(
-                                    reasoning=(
-                                        f"\n⚠ [{branch_stage.name}] Parallel worktree patch did not merge "
-                                        f"cleanly: {apply_error}\n"
-                                    )
-                                ),
-                            ))
-
+                                f"\n⚠ [{branch_stage.name}] Parallel worktree patch did not merge "
+                                f"cleanly: {apply_error}\n",
+                            )
+            except Exception as exc:  # never let one branch's harness error hang or kill the stage
+                branch_succeeded = False
+                last_err = f"harness error in branch: {type(exc).__name__}: {exc}"
+            finally:
+                if locked_non_git:
+                    write_lock.release()
+                if temp_wt is not None:
+                    landing.run_git(cwd, "worktree", "remove", "--force", str(temp_wt))
+                    if temp_wt.exists():
+                        shutil.rmtree(temp_wt, ignore_errors=True)
+                    with self._turns_lock:
+                        self._active_branch_wts.discard(temp_wt)
                 event_q.put((
                     "done",
                     branch_idx,
@@ -2159,22 +2642,10 @@ class HarnessOrchestrator:
                     apply_error,
                     merge_info,
                 ))
-            finally:
-                if locked_non_git:
-                    write_lock.release()
-                if temp_wt is not None:
-                    subprocess.run(
-                        ["git", "worktree", "remove", "--force", str(temp_wt)],
-                        cwd=str(cwd),
-                        capture_output=True,
-                        check=False,
-                    )
-                    if temp_wt.exists():
-                        shutil.rmtree(temp_wt, ignore_errors=True)
 
         threads: list[threading.Thread] = []
         for b_idx, b_stage in enumerate(branches):
-            t = threading.Thread(target=_worker, args=(b_idx, b_stage), daemon=True)
+            t = threading.Thread(target=_worker, args=(b_idx, b_stage), daemon=True, name=f"harness-branch-{b_idx}")
             t.start()
             threads.append(t)
 
@@ -2185,17 +2656,18 @@ class HarnessOrchestrator:
         branch_changed: dict[int, tuple[str, list[str]]] = {}
         apply_errors: list[str] = []
         merge_failed: list[str] = []
-        merge_conflicts: dict[str, str] = {}
         merged_usage: dict[str, int] = {}
+        last_keepalive = time.monotonic()
 
         while remaining > 0:
-            if cancel_event is not None and cancel_event.is_set():
-                break
             try:
                 item = event_q.get(timeout=0.25)
             except queue.Empty:
                 if not any(t.is_alive() for t in threads):
                     break
+                if _cancelled() and time.monotonic() - last_keepalive >= _LAND_KEEPALIVE_S:
+                    last_keepalive = time.monotonic()
+                    yield StreamDelta(reasoning="\n… stopping parallel branches\n")
                 continue
 
             kind = item[0]
@@ -2218,8 +2690,7 @@ class HarnessOrchestrator:
                     branch_changed[b_idx] = (b_name, list(changed or []))
                     if apply_err:
                         apply_errors.append(f"{b_name}: {apply_err}")
-                    merge_conflicts.update(merge_info.get("conflict_digests") or {})
-                    if merge_info.get("failed"):
+                    if (merge_info or {}).get("failed"):
                         saved = merge_info.get("saved") or ""
                         merge_failed.append(
                             f"{b_name}: " + ", ".join(merge_info["failed"])
@@ -2228,8 +2699,16 @@ class HarnessOrchestrator:
                 else:
                     branch_errors.append(f"{b_name}: {err_msg or 'failed'}")
 
+        # Every worker must be done before anyone touches the worktree again (no merge may
+        # race a later restore); killed CLIs exit within seconds.
         for t in threads:
-            t.join(timeout=2.0)
+            t.join(timeout=60.0)
+
+        if _cancelled():
+            result_box["succeeded"] = False
+            result_box["cancelled"] = True
+            result_box["error"] = f"Stage '{stage.name}' was cancelled"
+            return
 
         ordered_parts: list[str] = []
         for b_idx in sorted(branch_outputs.keys()):
@@ -2242,7 +2721,7 @@ class HarnessOrchestrator:
             result_box["succeeded"] = False
             result_box["error"] = (
                 f"All parallel branches in stage '{stage.name}' failed: "
-                + "; ".join(branch_errors)
+                + "; ".join(_short(err, 300) for err in branch_errors)
             )
             return
 
@@ -2258,12 +2737,14 @@ class HarnessOrchestrator:
         }
         result_box["apply_errors"] = list(apply_errors)
         result_box["merge_failed"] = list(merge_failed)
-        result_box["merge_conflicts"] = dict(merge_conflicts)
+        result_box["merge_conflicts"] = {}
         result_box["usage"] = merged_usage or None
-        if branch_errors:
-            yield StreamDelta(
-                reasoning="\n⚠ Partial branch failures: " + "; ".join(branch_errors) + "\n"
-            )
+        problems = [f"branch {err}" for err in branch_errors] + [
+            f"branch {failure} not applied" for failure in merge_failed
+        ]
+        if problems:
+            notice = f"⚠ {stage.name}: " + "; ".join(_short(p, 400) for p in problems)
+            yield StreamDelta(reasoning=f"\n{notice}\n", content=f"\n\n{notice}\n")
 
     def _fanout_exec_summary(
         self,
@@ -2331,6 +2812,502 @@ class HarnessOrchestrator:
             if turn.review_line is not None:
                 turn.review_line = ""
 
+    # ------------------------------------------------------------ stage attempts and guards
+
+    def _own_worktree(self, turn: _ChatTurn | None, cwd: Path) -> bool:
+        """True when ``cwd`` is this chat's own worktree and this turn holds its writer lock."""
+        return turn is not None and turn.in_worktree and turn.holds_writer and cwd == turn.worktree_path
+
+    def _other_chats_running(self, session_id: str) -> bool:
+        with self._turns_lock:
+            return any(key != session_id and count > 0 for key, count in self._running_chats.items())
+
+    def _snapshot(self, cwd: Path) -> str:
+        if not (cwd / ".git").exists():
+            return ""
+        sha, _err = landing.snapshot_worktree(
+            cwd,
+            author_name=self.cfg.git_author_name,
+            author_email=self.cfg.git_author_email,
+        )
+        return sha
+
+    def _restore_partial(self, cwd: Path, snap: str, label: str, slug: str) -> Iterator[StreamDelta]:
+        """Put the chat worktree back to ``snap``; edits made since are saved as a patch first."""
+        if not snap:
+            return
+        now = self._snapshot(cwd)
+        if not now or now == snap or landing.snapshot_tree(cwd, now) == landing.snapshot_tree(cwd, snap):
+            return
+        patch = landing.snapshot_diff(cwd, snap, now)
+        saved = landing.save_harness_patch(cwd, "failed", f"{slug}-{label}", patch)
+        ok, err = landing.restore_worktree_state(cwd, snap)
+        if ok:
+            yield StreamDelta(
+                reasoning=(
+                    f"\n↩ Undid the unfinished edits of {label}"
+                    + (f" (saved as {saved})" if saved else "")
+                    + "\n"
+                )
+            )
+        else:
+            yield StreamDelta(reasoning=f"\n⚠ Could not undo the unfinished edits of {label}: {err}\n")
+
+    def _guard_stage_writes(
+        self,
+        stage: StageConfig,
+        cwd: Path,
+        pre_head: str,
+        own: bool,
+        turn: _ChatTurn | None,
+    ) -> Generator[StreamDelta, None, list[str]]:
+        """After a writing stage: deal with agent commits, then revert forbidden paths."""
+        prefixes = list(self.cfg.forbidden_prefixes or [])
+        if pre_head and (cwd / ".git").exists():
+            if own:
+                folded, problem = landing.fold_agent_commits(cwd, pre_head)
+                if folded:
+                    yield StreamDelta(
+                        reasoning=(
+                            f"\n⎌ {stage.name} made {len(folded)} commit(s) itself; undone (changes kept, "
+                            "the harness reviews and commits them)\n"
+                        )
+                    )
+                if problem:
+                    if turn is not None:
+                        turn.land_blockers.append(problem)
+                    yield StreamDelta(reasoning=f"\n⚠ {stage.name}: {problem}\n")
+            else:
+                head = landing.rev_parse(cwd, "HEAD")
+                if head and head != pre_head and prefixes:
+                    commits = landing.local_commits(cwd, pre_head, head) if landing.is_ancestor(cwd, pre_head, head) else []
+                    touched = [
+                        path for path in landing.paths_changed_in(cwd, commits)
+                        if _matches_forbidden_prefix(path, prefixes)
+                    ]
+                    if touched:
+                        notice = (
+                            f"🛡 Commit(s) made during {stage.name} touch forbidden path(s): "
+                            + ", ".join(touched[:8])
+                            + " (shared checkout: not undone automatically; check before pushing)"
+                        )
+                        yield StreamDelta(reasoning=f"\n{notice}\n", content=f"\n\n{notice}\n")
+        reverted = enforce_forbidden_paths(cwd, prefixes) if prefixes else []
+        if reverted:
+            label = "Executor" if stage.mode == "exec" else ("Reviewer" if stage.mode == "review" else stage.name)
+            parallel = "parallel " if len(stage.branches) > 1 else ""
+            notice = f"🛡 Reverted forbidden path(s) after {parallel}{label}: " + ", ".join(reverted)
+            if stage.mode == "review":
+                yield StreamDelta(reasoning=f"\n{notice}\n", content=f"\n{notice}\n")
+            else:
+                yield StreamDelta(reasoning=f"\n{notice}\n")
+        return reverted
+
+    def _run_stage_attempts(
+        self,
+        stage: StageConfig,
+        *,
+        stage_num: int,
+        total_stages: int,
+        session_id: str,
+        cwd: Path,
+        cancel_event: threading.Event | None,
+        build_prompt: Any,
+        show_content: bool,
+        own_worktree: bool,
+        pre_snap: str,
+    ) -> Generator[StreamDelta, None, dict[str, Any]]:
+        """Run one (non-parallel) stage: every account/candidate in turn until one succeeds.
+
+        A crash, stall, timeout, sandbox or auth failure, quota, empty output, or a read-only
+        stage that changed files counts as a failed attempt; the next attempt (same provider,
+        another account when the runner supports it, then each fallback provider) starts
+        from the stage's starting state when the chat owns its worktree.
+        """
+        attempts = self._candidate_attempts(self._stage_candidates(stage))
+        read_only = stage.mode in {"gate", "plan"}
+        writes = _stage_writes(stage)
+        errors: list[str] = []
+        dead_providers: set[str] = set()
+        failed_slots: dict[str, list[str]] = {}
+        for att_idx, (cand, attempt_no) in enumerate(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                return {"cancelled": True}
+            if cand.provider in dead_providers:
+                continue
+
+            if not self._cli_available(cand.provider):
+                errors.append(
+                    f"CLI binary '{self.cfg.cli_command_for(cand.provider)}' for provider "
+                    f"'{cand.provider}' not found in PATH"
+                )
+                dead_providers.add(cand.provider)
+                remaining = [a for a in attempts[att_idx + 1 :] if a[0].provider not in dead_providers]
+                if remaining:
+                    yield StreamDelta(
+                        reasoning=(
+                            f"\n⚠ [{cand.provider}] CLI binary '{self.cfg.cli_command_for(cand.provider)}' not found "
+                            f"→ falling back to {remaining[0][0].provider} / {remaining[0][0].model}...\n"
+                        )
+                    )
+                continue
+
+            if att_idx and own_worktree and pre_snap and writes:
+                ok, err = landing.restore_worktree_state(cwd, pre_snap)
+                if not ok:
+                    yield StreamDelta(reasoning=f"\n⚠ Could not reset the worktree before retrying: {err}\n")
+
+            session_key = _provider_session_key(cand.provider, cand.mode)
+            resume_id = self.sessions.get_provider_session(session_id, session_key) if attempt_no == 0 else ""
+            pinned = self.sessions.get_provider_session(session_id, session_key + "@slot") if attempt_no == 0 else ""
+            stage_prompt, fresh_prompt = build_prompt(cand, bool(resume_id), att_idx > 0 and not own_worktree)
+
+            header = _format_stage_header(stage_num, total_stages, cand)
+            if attempt_no:
+                header = header.rstrip("\n") + f" · retry {attempt_no}\n"
+            yield StreamDelta(reasoning=header)
+
+            pre_fp = landing.state_fingerprint(cwd) if (cwd / ".git").exists() else None
+            chunks: list[str] = []
+            stage_usage: dict[str, Any] | None = None
+            captured = ""
+            meta: dict[str, Any] = {}
+            started = time.monotonic()
+            emitted_content = False
+            try:
+                for delta in self._stream_stage(
+                    cand,
+                    stage_prompt,
+                    cwd,
+                    resume_id=resume_id,
+                    cancel_event=cancel_event,
+                    meta=meta,
+                    preferred_slot_id=pinned,
+                    fresh_prompt=fresh_prompt if fresh_prompt is not None else stage_prompt,
+                    read_only=read_only,
+                    exclude_slot_ids=tuple(failed_slots.get(cand.provider, [])),
+                ):
+                    if delta.session_id:
+                        captured = delta.session_id
+                    if delta.usage:
+                        stage_usage = delta.usage
+                    if delta.reasoning:
+                        yield StreamDelta(reasoning=delta.reasoning)
+                    if delta.content:
+                        chunks.append(delta.content)
+                        if show_content:
+                            emitted_content = True
+                            yield StreamDelta(content=delta.content)
+                        else:
+                            yield StreamDelta(reasoning=delta.content)
+                    if delta.is_error:
+                        yield StreamDelta(reasoning=f"\n⚠ {delta.error_text or 'CLI error'}\n")
+                if cancel_event is not None and cancel_event.is_set():
+                    self._log_attempt(stage, cand, meta, started, "cancelled")
+                    return {"cancelled": True}
+                output = "".join(chunks).strip()
+                post_fp = landing.state_fingerprint(cwd) if pre_fp is not None else None
+                changed = landing.fingerprint_changes(pre_fp, post_fp)
+                if not own_worktree:
+                    # A shared checkout's HEAD moves when landed work is fast-forwarded into it.
+                    changed = [path for path in changed if path != "HEAD"]
+                if read_only and changed:
+                    shown = ", ".join(changed[:6])
+                    if own_worktree and pre_snap:
+                        landing.restore_worktree_state(cwd, pre_snap)
+                        raise StageExecutionError(
+                            f"read-only stage changed files ({shown}); undone", provider=cand.provider
+                        )
+                    if not self._other_chats_running(session_id):
+                        raise StageExecutionError(
+                            f"read-only stage changed files ({shown}); check them", provider=cand.provider
+                        )
+                    yield StreamDelta(
+                        reasoning=f"\n⚠ Files changed while the read-only {stage.name} ran (maybe another chat): {shown}\n"
+                    )
+                if not output and (cand.mode != "exec" or not changed):
+                    raise StageExecutionError(f"[{cand.provider}] returned no output", provider=cand.provider)
+            except Exception as exc:  # noqa: BLE001 - any failure of one attempt moves on to the next
+                if cancel_event is not None and cancel_event.is_set():
+                    self._log_attempt(stage, cand, meta, started, "cancelled")
+                    return {"cancelled": True}
+                reason = _short(str(exc) or type(exc).__name__, 300)
+                if not isinstance(exc, (FileNotFoundError, QuotaLimitError, StageExecutionError, ValueError)):
+                    reason = f"harness error {type(exc).__name__}: {reason}"
+                errors.append(reason)
+                self._log_attempt(stage, cand, meta, started, f"failed: {reason}")
+                if isinstance(exc, (QuotaLimitError, FileNotFoundError)):
+                    dead_providers.add(cand.provider)
+                if meta.get("slot_id"):
+                    failed_slots.setdefault(cand.provider, []).append(str(meta["slot_id"]))
+                remaining = [a for a in attempts[att_idx + 1 :] if a[0].provider not in dead_providers]
+                next_att = remaining[0] if remaining else None
+                if next_att is not None:
+                    target = (
+                        f"retrying {cand.provider}" if next_att[0] is cand
+                        else f"falling back to {next_att[0].provider} / {next_att[0].model}"
+                    )
+                    if emitted_content:
+                        yield StreamDelta(
+                            content=f"\n\n⚠ {stage.name} ({cand.provider}) stopped mid-answer: {reason}. {target}…\n\n"
+                        )
+                    yield StreamDelta(
+                        reasoning=f"\n⚠ [{cand.provider}] Stage '{cand.name}' failed ({reason}) → {target}...\n"
+                    )
+                continue
+
+            self._log_attempt(stage, cand, meta, started, "ok")
+            if captured:
+                self.sessions.set_provider_session(session_id, session_key, captured)
+                if meta.get("slot_id"):
+                    self.sessions.set_provider_session(session_id, session_key + "@slot", str(meta["slot_id"]))
+            return {
+                "succeeded": True,
+                "output": output,
+                "usage": stage_usage,
+                "provider": cand.provider,
+                "model": cand.model,
+                "changed": changed,
+            }
+        if not errors:
+            error = "no candidate could run"
+        elif len(errors) == 1 or errors[-1] == errors[0]:
+            error = errors[0].rstrip(". ")
+        else:
+            error = f"{errors[0].rstrip('. ')}; {len(errors) - 1} more attempt(s) failed, last: {errors[-1].rstrip('. ')}"
+        return {"succeeded": False, "error": error}
+
+    def _run_test_commands(
+        self,
+        cwd: Path,
+        cancel_event: threading.Event | None,
+    ) -> Generator[StreamDelta, None, list[dict[str, Any]]]:
+        """Run every configured test command in ``cwd``; returns the failures (empty = all passed)."""
+        failures: list[dict[str, Any]] = []
+        env = dict(os.environ)
+        env.update({str(k): str(v) for k, v in (self.cfg.test_env or {}).items()})
+        timeout = max(1.0, float(self.cfg.test_timeout_s))
+        for cmd in self.cfg.test_commands:
+            yield StreamDelta(reasoning=f"\n▶ Harness test: {cmd}\n")
+            started = time.monotonic()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    shell=True,
+                    cwd=str(cwd),
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                failures.append({"cmd": cmd, "rc": None, "tail": str(exc)})
+                yield StreamDelta(reasoning=f"\n✗ {cmd}: could not start ({exc})\n")
+                continue
+            buf = bytearray()
+
+            def _reader(stream: Any = proc.stdout, out: bytearray = buf) -> None:
+                try:
+                    for chunk in iter(lambda: stream.read(4096), b""):
+                        out.extend(chunk)
+                        if len(out) > 256_000:
+                            del out[: len(out) - 128_000]
+                except (OSError, ValueError):
+                    pass
+
+            reader = threading.Thread(target=_reader, daemon=True, name="harness-test-output")
+            reader.start()
+            timed_out = False
+            cancelled = False
+            next_note = started + _LAND_KEEPALIVE_S
+            while proc.poll() is None:
+                now = time.monotonic()
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                elif now - started > timeout:
+                    timed_out = True
+                if cancelled or timed_out:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (OSError, ProcessLookupError):
+                        proc.kill()
+                    proc.wait(timeout=10)
+                    break
+                if now >= next_note:
+                    next_note = now + _LAND_KEEPALIVE_S
+                    yield StreamDelta(reasoning=f"\n… {cmd} still running ({int(now - started)} s)\n")
+                time.sleep(0.25)
+            reader.join(timeout=5)
+            secs = time.monotonic() - started
+            tail = bytes(buf).decode("utf-8", errors="replace")[-_TEST_OUTPUT_TAIL:]
+            if cancelled:
+                failures.append({"cmd": cmd, "rc": None, "tail": "cancelled", "cancelled": True})
+                return failures
+            if timed_out:
+                failures.append({"cmd": cmd, "rc": None, "tail": f"timed out after {int(timeout)} s\n{tail}"})
+                yield StreamDelta(reasoning=f"\n✗ {cmd}: timed out after {int(timeout)} s\n")
+                continue
+            rc = proc.returncode
+            yield StreamDelta(reasoning=f"\n{'✓' if rc == 0 else '✗'} {cmd} (rc={rc}, {secs:.0f} s)\n")
+            if rc != 0:
+                failures.append({"cmd": cmd, "rc": rc, "tail": tail})
+        return failures
+
+    @staticmethod
+    def _test_failure_summary(failures: list[dict[str, Any]]) -> str:
+        return "; ".join(
+            f"`{item['cmd']}` " + (f"rc={item['rc']}" if item.get("rc") is not None else "did not finish")
+            for item in failures
+        )
+
+    @staticmethod
+    def _test_feedback(failures: list[dict[str, Any]]) -> str:
+        lines = [
+            "HARNESS TEST GATE FAILED. The harness ran the configured test commands after your review and "
+            "these failed. Fix the cause (or, if a failure is unrelated to this change and was already "
+            "failing before, say so explicitly), then end with your verdict line again:",
+        ]
+        for item in failures:
+            rc = item.get("rc")
+            lines.append(f"- `{item['cmd']}` → " + (f"exit code {rc}" if rc is not None else "did not finish"))
+            tail = str(item.get("tail") or "").strip()
+            if tail:
+                lines.append("```\n" + tail[-1500:] + "\n```")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------ turn records
+
+    def _gate_note(self, record: dict[str, Any]) -> str:
+        """What the gate should know about this chat's last tree turn."""
+        if not record:
+            return ""
+        status = str(record.get("status") or "")
+        stage = ""
+        if record.get("stage_name"):
+            stage = (
+                f" at Stage {int(record.get('stage_idx', 0)) + 1}/{record.get('total_stages', '?')}"
+                f" · {record['stage_name']}"
+            )
+        words = {
+            TURN_DONE: "finished",
+            TURN_FAILED: "failed" + stage,
+            TURN_CANCELLED: "was stopped" + stage,
+            TURN_INTERRUPTED: "was interrupted by a harness restart" + stage,
+            TURN_QUESTION: "stopped with a question from the Planner",
+            TURN_RUNNING: "is still running" + stage,
+        }
+        lines = [
+            "Harness note (from the harness, not the user): the last coding-tree turn in this chat "
+            + words.get(status, status or "ended")
+            + (f": {record.get('error')}" if record.get("error") and status != TURN_DONE else "")
+            + "."
+        ]
+        if status in _RESUMABLE:
+            lines.append(
+                "If the user wants that work finished, it resumes from the last finished stage when they reply "
+                "`continue` (answer by telling them that, do not forward)."
+            )
+        final = str(record.get("final_text") or "").strip()
+        if final:
+            lines.append("Its final report to the user:\n" + final[-_FINAL_REPORT_NOTE_CHARS:])
+        return "\n".join(lines)
+
+    def _status_reply(self, chat_key: str) -> str:
+        record = self.turn_states.load(chat_key)
+        if not record:
+            return "Nothing is running in this chat."
+        status = str(record.get("status") or "")
+        where = self.turn_status_line(chat_key)
+        if status == TURN_RUNNING:
+            return f"⏳ Working: {where}."
+        text = f"Nothing is running. Last tree turn: {status}" + (f" ({where})" if where and status != TURN_DONE else "")
+        if record.get("error") and status != TURN_DONE:
+            text += f": {record['error']}"
+        if status in _RESUMABLE:
+            text += "\nReply `continue` to resume it from the last finished stage."
+        return text
+
+    def _resume_stage_index(self, record: dict[str, Any], stages: list[StageConfig]) -> int:
+        first_non_gate = next((i for i, s in enumerate(stages) if s.mode != "gate"), 0)
+        try:
+            idx = int(record.get("next_idx", first_non_gate))
+        except (TypeError, ValueError):
+            idx = first_non_gate
+        return min(max(idx, first_non_gate), len(stages) - 1) if stages else 0
+
+    def _route(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        session_id: str,
+        opts: _RunOptions,
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """Decide how a pipeline request runs. Returns ``(direct_reply, messages)``."""
+        stages = self.cfg.pipelines.get(model) or []
+        text = last_user_text(messages)
+        norm = _normalize_answer(text)
+        record = self.turn_states.load(session_id)
+        status = str(record.get("status") or "")
+        same_model = bool(record) and record.get("model") == model and bool(record.get("total_stages"))
+        if same_model and int(record.get("total_stages") or 0) != len(stages):
+            same_model = False  # the pipeline changed since; its stage numbers mean something else
+
+        if same_model and record.get("fingerprint") == opts.fingerprint:
+            # The very same turn again (a client retry after a restart, or a regenerate):
+            # never run a finished tree twice; resume an unfinished one.
+            if status in (TURN_DONE, TURN_QUESTION) and record.get("final_text"):
+                return "↺ Already answered (this message ran before):\n\n" + str(record["final_text"]), messages
+            if status in _RESUMABLE:
+                opts.resume = record
+                return None, messages
+        if same_model and status in _RESUMABLE:
+            if norm in CONTINUE_ANSWERS:
+                opts.resume = record
+                return None, messages
+            if norm in RESTART_ANSWERS:
+                opts.resume = record
+                opts.restart = True
+                return None, messages
+        if norm in STATUS_ANSWERS:
+            return self._status_reply(session_id), messages
+        if norm in STOP_ANSWERS:
+            return "Nothing is running in this chat.", messages
+
+        if opts.chat_role == "main":
+            action, cut, task = parse_main_route(messages)
+            if action == "new":
+                return new_chat_fallback(task), messages
+            if action == "nothing_pending":
+                return "Nothing pending; send `!new <task>`.", messages
+            if action == "here":
+                opts.force_tree = True
+                messages = cut
+            else:
+                opts.gate_only = True
+                opts.route_task = text
+        elif opts.chat_role == "task" and _is_first_user_turn(messages):
+            opts.force_tree = True
+        opts.gate_note = self._gate_note(record)
+        if same_model and status in _RESUMABLE and not record.get("offered"):
+            where = self.turn_status_line(session_id).split(", ")[0]
+            opts.offer_line = (
+                f"\n\n(The last coding task stopped{' at ' + where if where else ''}"
+                + (f": {record.get('error')}" if record.get("error") else "")
+                + ". Reply `continue` to resume it from there.)"
+            )
+        return None, messages
+
+    def _main_stages(self, stages: list[StageConfig]) -> list[StageConfig] | None:
+        """Main chat: the pipeline's own gate, or ``main_gate_model`` as a read-only gate in front."""
+        if any(stage.mode == "gate" for stage in stages):
+            return stages
+        gate_src = self.cfg.single_models.get(self.cfg.main_gate_model or "")
+        if gate_src is None:
+            return None
+        gate = replace(gate_src, mode="gate", sandbox="read-only", branches=[])
+        return [gate, *stages]
+
     def _run_pipeline(
         self,
         stages: list[StageConfig],
@@ -2340,409 +3317,562 @@ class HarnessOrchestrator:
         cancel_event: threading.Event | None,
         *,
         turn: _ChatTurn | None = None,
+        opts: _RunOptions | None = None,
     ) -> Iterator[StreamDelta]:
+        opts = opts or _RunOptions()
         if not stages:
             yield StreamDelta(is_error=True, error_text="Pipeline has no configured stages.")
             return
 
         messages, routing_override = _parse_routing_override(messages)
+        if opts.force_tree and routing_override != "force_qa":
+            routing_override = "force_tree"
         first_non_gate_idx = next((i for i, s in enumerate(stages) if s.mode != "gate"), 0)
-
         total_stages = len(stages)
-        total_usage: dict[str, int] = {}
+        usage_sum: dict[str, int] = {}
+        usage_rows: list[dict[str, Any]] = []
         plan_path: Path | None = None
         plan_text = ""
         exec_summary = ""
         last_reverted_paths: list[str] = []
         fanout_offer = False  # the Planner just ran with the harness-packages instructions
+        run_wrote = False
+        start_idx = 0
+        resume = opts.resume
+        record: dict[str, Any] | None = None
+        cur_snap = ""
+        resumed_stage_note = False
 
-        for idx, stage in enumerate(stages):
-            if cancel_event is not None and cancel_event.is_set():
-                return
-
-            stage_num = idx + 1
-            is_final_stage = idx == total_stages - 1
-            fanout_check = fanout_offer and stage.mode == "exec"
-            fanout_offer = False
-
-            if stage.mode == "gate" and routing_override == "force_tree" and not is_final_stage:
+        if resume:
+            start_idx = self._resume_stage_index(resume, stages)
+            if opts.restart:
+                start_idx = first_non_gate_idx
+            else:
+                plan_text = str(resume.get("plan_text") or "")
+                raw_plan_path = str(resume.get("plan_path") or "")
+                plan_path = Path(raw_plan_path) if raw_plan_path else None
+                exec_summary = str(resume.get("exec_summary") or "")
+                last_reverted_paths = [str(p) for p in resume.get("last_reverted") or []]
+                fanout_offer = bool(resume.get("fanout_offer"))
+                run_wrote = bool(resume.get("wrote"))
+            task_ctx = str(resume.get("prompt_ctx") or "")
+            task_plain = str(resume.get("prompt_plain") or task_ctx)
+            resumed_stage_note = str(resume.get("status")) == TURN_INTERRUPTED and not opts.restart
+            if opts.restart:
+                yield StreamDelta(reasoning=f"\n↻ Starting the last task over from Stage {start_idx + 1}/{total_stages}\n")
+            else:
                 yield StreamDelta(
-                    reasoning="\n⚡ Prefix bypass → skipping Front-Door Q&A straight to Planner...\n"
-                )
-                continue
-
-            if turn is not None and stage.mode != "gate":
-                # Read-only gates may run in the shared checkout; everything past the
-                # gate (plan files, edits, reviews) runs in the chat's own worktree.
-                if not (yield from self._ensure_turn_worktree(turn, cancel_event)):
-                    return
-                cwd = turn.cwd
-            review_base = self._review_base(turn)
-
-            fanout_pkgs: list[fanout.WorkPackage] = []
-            branch_preambles: list[str] | None = None
-            if fanout_check:
-                fanout_pkgs, fanout_err = fanout.plan_packages(
-                    plan_text, cwd, self.cfg.exec_fanout_max
-                )
-                if fanout_pkgs:
-                    branch_preambles = [
-                        fanout.branch_preamble(pkg, pkg_idx, fanout_pkgs, stage.name)
-                        for pkg_idx, pkg in enumerate(fanout_pkgs)
-                    ]
-                    stage = self._fanout_stage(stage, fanout_pkgs)
-                    yield StreamDelta(
-                        reasoning=(
-                            f"\n⇉ Fan-out: {len(fanout_pkgs)} parallel executors: "
-                            + ", ".join(pkg.name for pkg in fanout_pkgs)
-                            + "\n"
-                        )
+                    reasoning=(
+                        f"\n↻ Resuming the last task from Stage {start_idx + 1}/{total_stages} · "
+                        f"{stages[start_idx].name} (finished stages are not re-run)\n"
                     )
-                elif fanout_err:
-                    yield StreamDelta(
-                        reasoning=f"\n⇉ Fan-out rejected: {fanout_err} → single Executor\n"
-                    )
-
-            if len(stage.branches) > 1:
-                branch_result: dict[str, Any] = {}
-                yield from self._run_parallel_branches(
-                    stage,
-                    stage_num,
-                    total_stages,
-                    is_final_stage,
-                    messages,
-                    session_id,
-                    cwd,
-                    plan_path,
-                    plan_text,
-                    exec_summary,
-                    last_reverted_paths,
-                    cancel_event,
-                    branch_result,
-                    include_context=(idx == first_non_gate_idx),
-                    branch_preambles=branch_preambles,
-                    review_base=review_base,
                 )
+        else:
+            task_ctx = _extract_user_prompt(messages, include_context=True)
+            task_plain = _extract_user_prompt(messages, include_context=False)
+        if not task_ctx.strip():
+            yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
+            return
+
+        def _save(**fields: Any) -> None:
+            if record is None:
+                return
+            record.update(fields)
+            self.turn_states.save(session_id, record)
+
+        def _final_usage() -> dict[str, Any] | None:
+            if not usage_sum and not usage_rows:
+                return None
+            return {**usage_sum, "stages": list(usage_rows)}
+
+        def _note_usage(stage_name: str, provider: str, usage: dict[str, Any] | None) -> None:
+            norm = _normalize_usage(usage)
+            if not norm:
+                return
+            _add_usage(usage_sum, usage)
+            usage_rows.append({"stage": stage_name, "provider": provider, **norm})
+
+        idx = start_idx
+        try:
+            for idx in range(start_idx, total_stages):
+                stage = stages[idx]
                 if cancel_event is not None and cancel_event.is_set():
                     return
-                if not branch_result.get("succeeded"):
-                    yield StreamDelta(
-                        is_error=True,
-                        error_text=str(
-                            branch_result.get("error")
-                            or f"Parallel stage '{stage.name}' failed."
-                        ),
-                    )
-                    return
 
-                _add_usage(total_usage, branch_result.get("usage"))
-                stage_output = str(branch_result.get("output") or "").strip()
-                if turn is not None:
-                    turn.merge_conflicts.update(branch_result.get("merge_conflicts") or {})
-                    for failure in branch_result.get("merge_failed") or []:
-                        turn.land_blockers.append(f"a parallel branch's patch was not fully applied ({failure})")
-                if stage.mode == "plan":
-                    plan_text = stage_output
-                    safe_slug = _safe_session_slug(session_id)
-                    plans_dir = cwd / ".harness_tree" / "plans"
-                    plans_dir.mkdir(parents=True, exist_ok=True)
-                    _ensure_git_exclude(cwd, ".harness_tree/")
-                    plan_path = plans_dir / f"{safe_slug}.md"
-                    try:
-                        plan_path.write_text(plan_text + "\n", encoding="utf-8")
-                    except OSError as exc:
+                stage_num = idx + 1
+                is_final_stage = idx == total_stages - 1
+                fanout_check = fanout_offer and stage.mode == "exec"
+                fanout_offer = False
+
+                # ---------------------------------------------------------- front-door gate
+                if stage.mode == "gate":
+                    if routing_override == "force_tree" and not is_final_stage:
                         yield StreamDelta(
-                            reasoning=f"\n⚠ Could not write plan file {plan_path}: {exc}\n"
+                            reasoning="\n⚡ Prefix bypass → skipping Front-Door Q&A straight to Planner...\n"
                         )
-                    if QUESTION_MARKER in plan_text:
-                        question_text = _extract_user_question(plan_text)
+                        continue
+                    force_qa = routing_override == "force_qa"
+                    gate_cwd = cwd
+
+                    def _gate_prompt(cand: StageConfig, resumed: bool, _retry: bool) -> tuple[str, str | None]:
+                        shown = _extract_user_prompt(messages, include_context=not resumed)
+                        prompt = _build_gate_prompt(
+                            shown, force_qa=force_qa, image_root=gate_cwd, context_note=opts.gate_note
+                        )
+                        fresh = None
+                        if resumed:
+                            fresh = _build_gate_prompt(
+                                task_ctx, force_qa=force_qa, image_root=gate_cwd, context_note=opts.gate_note
+                            )
+                        return prompt, fresh
+
+                    gate_res = yield from self._run_stage_attempts(
+                        stage,
+                        stage_num=stage_num,
+                        total_stages=total_stages,
+                        session_id=session_id,
+                        cwd=cwd,
+                        cancel_event=cancel_event,
+                        build_prompt=_gate_prompt,
+                        show_content=False,
+                        own_worktree=False,
+                        pre_snap="",
+                    )
+                    if gate_res.get("cancelled"):
+                        return
+                    if not gate_res.get("succeeded"):
                         yield StreamDelta(
-                            content=question_text,
-                            usage=total_usage or None,
+                            content=(
+                                f"✗ Stage {stage_num}/{total_stages} · {stage.name} failed: "
+                                f"{str(gate_res.get('error') or 'failed').rstrip('. ')}. "
+                                "Nothing ran. Send the message again to retry."
+                            )
                         )
                         return
-                elif stage.mode == "exec":
-                    exec_summary = stage_output
+                    _note_usage(stage.name, str(gate_res.get("provider")), gate_res.get("usage"))
+                    gate_output = str(gate_res.get("output") or "")
+                    wants_tree = gate_wants_tree(gate_output) and not force_qa and not is_final_stage
+                    self._log(
+                        f"gate chat={_chat_slug(session_id)} role={opts.chat_role or '-'} "
+                        f"decision={'forward' if wants_tree else 'answer'}"
+                    )
+                    if wants_tree and opts.gate_only:
+                        yield StreamDelta(content=route_question(opts.route_task or task_plain), usage=_final_usage())
+                        return
+                    if wants_tree:
+                        yield StreamDelta(reasoning="\n↳ Dev task → forwarding verbatim to Planner...\n")
+                        continue
+                    answer = strip_forward_marker(gate_output)
+                    if opts.offer_line and "`continue`" not in answer:
+                        answer += opts.offer_line
+                        self.turn_states.update(session_id, offered=True)
+                    yield StreamDelta(content=answer, usage=_final_usage())
+                    return
+
+                # ---------------------------------------------------------- tree stages
+                if record is None:
+                    record = dict(resume) if resume else {}
+                    record.update(
+                        run_id=opts.run_id,
+                        model=opts.model,
+                        fingerprint=opts.fingerprint or record.get("fingerprint", ""),
+                        status=TURN_RUNNING,
+                        started=time.time(),
+                        total_stages=total_stages,
+                        role=opts.chat_role,
+                        prompt_ctx=task_ctx,
+                        prompt_plain=task_plain,
+                        error="",
+                        final_text="",
+                        offered=False,
+                        pid=os.getpid(),
+                    )
+                    if not resume:
+                        record.update(next_idx=idx, plan_text="", plan_path="", exec_summary="", wrote=False)
+                    if opts.restart:
+                        record.update(next_idx=idx, plan_text="", plan_path="", exec_summary="", last_reverted=[], wrote=False, snapshot="")
+                    _save()
+                    if turn is not None and run_wrote:
+                        # Resuming after the Executor finished in an earlier turn: its edits are
+                        # in the worktree and this turn must commit them once reviewed.
+                        turn.wrote = True
+                _save(stage_idx=idx, stage_name=stage.name)
+
+                if turn is not None:
+                    # Read-only gates may run in the shared checkout; everything past the
+                    # gate (plan files, edits, reviews) runs in the chat's own worktree.
+                    if not (yield from self._ensure_turn_worktree(turn, cancel_event)):
+                        if not (cancel_event is not None and cancel_event.is_set()):
+                            _save(status=TURN_FAILED, error="could not set up the chat's worktree")
+                        return
+                    cwd = turn.cwd
+                own = self._own_worktree(turn, cwd)
+                if own and resume and not cur_snap and str(resume.get("status")) == TURN_INTERRUPTED:
+                    # A restart cut the last turn mid-stage: drop that stage's unfinished edits.
+                    snap = str(resume.get("snapshot") or "")
+                    if snap and landing.rev_parse(cwd, "HEAD") in {
+                        landing.rev_parse(cwd, f"{snap}^") or "-",
+                        snap,
+                    }:
+                        yield from self._restore_partial(cwd, snap, f"interrupted {stage.name}", turn.slug if turn else "chat")
+                if own and not cur_snap:
+                    cur_snap = self._snapshot(cwd)
+                review_base = self._review_base(turn)
+                writes = _stage_writes(stage)
+                is_git = (cwd / ".git").exists()
+                pre_head = landing.rev_parse(cwd, "HEAD") if writes and is_git else ""
+
+                fanout_pkgs: list[fanout.WorkPackage] = []
+                branch_preambles: list[str] | None = None
+                if fanout_check:
+                    fanout_pkgs, fanout_err = fanout.plan_packages(plan_text, cwd, self.cfg.exec_fanout_max)
                     if fanout_pkgs:
-                        exec_summary = yield from self._fanout_exec_summary(
-                            fanout_pkgs, branch_result, stage_output
-                        )
-                    elif branch_result.get("apply_errors"):
-                        exec_summary = (
-                            "⚠ Patches that did NOT merge cleanly (look for conflict markers or missing changes): "
-                            + "; ".join(branch_result["apply_errors"])
-                            + ("\n\n" + stage_output if stage_output else "")
-                        )
-                    last_reverted_paths = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
-                    if last_reverted_paths:
+                        branch_preambles = [
+                            fanout.branch_preamble(pkg, pkg_idx, fanout_pkgs, stage.name)
+                            for pkg_idx, pkg in enumerate(fanout_pkgs)
+                        ]
+                        stage = self._fanout_stage(stage, fanout_pkgs)
                         yield StreamDelta(
                             reasoning=(
-                                "\n🛡 Reverted forbidden path(s) after parallel Executor: "
-                                + ", ".join(last_reverted_paths)
+                                f"\n⇉ Fan-out: {len(fanout_pkgs)} parallel executors: "
+                                + ", ".join(pkg.name for pkg in fanout_pkgs)
                                 + "\n"
                             )
                         )
-                elif stage.mode == "review":
-                    reverted = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
-                    if reverted:
-                        notice = (
-                            "\n🛡 Reverted forbidden path(s) after parallel Reviewer: "
-                            + ", ".join(reverted)
-                            + "\n"
+                    elif fanout_err:
+                        yield StreamDelta(reasoning=f"\n⇉ Fan-out rejected: {fanout_err} → single Executor\n")
+
+                stage_prompt_text = task_ctx if idx == first_non_gate_idx else task_plain
+                retry_note = resumed_stage_note and idx == start_idx and not own
+
+                def _tree_prompt(
+                    cand: StageConfig,
+                    _resumed: bool,
+                    retry: bool,
+                    *,
+                    feedback: str = "",
+                    _idx: int = idx,
+                    _review_base: str = review_base,
+                    _cwd: Path = cwd,
+                    _note: bool = retry_note,
+                    _up: str = stage_prompt_text,
+                ) -> tuple[str, str | None]:
+                    if cand.mode == "plan":
+                        prompt = _build_planner_prompt(
+                            _up,
+                            self.cfg.forbidden_prefixes,
+                            fanout_max=(self.cfg.exec_fanout_max if self._fanout_offered(stages, _idx) else 0),
                         )
-                        yield StreamDelta(reasoning=notice, content=f"\n{notice.strip()}\n")
-                if turn is not None:
-                    self._note_stage_for_landing(
-                        turn,
+                    elif cand.mode == "review":
+                        prompt = _build_reviewer_prompt(
+                            _up,
+                            plan_path,
+                            plan_text,
+                            exec_summary,
+                            _git_change_snapshot(_cwd, since=_review_base),
+                            self.cfg.test_commands,
+                            self.cfg.forbidden_prefixes,
+                            last_reverted_paths,
+                            harness_commits=turn is not None,
+                            image_root=_cwd,
+                            test_feedback=feedback,
+                        )
+                    elif cand.mode == "gate":
+                        prompt = _build_gate_prompt(_up, image_root=_cwd)
+                    else:
+                        prompt = _build_executor_prompt(
+                            _up,
+                            plan_path,
+                            plan_text,
+                            self.cfg.forbidden_prefixes,
+                            harness_commits=turn is not None,
+                        )
+                    if (retry or _note) and _stage_writes(cand):
+                        prompt += (
+                            "\n\nNote from the harness: an earlier attempt at this stage stopped midway, so some "
+                            "of its edits may already be in the files. Check `git status` / `git diff` first, "
+                            "then finish the job."
+                        )
+                    return prompt, None
+
+                if len(stage.branches) > 1:
+                    branch_result: dict[str, Any] = {}
+                    yield from self._run_parallel_branches(
                         stage,
-                        branch_texts=list(branch_result.get("branch_texts") or []),
-                        branch_errors=list(branch_result.get("branch_errors") or []),
-                    )
-                continue
-
-            candidates = self._stage_candidates(stage)
-            stage_succeeded = False
-            stage_content_chunks: list[str] = []
-            stage_usage: dict[str, Any] | None = None
-            active_provider = stage.provider
-            captured_session_id = ""
-
-            for cand_idx, cand in enumerate(candidates):
-                has_more_fallbacks = cand_idx + 1 < len(candidates)
-                next_cand = candidates[cand_idx + 1] if has_more_fallbacks else None
-
-                if not self._cli_available(cand.provider):
-                    if next_cand is not None:
-                        yield StreamDelta(
-                            reasoning=(
-                                f"\n⚠ [{cand.provider}] CLI binary "
-                                f"'{self.cfg.cli_command_for(cand.provider)}' not found "
-                                f"→ falling back to {next_cand.provider} / {next_cand.model}...\n"
-                            )
-                        )
-                        continue
-                    yield StreamDelta(
-                        is_error=True,
-                        error_text=(
-                            f"CLI binary '{self.cfg.cli_command_for(cand.provider)}' for "
-                            f"provider '{cand.provider}' not found in PATH."
-                        ),
-                    )
-                    return
-
-                session_key = _provider_session_key(cand.provider, cand.mode)
-                resume_id = self.sessions.get_provider_session(session_id, session_key)
-                include_context = (
-                    (not bool(resume_id))
-                    if cand.mode == "gate"
-                    else (idx == first_non_gate_idx)
-                )
-                user_prompt = _extract_user_prompt(
-                    messages,
-                    include_context=include_context,
-                )
-                if not user_prompt:
-                    yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
-                    return
-
-                fresh_stage_prompt: str | None = None
-                if cand.mode == "gate":
-                    stage_prompt = _build_gate_prompt(
-                        user_prompt,
-                        force_qa=(routing_override == "force_qa"),
-                        image_root=cwd,
-                    )
-                    if resume_id:
-                        fresh_stage_prompt = _build_gate_prompt(
-                            _extract_user_prompt(messages, include_context=True),
-                            force_qa=(routing_override == "force_qa"),
-                        )
-                elif cand.mode == "plan":
-                    stage_prompt = _build_planner_prompt(
-                        user_prompt,
-                        self.cfg.forbidden_prefixes,
-                        fanout_max=(
-                            self.cfg.exec_fanout_max if self._fanout_offered(stages, idx) else 0
-                        ),
-                    )
-                elif cand.mode == "review":
-                    git_snapshot = _git_change_snapshot(cwd, since=review_base)
-                    stage_prompt = _build_reviewer_prompt(
-                        user_prompt,
+                        stage_num,
+                        total_stages,
+                        is_final_stage,
+                        stage_prompt_text,
+                        session_id,
+                        cwd,
                         plan_path,
                         plan_text,
                         exec_summary,
-                        git_snapshot,
-                        self.cfg.test_commands,
-                        self.cfg.forbidden_prefixes,
                         last_reverted_paths,
-                        harness_commits=turn is not None,
-                        image_root=cwd,
+                        cancel_event,
+                        branch_result,
+                        branch_preambles=branch_preambles,
+                        review_base=review_base,
                     )
+                    result = {
+                        "succeeded": bool(branch_result.get("succeeded")),
+                        "cancelled": bool(branch_result.get("cancelled")),
+                        "error": str(branch_result.get("error") or f"Parallel stage '{stage.name}' failed"),
+                        "output": str(branch_result.get("output") or "").strip(),
+                        "usage": branch_result.get("usage"),
+                        "provider": "parallel",
+                    }
                 else:
-                    stage_prompt = _build_executor_prompt(
-                        user_prompt,
-                        plan_path,
-                        plan_text,
-                        self.cfg.forbidden_prefixes,
-                        harness_commits=turn is not None,
-                    )
-
-                yield StreamDelta(
-                    reasoning=_format_stage_header(stage_num, total_stages, cand)
-                )
-
-                emitted_meaningful_output = False
-                stage_content_chunks = []
-                stage_usage = None
-                captured_session_id = ""
-                active_provider = cand.provider
-                run_meta: dict[str, Any] = {}
-
-                try:
-                    for delta in stream_stage(
-                        self.cfg,
-                        self.pool,
-                        cand,
-                        stage_prompt,
-                        cwd,
-                        resume_id=resume_id,
+                    branch_result = {}
+                    result = yield from self._run_stage_attempts(
+                        stage,
+                        stage_num=stage_num,
+                        total_stages=total_stages,
+                        session_id=session_id,
+                        cwd=cwd,
                         cancel_event=cancel_event,
-                        preferred_slot_id=self.sessions.get_provider_session(
-                            session_id, session_key + "@slot"
-                        ),
-                        fresh_prompt=fresh_stage_prompt if fresh_stage_prompt is not None else stage_prompt,
-                        meta=run_meta,
-                    ):
-                        if delta.session_id:
-                            captured_session_id = delta.session_id
-                        if delta.usage:
-                            stage_usage = delta.usage
-
-                        if delta.reasoning:
-                            emitted_meaningful_output = True
-                            yield StreamDelta(reasoning=delta.reasoning)
-
-                        if delta.content:
-                            emitted_meaningful_output = True
-                            stage_content_chunks.append(delta.content)
-                            if is_final_stage and cand.mode != "gate":
-                                yield StreamDelta(content=delta.content)
-                            else:
-                                yield StreamDelta(reasoning=delta.content)
-
-                        if delta.is_error:
-                            yield delta
-
-                    stage_succeeded = True
-                    break
-
-                except (FileNotFoundError, QuotaLimitError, StageExecutionError) as exc:
-                    can_fallback = next_cand is not None and (
-                        isinstance(exc, (FileNotFoundError, QuotaLimitError))
-                        or not emitted_meaningful_output
+                        build_prompt=_tree_prompt,
+                        show_content=is_final_stage,
+                        own_worktree=own,
+                        pre_snap=cur_snap,
                     )
-                    if can_fallback and next_cand is not None:
-                        yield StreamDelta(
-                            reasoning=(
-                                f"\n⚠ [{cand.provider}] Stage '{cand.name}' failed ({exc}) "
-                                f"→ falling back to {next_cand.provider} / {next_cand.model}...\n"
-                            )
-                        )
-                        continue
-                    yield StreamDelta(is_error=True, error_text=str(exc))
+
+                reverted_now: list[str] = []
+                if writes:
+                    reverted_now = yield from self._guard_stage_writes(stage, cwd, pre_head, own, turn)
+
+                if result.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+                    if own and cur_snap:
+                        yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
                     return
-                except ValueError as exc:
-                    yield StreamDelta(is_error=True, error_text=str(exc))
+                if not result.get("succeeded"):
+                    if own and cur_snap:
+                        yield from self._restore_partial(cwd, cur_snap, f"failed {stage.name}", turn.slug if turn else "chat")
+                    error = _short(str(result.get("error") or "failed"), 400).rstrip(". ")
+                    _save(status=TURN_FAILED, error=error, next_idx=idx, stage_idx=idx, stage_name=stage.name)
+                    where = f"Stage {stage_num}/{total_stages} · {stage.name}"
+                    tail = " The chat's worktree is back to where the last finished stage left it." if own else ""
+                    yield StreamDelta(
+                        content=(
+                            f"\n\n✗ Stopped at {where}: {error}. Nothing was landed.{tail} "
+                            f"Reply `continue` to retry from the {stage.name}"
+                            + (" (the plan is kept)" if plan_text and stage.mode != "plan" else "")
+                            + ", or `start over`."
+                        ),
+                        usage=_final_usage(),
+                    )
                     return
 
-            if not stage_succeeded:
-                yield StreamDelta(
-                    is_error=True,
-                    error_text=f"Stage '{stage.name}' failed on all configured providers.",
+                _note_usage(stage.name, str(result.get("provider")), result.get("usage"))
+                stage_output = str(result.get("output") or "").strip()
+                branch_texts = list(branch_result.get("branch_texts") or [stage_output])
+                branch_errors = list(branch_result.get("branch_errors") or [])
+                if turn is not None and branch_result:
+                    turn.merge_conflicts.update(branch_result.get("merge_conflicts") or {})
+                    for failure in branch_result.get("merge_failed") or []:
+                        turn.land_blockers.append(f"a parallel branch's patch was not fully applied ({failure})")
+                    if writes and stage.mode == "exec":
+                        for failure in branch_errors:
+                            turn.land_blockers.append(f"parallel branch failed, its work is missing ({_short(failure, 160)})")
+
+                if stage.mode == "plan":
+                    plan_text = stage_output
+                    plans_dir = cwd / ".harness_tree" / "plans"
+                    plan_path = plans_dir / f"{_safe_session_slug(session_id)}.md"
+                    try:
+                        plans_dir.mkdir(parents=True, exist_ok=True)
+                        _ensure_git_exclude(cwd, ".harness_tree/")
+                        plan_path.write_text(plan_text + "\n", encoding="utf-8")
+                    except OSError as exc:
+                        yield StreamDelta(reasoning=f"\n⚠ Could not write plan file {plan_path}: {exc}\n")
+                    if QUESTION_MARKER in plan_text:
+                        question_text = _extract_user_question(plan_text)
+                        _save(status=TURN_QUESTION, next_idx=idx + 1, plan_text=plan_text, plan_path=str(plan_path))
+                        yield StreamDelta(content=question_text, usage=_final_usage())
+                        return
+                    fanout_offer = len(stage.branches) <= 1 and self._fanout_offered(stages, idx)
+
+                elif stage.mode == "exec":
+                    run_wrote = run_wrote or writes
+                    exec_summary = stage_output
+                    if fanout_pkgs:
+                        exec_summary = yield from self._fanout_exec_summary(fanout_pkgs, branch_result, stage_output)
+                    elif branch_result:
+                        notes: list[str] = []
+                        if branch_errors:
+                            notes.append(
+                                "⚠ Parallel branches that FAILED (their work is missing): " + "; ".join(branch_errors)
+                            )
+                        if branch_result.get("apply_errors"):
+                            notes.append(
+                                "⚠ Patches that did NOT merge cleanly (those files were left as they were): "
+                                + "; ".join(branch_result["apply_errors"])
+                            )
+                        if notes:
+                            exec_summary = "\n".join(notes) + ("\n\n" + stage_output if stage_output else "")
+                    last_reverted_paths = reverted_now
+
+                elif stage.mode == "review":
+                    review_texts = branch_texts
+                    if self.cfg.test_commands and (run_wrote or (turn is not None and turn.wrote)) and not branch_result:
+                        verdict, _line = landing.parse_review_verdict(stage_output)
+                        rounds_left = max(0, int(self.cfg.test_fix_rounds or 0))
+                        while verdict == "PASS":
+                            test_snap = self._snapshot(cwd) if own else ""
+                            failures = yield from self._run_test_commands(cwd, cancel_event)
+                            if own and test_snap:
+                                landing.restore_worktree_state(cwd, test_snap)  # drop files the tests wrote
+                            if cancel_event is not None and cancel_event.is_set():
+                                if own and cur_snap:
+                                    yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
+                                return
+                            if not failures:
+                                yield StreamDelta(content="\n\n✓ Harness test gate passed: " + ", ".join(f"`{c}`" for c in self.cfg.test_commands) + "\n")
+                                break
+                            summary = self._test_failure_summary(failures)
+                            if rounds_left <= 0:
+                                if turn is not None:
+                                    turn.land_blockers.append(f"harness test gate failed: {_short(summary, 200)}")
+                                yield StreamDelta(content=f"\n\n✗ Harness test gate failed: {summary}\n")
+                                break
+                            rounds_left -= 1
+                            yield StreamDelta(
+                                content=f"\n\n⚠ Harness test gate failed ({summary}) → sending the failures back to the Reviewer...\n\n"
+                            )
+                            feedback = self._test_feedback(failures)
+                            pre_fix_head = landing.rev_parse(cwd, "HEAD") if is_git else ""
+
+                            def _fix_prompt(cand: StageConfig, resumed: bool, retry: bool, _fb: str = feedback) -> tuple[str, str | None]:
+                                return _tree_prompt(cand, resumed, retry, feedback=_fb)
+
+                            fix = yield from self._run_stage_attempts(
+                                stage,
+                                stage_num=stage_num,
+                                total_stages=total_stages,
+                                session_id=session_id,
+                                cwd=cwd,
+                                cancel_event=cancel_event,
+                                build_prompt=_fix_prompt,
+                                show_content=is_final_stage,
+                                own_worktree=own,
+                                pre_snap="",
+                            )
+                            yield from self._guard_stage_writes(stage, cwd, pre_fix_head, own, turn)
+                            if fix.get("cancelled") or (cancel_event is not None and cancel_event.is_set()):
+                                if own and cur_snap:
+                                    yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat")
+                                return
+                            if not fix.get("succeeded"):
+                                if turn is not None:
+                                    turn.land_blockers.append(f"harness test gate failed: {_short(summary, 200)}")
+                                yield StreamDelta(
+                                    content=f"\n\n✗ Harness test gate failed ({summary}) and the fix round did not finish: {fix.get('error')}\n"
+                                )
+                                break
+                            _note_usage(stage.name + " (test fix)", str(fix.get("provider")), fix.get("usage"))
+                            stage_output = str(fix.get("output") or "").strip()
+                            review_texts = [stage_output]
+                            verdict, _line = landing.parse_review_verdict(stage_output)
+                    if turn is not None:
+                        self._note_stage_for_landing(turn, stage, branch_texts=review_texts, branch_errors=branch_errors)
+
+                if turn is not None and stage.mode != "review":
+                    self._note_stage_for_landing(turn, stage, branch_texts=branch_texts, branch_errors=branch_errors)
+
+                cur_snap = self._snapshot(cwd) if own else ""
+                _save(
+                    next_idx=idx + 1,
+                    plan_text=plan_text,
+                    plan_path=str(plan_path or ""),
+                    exec_summary=exec_summary,
+                    last_reverted=list(last_reverted_paths),
+                    fanout_offer=fanout_offer,
+                    wrote=run_wrote,
+                    snapshot=cur_snap,
                 )
-                return
+
+            if turn is not None:
+                turn.completed = True
+            _save(status=TURN_DONE, next_idx=total_stages, error="")
+            final_usage = _final_usage()
+            if final_usage:
+                yield StreamDelta(usage=final_usage)
+        except Exception as exc:  # noqa: BLE001 - a harness bug must still end the turn cleanly
+            import traceback
+
+            self._log("pipeline error:\n" + traceback.format_exc())
+            stage_name = stages[idx].name if 0 <= idx < total_stages else "?"
+            error = f"harness error {type(exc).__name__}: {_short(str(exc), 300)}"
+            if self._own_worktree(turn, cwd) and cur_snap:
+                try:
+                    yield from self._restore_partial(cwd, cur_snap, f"failed {stage_name}", turn.slug if turn else "chat")
+                except Exception:  # noqa: BLE001
+                    pass
+            if record is not None:
+                _save(status=TURN_FAILED, error=error, next_idx=max(int(record.get("next_idx", idx) or 0), 0))
+            yield StreamDelta(
+                content=(
+                    f"\n\n✗ Stopped at Stage {idx + 1}/{total_stages} · {stage_name}: {error}. Nothing was landed. "
+                    f"Reply `continue` to retry from there."
+                )
+            )
+        finally:
+            if record is not None and record.get("status") == TURN_RUNNING:
+                if self._shutting_down:
+                    _save(status=TURN_INTERRUPTED, error="the harness was stopped while this turn was running")
+                elif cancel_event is not None and cancel_event.is_set():
+                    _save(status=TURN_CANCELLED, error="stopped (Stop pressed or the connection closed)")
+                else:
+                    _save(status=TURN_CANCELLED, error="the turn ended early")
+
+    def _run_isolated_turn(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        session_id: str,
+        cancel_event: threading.Event | None,
+        opts: _RunOptions | None = None,
+    ) -> Iterator[StreamDelta]:
+        opts = opts or _RunOptions(model=model)
+        turn = self._open_turn(session_id)
+        try:
+            yield from self._prepare_turn(turn)
+
+            if model in self.cfg.single_models:
+                stage = self._single_stage(model, opts)
+                writes = _stage_writes(stage)
+                if writes and not (yield from self._ensure_turn_worktree(turn, cancel_event)):
+                    return
+                had_error = False
+                for delta in self._run_single_model(stage, messages, session_id, turn.cwd, cancel_event):
+                    had_error = had_error or delta.is_error
+                    yield delta
+                if writes and not had_error:
+                    turn.wrote = True
+                    turn.completed = True
+            else:
+                stages = self.cfg.pipelines[model]
+                if opts.gate_only:
+                    main_stages = self._main_stages(stages)
+                    if main_stages is None:
+                        yield StreamDelta(content=_NO_MAIN_GATE)
+                        return
+                    stages = main_stages
+                yield from self._run_pipeline(stages, messages, session_id, turn.cwd, cancel_event, turn=turn, opts=opts)
 
             if cancel_event is not None and cancel_event.is_set():
                 return
+            if turn.completed and turn.wrote and turn.in_worktree:
+                yield from self._commit_and_land(turn, model, messages, cancel_event)
+        finally:
+            self._close_turn(turn)
 
-            if captured_session_id:
-                active_session_key = _provider_session_key(active_provider, stage.mode)
-                self.sessions.set_provider_session(session_id, active_session_key, captured_session_id)
-                if run_meta.get("slot_id"):
-                    self.sessions.set_provider_session(
-                        session_id, active_session_key + "@slot", run_meta["slot_id"]
-                    )
-
-            _add_usage(total_usage, stage_usage)
-            stage_output = "".join(stage_content_chunks).strip()
-
-            if stage.mode == "gate":
-                if routing_override != "force_qa" and FORWARD_MARKER in stage_output and not is_final_stage:
-                    yield StreamDelta(
-                        reasoning="\n↳ Dev task → forwarding verbatim to Planner...\n"
-                    )
-                    continue
-                clean_output = stage_output.replace(FORWARD_MARKER, "").strip()
-                yield StreamDelta(
-                    content=clean_output,
-                    usage=total_usage or None,
-                )
-                return
-
-            if stage.mode == "plan":
-                plan_text = stage_output
-                safe_slug = _safe_session_slug(session_id)
-                plans_dir = cwd / ".harness_tree" / "plans"
-                plans_dir.mkdir(parents=True, exist_ok=True)
-                _ensure_git_exclude(cwd, ".harness_tree/")
-                plan_path = plans_dir / f"{safe_slug}.md"
-                try:
-                    plan_path.write_text(plan_text + "\n", encoding="utf-8")
-                except OSError as exc:
-                    yield StreamDelta(
-                        reasoning=f"\n⚠ Could not write plan file {plan_path}: {exc}\n"
-                    )
-
-                if QUESTION_MARKER in plan_text:
-                    question_text = _extract_user_question(plan_text)
-                    yield StreamDelta(
-                        content=question_text,
-                        usage=total_usage or None,
-                    )
-                    return
-                fanout_offer = self._fanout_offered(stages, idx)
-
-            elif stage.mode == "exec":
-                exec_summary = stage_output
-                last_reverted_paths = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
-                if last_reverted_paths:
-                    yield StreamDelta(
-                        reasoning=(
-                            "\n🛡 Reverted forbidden path(s) after Executor: "
-                            + ", ".join(last_reverted_paths)
-                            + "\n"
-                        )
-                    )
-
-            elif stage.mode == "review":
-                reverted = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
-                if reverted:
-                    notice = (
-                        "\n🛡 Reverted forbidden path(s) after Reviewer: "
-                        + ", ".join(reverted)
-                        + "\n"
-                    )
-                    yield StreamDelta(reasoning=notice, content=f"\n{notice.strip()}\n")
-
-            if turn is not None:
-                self._note_stage_for_landing(turn, stage, branch_texts=[stage_output])
-
-        if turn is not None:
-            turn.completed = True
-
-        if total_usage:
-            yield StreamDelta(usage=total_usage)
+    def _single_stage(self, model: str, opts: _RunOptions) -> StageConfig:
+        stage = self.cfg.single_models[model]
+        if opts.chat_role == "main" and _stage_writes(stage):
+            # The main chat never edits code, whatever model Hermes picked for it.
+            return replace(stage, mode="plan", sandbox="read-only")
+        return stage
 
     def run_stream(
         self,
@@ -2751,43 +3881,81 @@ class HarnessOrchestrator:
         *,
         session_id: str = "",
         cancel_event: threading.Event | None = None,
+        chat_role: str = "",
+        fingerprint: str = "",
     ) -> Iterator[StreamDelta]:
-        """Run either a single native CLI model or a multi-stage pipeline and stream deltas."""
+        """Run either a single native CLI model or a multi-stage pipeline and stream deltas.
+
+        ``chat_role`` is ``"main"`` (answers only; dev tasks get the here/new question),
+        ``"task"`` (first message straight to the Planner) or ``""`` (gate, then tree).
+        """
         active_session_id = session_id.strip() or f"sess-{uuid.uuid4().hex[:12]}"
-        if self._isolation_active() and (
-            model in self.cfg.single_models or model in self.cfg.pipelines
-        ):
-            yield from self._run_isolated_turn(model, messages, active_session_id, cancel_event)
+        role = str(chat_role or "").strip().lower()
+        opts = _RunOptions(
+            model=model,
+            chat_role=role if role in {"main", "task"} else "",
+            fingerprint=fingerprint or turn_fingerprint(model, messages),
+            run_id=uuid.uuid4().hex[:16],
+        )
+        with self._turns_lock:
+            self._running_chats[active_session_id] = self._running_chats.get(active_session_id, 0) + 1
+        content_log: list[str] = []
+        try:
+            for delta in self._dispatch(model, messages, active_session_id, cancel_event, opts):
+                if delta.content:
+                    content_log.append(delta.content)
+                yield delta
+        finally:
+            with self._turns_lock:
+                count = self._running_chats.get(active_session_id, 1) - 1
+                if count <= 0:
+                    self._running_chats.pop(active_session_id, None)
+                else:
+                    self._running_chats[active_session_id] = count
+            if content_log:
+                record = self.turn_states.load(active_session_id)
+                if record.get("run_id") == opts.run_id:
+                    text = "".join(content_log).strip()
+                    self.turn_states.update(active_session_id, final_text=text[-_MAX_RECORD_TEXT:])
+
+    def _dispatch(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        session_id: str,
+        cancel_event: threading.Event | None,
+        opts: _RunOptions,
+    ) -> Iterator[StreamDelta]:
+        if model not in self.cfg.single_models and model not in self.cfg.pipelines:
+            available = sorted(list(self.cfg.pipelines.keys()) + list(self.cfg.single_models.keys()))
+            yield StreamDelta(
+                is_error=True,
+                error_text=f"Unknown model {model!r}. Available models: {', '.join(available)}",
+            )
+            return
+        if model in self.cfg.pipelines:
+            reply, messages = self._route(model, messages, session_id, opts)
+            if reply is not None:
+                yield StreamDelta(content=reply)
+                return
+
+        if self._isolation_active():
+            yield from self._run_isolated_turn(model, messages, session_id, cancel_event, opts)
             return
 
-        cwd, worktree_note = self._resolve_cwd(active_session_id)
+        cwd, worktree_note = self._resolve_cwd(session_id)
         if worktree_note:
             yield StreamDelta(reasoning=worktree_note)
 
         if model in self.cfg.single_models:
-            yield from self._run_single_model(
-                self.cfg.single_models[model],
-                messages,
-                active_session_id,
-                cwd,
-                cancel_event,
-            )
+            yield from self._run_single_model(self._single_stage(model, opts), messages, session_id, cwd, cancel_event)
             return
 
-        if model in self.cfg.pipelines:
-            yield from self._run_pipeline(
-                self.cfg.pipelines[model],
-                messages,
-                active_session_id,
-                cwd,
-                cancel_event,
-            )
-            return
-
-        available = sorted(list(self.cfg.pipelines.keys()) + list(self.cfg.single_models.keys()))
-        yield StreamDelta(
-            is_error=True,
-            error_text=(
-                f"Unknown model {model!r}. Available models: {', '.join(available)}"
-            ),
-        )
+        stages = self.cfg.pipelines[model]
+        if opts.gate_only:
+            main_stages = self._main_stages(stages)
+            if main_stages is None:
+                yield StreamDelta(content=_NO_MAIN_GATE)
+                return
+            stages = main_stages
+        yield from self._run_pipeline(stages, messages, session_id, cwd, cancel_event, opts=opts)

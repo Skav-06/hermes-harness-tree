@@ -218,10 +218,14 @@ with tempfile.TemporaryDirectory(prefix="htree_git_") as td:
           f"reverted={reverted}")
 
 ex_cfg = load_config(ROOT / "config.example.yaml")
-check("config.example.yaml loads cleanly with 3-stage harness-tree and 6 single models",
+check("config.example.yaml loads cleanly with 3-stage harness-tree and its 5 single models (file replaces presets)",
       "harness-tree" in ex_cfg.pipelines
       and len(ex_cfg.pipelines["harness-tree"]) == 3
-      and len(ex_cfg.single_models) >= 6,
+      and len(ex_cfg.single_models) == 5
+      and "claude-fable" not in ex_cfg.single_models
+      and ex_cfg.stage_timeouts["review"] == 5400.0
+      and ex_cfg.detach_policy == "cancel"
+      and ex_cfg.context_length == 1_000_000,
       f"pipelines={list(ex_cfg.pipelines)} singles={list(ex_cfg.single_models)}")
 
 
@@ -344,9 +348,13 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
         # /v1/models check
         mods = json.loads(urllib.request.urlopen(urllib.request.Request(f"{base}/v1/models", headers=hdrs), timeout=10).read())
         mod_ids = {m["id"] for m in mods["data"]}
-        check("/v1/models lists harness-tree and native single models",
-              {"harness-tree", "codex-plan", "agy-neon-xhigh", "claude-opus", "claude-fable"}.issubset(mod_ids),
+        check("/v1/models lists harness-tree and native single models (no stale claude-fable preset)",
+              {"harness-tree", "codex-plan", "agy-neon-xhigh", "claude-opus"}.issubset(mod_ids)
+              and "claude-fable" not in mod_ids,
               str(sorted(mod_ids)))
+        check("/v1/models advertises context_length on every entry (Hermes sizes its history from it)",
+              all(int(m.get("context_length") or 0) == cfg.context_length > 0 for m in mods["data"]),
+              str([m.get("context_length") for m in mods["data"]]))
 
         # Full 3-stage SSE streaming + agy-1 -> agy-2 429 auto-rollover
         req_sse = urllib.request.Request(
@@ -725,8 +733,10 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
                     ev = json.loads(ln[6:])
                     ae_content += (ev["choices"][0].get("delta") or {}).get("content") or ""
             check(
-                "CLI auth error emits exactly one [Harness Error] without duplicate lines",
-                ae_content.count("[Harness Error]") == 1
+                "CLI auth error ends the turn with exactly one clear failure line (stage + reason), no duplicates",
+                ae_content.count("✗ ") == 1
+                and "[Harness Error]" not in ae_content
+                and "Stage 1/" in ae_content
                 and "authentication failed or timed out" in ae_content,
                 f"content={ae_content!r}",
             )
@@ -2238,14 +2248,15 @@ with tempfile.TemporaryDirectory(prefix="htree_fan_") as td:
     g_rows = [json.loads(line) for line in fan_log.read_text(encoding="utf-8").splitlines() if line.strip()]
     plain_status = sorted(line[3:] for line in _g(plain_repo, "status", "--porcelain", "--untracked-files=all").stdout.splitlines())
     check(
-        "without isolation the fan-out uses <state_dir>/branch_worktrees, keeps agent commits, merges into the shared checkout",
+        "without isolation the fan-out uses <worktree_root>/.branches (not the auth mount), keeps agent commits, merges into the shared checkout",
         not g_err
         and "⇉ Fan-out: 3 parallel executors: ui, api, docs" in g_reason
         and len(g_rows) == 3
         and all(r["marker"] for r in g_rows)
-        and all(Path(r["cwd"]).resolve().parent == (plain_cfg.state_dir / "branch_worktrees").resolve() for r in g_rows)
+        and all(Path(r["cwd"]).resolve().parent == (plain_cfg.resolved_worktree_root / ".branches").resolve() for r in g_rows)
         and plain_status == ["api/pl.txt", "dirty_marker.txt", "docs/pl.txt", "ui/pl.txt"]
-        and not any((plain_cfg.state_dir / "branch_worktrees").iterdir()),
+        and not any((plain_cfg.resolved_worktree_root / ".branches").iterdir())
+        and not (plain_cfg.state_dir / "branch_worktrees").exists(),
         f"rows={g_rows} status={plain_status} err={g_err}",
     )
 
@@ -2481,9 +2492,10 @@ with tempfile.TemporaryDirectory(prefix="htree_fix_") as td:
         # Forbidden path the agent COMMITTED itself: reverted before the turn commit, never landed.
         f_reason, f_content, f_err = _iso_turn(fx_orch, "fx-tree", "r-forbid", "FEATURE=fb FORBID AGENT_COMMIT")
         check(
-            "forbidden path an agent committed itself is reverted before the turn commit and never lands",
+            "forbidden path an agent committed itself: the commit is undone right after the stage, the path reverted, never lands",
             not f_err
-            and "Reverted forbidden path(s) before committing: app/launcher.py" in f_content
+            and "made 1 commit(s) itself; undone" in f_reason
+            and "Reverted forbidden path(s) after Executor: app/launcher.py" in f_reason
             and "✓ Landed on v3.3" in f_content
             and _fx_origin("app/launcher.py") == "SAFE = True\n"
             and _fx_origin("fb.txt") == "fb\n"
@@ -2768,14 +2780,17 @@ with tempfile.TemporaryDirectory(prefix="htree_fanfix_") as td:
         m_reason, m_content, m_err = _iso_turn(ff_orch, "ff", "ff-mark", "FEATURE=mk SHARED_APPEND")
         mark_head = ff_orch.sessions.get("ff-mark").get("head_sha", "")
         check(
-            "fan-out conflict markers are reported by file, keep every package's files, and force FAIL (never land)",
+            "fan-out conflicts never leave conflict markers: the file is left as it was, reported by name, keep every package's files, force FAIL (never land)",
             not m_err
-            and "conflict markers in app.py" in m_reason
+            and "NOT applied (conflict with another branch's edits; left as before, no conflict markers): app.py" in m_reason
+            and ("branch api: app.py" in m_content or "branch ui: app.py" in m_content)
             and "Verdict forced to FAIL" in m_content
             and "↳ Pushed branch hermes/ff-mark (review FAIL, not landed)" in m_content
             and _ff_files("ff-mark") == ["api/mk.txt", "app.py", "ui/mk.txt"]
+            and "<<<<<<<" not in (ff_wt_root / "ff-mark" / "app.py").read_text(encoding="utf-8")
             and "<<<<<<<" not in _g(origin, "show", "v3.3:app.py").stdout
-            and "conflict markers left in app.py" in _g(main_repo, "log", "-1", "--format=%b", mark_head).stdout,
+            and ": app.py, patch at " in _g(main_repo, "log", "-1", "--format=%b", mark_head).stdout
+            and "patch was not fully applied (" in _g(main_repo, "log", "-1", "--format=%b", mark_head).stdout,
             f"reason={m_reason[-500:]!r} content={m_content[-300:]!r} files={_ff_files('ff-mark')}",
         )
 
@@ -2831,6 +2846,594 @@ with tempfile.TemporaryDirectory(prefix="htree_fanfix_") as td:
         )
     finally:
         ff_lander.close()
+
+
+# ---------------------------------------------------------------- 10. One agent failing never wrecks the tree (R1, R2/R3)
+
+from harness_tree import pipeline as _pl  # noqa: E402
+from harness_tree.config import _parse_stage_timeouts  # noqa: E402
+from harness_tree.pipeline import (  # noqa: E402
+    TurnStateStore,
+    gate_wants_tree,
+    new_chat_fallback,
+    parse_main_route,
+    report_usage,
+    route_question,
+    route_title,
+    turn_fingerprint,
+)
+from harness_tree.projectors import StreamDelta  # noqa: E402
+from harness_tree.turns import TurnManager  # noqa: E402
+
+# 10a. Pure helpers
+_rq = route_question("Fix the \"login\" {bug} in app.py\nand more lines")
+check(
+    "route question has the exact contract format (title one line, <= 60 chars, no quotes/braces)",
+    _rq == 'Dev task → do it here or in a new chat?\n\n::javy-route{title="Fix the login bug in app.py"}\n\nReply `here` or `new`.'
+    and len(route_title("x" * 200)) <= 60
+    and route_title("") == "Dev task",
+    repr(_rq),
+)
+_task_msgs = [
+    {"role": "user", "content": "add dark mode"},
+    {"role": "assistant", "content": route_question("add dark mode")},
+]
+_here = parse_main_route(_task_msgs + [{"role": "user", "content": "Here"}])
+_one = parse_main_route(_task_msgs + [{"role": "user", "content": "1"}])
+_new = parse_main_route(_task_msgs + [{"role": "user", "content": "new chat"}])
+check(
+    "main-chat route answers: here/1 → cut back to the task; new → fallback with the task; !new; bare new = nothing pending",
+    _here[0] == "here" and _here[1] == _task_msgs[:1] and _here[2] == "add dark mode"
+    and _one[0] == "here"
+    and _new == ("new", [], "add dark mode")
+    and parse_main_route([{"role": "user", "content": "!new build X"}]) == ("new", [], "build X")
+    and parse_main_route([{"role": "user", "content": "new"}])[0] == "nothing_pending"
+    and parse_main_route([{"role": "user", "content": "here"}])[0] == ""
+    and new_chat_fallback("build X") == "Couldn't open a new chat automatically. Click + next to Javy Editing and paste:\n\nbuild X",
+    f"{_here} {_new}",
+)
+check(
+    "gate forward marker is matched loosely (escaped, bold, bare) but not in plain prose",
+    all(gate_wants_tree(t) for t in ("[FORWARD_TO_TREE]", "\\[FORWARD\\_TO\\_TREE\\]", "**[FORWARD_TO_TREE]**", "FORWARD_TO_TREE", "`[forward_to_tree]`"))
+    and not gate_wants_tree("Here is how the tree forwards work.")
+    and not gate_wants_tree(""),
+)
+_big = report_usage(
+    [{"role": "user", "content": "x" * 4000}],
+    "answer",
+    {"prompt_tokens": 45_000_000, "completion_tokens": 10, "total_tokens": 45_000_010, "stages": [{"stage": "Reviewer"}]},
+)
+check(
+    "usage: prompt_tokens is the request's size (never the CLIs' cumulative 45M); CLI totals go to harness_usage",
+    900 <= _big["prompt_tokens"] <= 1200
+    and _big["total_tokens"] == _big["prompt_tokens"] + _big["completion_tokens"]
+    and _big["harness_usage"]["cli_prompt_tokens"] == 45_000_000
+    and _big["harness_usage"]["stages"] == [{"stage": "Reviewer"}],
+    str(_big),
+)
+check(
+    "turn fingerprint ignores system prompts and a partial reply after the last user message",
+    turn_fingerprint("m", [{"role": "system", "content": "time 1"}, {"role": "user", "content": "hi"}])
+    == turn_fingerprint("m", [{"role": "system", "content": "time 2"}, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "par"}])
+    != turn_fingerprint("m", [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "hi"}]),
+)
+_cfg_st = HarnessConfig(workspace_dir=Path("/nonexistent"), state_dir=Path(tempfile.mkdtemp(prefix="htree_cfg_")))
+_orch_st = HarnessOrchestrator(_cfg_st, AccountPool(_cfg_st.state_dir / "a.json", auth_root=_cfg_st.state_dir / "auth"))
+_agy_stage = StageConfig(
+    name="Gate", provider="agy", model="gemini-4-carbon-medium", mode="gate", sandbox="read-only",
+    extra_settings={"useG1Credits": True},
+    fallback_providers=[{"provider": "codex", "model": "m"}, {"provider": "agy", "model": "gemini-x"}],
+)
+_cands = _orch_st._stage_candidates(_agy_stage)
+check(
+    "Google AI credits stay off on every agy candidate, fallbacks included (useG1Credits: false)",
+    [c.provider for c in _cands] == ["agy", "codex", "agy"]
+    and all(c.extra_settings.get("useG1Credits") is False for c in _cands if c.provider == "agy")
+    and "useG1Credits" not in _cands[1].extra_settings,
+    str([c.extra_settings for c in _cands]),
+)
+check(
+    "per-stage timeouts: defaults per mode, YAML overrides validated, the runner sees the stage's own limit",
+    _orch_st._stage_cfg("review").turn_timeout_s == 5400.0
+    and _orch_st._stage_cfg("gate").turn_timeout_s == 900.0
+    and _parse_stage_timeouts({"exec": 60})["exec"] == 60.0
+    and _parse_stage_timeouts({"exec": 60})["review"] == 5400.0,
+)
+try:
+    _parse_stage_timeouts({"bogus": 1})
+    check("stage_timeouts rejects unknown stage modes", False)
+except ValueError:
+    check("stage_timeouts rejects unknown stage modes", True)
+_store = SessionStore(_cfg_st.state_dir / "sess.json")
+_store.update("phys-1", codex="c-1", worktree="/w")
+check(
+    "SessionStore.adopt: a conversation id inherits the physical session's record once, never overwrites",
+    _store.adopt("conv-1", ["phys-1"]) == "phys-1"
+    and _store.get("conv-1").get("codex") == "c-1"
+    and _store.adopt("conv-1", ["phys-1"]) == "",
+)
+
+# 10b. End to end: failing stages, retries, resume, routing roles, harness test gate
+with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    (seed / "app").mkdir()
+    (seed / "app" / "launcher.py").write_text("SAFE = True\n", encoding="utf-8")
+    (seed / "check_ok.py").write_text(
+        "import sys\nfrom pathlib import Path\nif Path('bad.txt').exists():\n    print('bad.txt must not exist')\n    sys.exit(3)\nprint('ok')\n",
+        encoding="utf-8",
+    )
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+    rb = td_p / "bin"
+    rb.mkdir()
+    counters = td_p / "counters"
+    counters.mkdir()
+    calls = td_p / "calls.jsonl"
+    common = (
+        "import json, os, re, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1] if '-p' in sys.argv else sys.argv[-1]\n"
+        "req = prompt.split('User Request:')[-1]\n"
+        "m = re.search(r'FEATURE=(\\w+)', req)\n"
+        "feat = m.group(1) if m else 'none'\n"
+        f"def bump(tag):\n"
+        f"    p = Path({str(counters)!r}) / (tag + '-' + feat)\n"
+        "    n = int(p.read_text()) + 1 if p.exists() else 1\n"
+        "    p.write_text(str(n))\n"
+        "    return n\n"
+        f"def log(kind):\n"
+        f"    with open({str(calls)!r}, 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'kind': kind, 'feat': feat, 'cwd': os.getcwd()}) + '\\n')\n"
+    )
+    (rb / "codex").write_text(
+        "#!/usr/bin/env python3\n" + common +
+        "log('plan')\n"
+        "n = bump('plan')\n"
+        "if 'PLAN_WRITES_ONCE' in req and n == 1:\n"
+        "    Path('oops_' + feat + '.txt').write_text('planner wrote this\\n')\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'r-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Plan: do it.'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (rb / "agy").write_text(
+        "#!/usr/bin/env python3\n" + common +
+        "def emit(text, cid):\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+        "    if text:\n"
+        "        print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': text}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid}}), flush=True)\n"
+        "if '--mode' in sys.argv:\n"
+        "    log('gate')\n"
+        "    n = bump('gate')\n"
+        "    if 'GATE_EMPTY_ONCE' in req and n == 1:\n"
+        "        emit('', 'r-gate'); sys.exit(0)\n"
+        "    if 'Q_ONLY' in req:\n"
+        "        emit('Gate answer.', 'r-gate'); sys.exit(0)\n"
+        "    emit('\\\\[FORWARD\\\\_TO\\\\_TREE\\\\]' if 'ESCAPED' in req else '[FORWARD_TO_TREE]', 'r-gate')\n"
+        "    sys.exit(0)\n"
+        "log('exec')\n"
+        "n = bump('exec')\n"
+        "fails = int(re.search(r'EXEC_FAIL_(\\d)', req).group(1)) if re.search(r'EXEC_FAIL_(\\d)', req) else 0\n"
+        "if n <= fails:\n"
+        "    Path('partial_' + feat + '.txt').write_text('half done\\n')\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': 'r-exec'}}), flush=True)\n"
+        "    print('agent crashed', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "if 'HANG' in req:\n"
+        "    Path(feat + '_hang.txt').write_text('started\\n')\n"
+        "    time.sleep(30)\n"
+        "Path(feat + '.txt').write_text(feat + '\\n')\n"
+        "if 'MAKE_BAD' in req:\n"
+        "    Path('bad.txt').write_text('breaks the tests\\n')\n"
+        "emit('Executed.', 'r-exec')\n",
+        encoding="utf-8",
+    )
+    (rb / "claude").write_text(
+        "#!/usr/bin/env python3\n" + common +
+        "log('review')\n"
+        "n = bump('review')\n"
+        "def ev(text):\n"
+        "    print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': text}}}), flush=True)\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'r-rev'}), flush=True)\n"
+        "rfails = int(re.search(r'REVIEW_FAIL_(\\d)', req).group(1)) if re.search(r'REVIEW_FAIL_(\\d)', req) else 0\n"
+        "if n <= rfails:\n"
+        "    ev('Started reviewing')\n"
+        "    sys.exit(1)\n"
+        "if 'REVIEW_CRASH_ONCE' in req and n == 1:\n"
+        "    ev('Half a review')\n"
+        "    sys.exit(1)\n"
+        "if 'HARNESS TEST GATE FAILED' in prompt and 'STUBBORN' not in req and Path('bad.txt').exists():\n"
+        "    Path('bad.txt').unlink()\n"
+        "out = 'Reviewed.\\nHARNESS_REVIEW: PASS'\n"
+        "ev(out)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'r-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for name in ("codex", "agy", "claude"):
+        (rb / name).chmod(0o755)
+
+    r_gate = StageConfig(name="Gate", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate", sandbox="read-only")
+    r_plan = StageConfig(name="Planner", provider="codex", model="m", mode="plan", sandbox="read-only")
+    r_exec = StageConfig(name="Executor", provider="agy", model="m", mode="exec", sandbox="workspace-write")
+    r_review = StageConfig(name="Reviewer", provider="claude", model="m", mode="review", sandbox="workspace-write")
+    r_cfg = HarnessConfig(
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        land_wait_s=30.0,
+        forbidden_prefixes=["app/launcher.py"],
+        test_commands=["python3 check_ok.py"],
+        stage_retries=1,
+        cli_commands={name: str(rb / name) for name in ("codex", "agy", "claude")},
+        pipelines={"r-tree": [r_plan, r_exec, r_review], "r-gated": [r_gate, r_plan, r_exec, r_review]},
+        single_models={"agy-carbon-medium": r_gate},
+    )
+
+    def _new_orch() -> HarnessOrchestrator:
+        return HarnessOrchestrator(
+            r_cfg,
+            AccountPool(r_cfg.state_dir / "accounts.json", auth_root=r_cfg.state_dir / "auth"),
+            SessionStore(r_cfg.sessions_state_path),
+        )
+
+    r_orch = _new_orch()
+    r_wt_root = dev / ".hermes-worktrees"
+    r_lander = _FakeLander(r_cfg.land_queue_dir, main_repo, td_p / "land-tmp").start()
+
+    def _calls(kind: str, feat: str) -> int:
+        if not calls.is_file():
+            return 0
+        rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return sum(1 for row in rows if row["kind"] == kind and row["feat"] == feat)
+
+    def _turn(orch: HarnessOrchestrator, model: str, session: str, msgs: list[dict], role: str = "", cancel: threading.Event | None = None) -> tuple[str, str, list[str]]:
+        reasoning: list[str] = []
+        content: list[str] = []
+        errors: list[str] = []
+        for delta in orch.run_stream(model, msgs, session_id=session, chat_role=role, cancel_event=cancel):
+            reasoning.append(delta.reasoning or "")
+            content.append(delta.content or "")
+            if delta.is_error:
+                errors.append(delta.error_text)
+        return "".join(reasoning), "".join(content), errors
+
+    def _landed(slug: str) -> list[dict]:
+        return [req for req in r_lander.seen if req.get("session") == slug]
+
+    def _origin_has(path: str) -> bool:
+        return _g(origin, "cat-file", "-e", f"v3.3:{path}").returncode == 0
+
+    def _wt_status(slug: str) -> str:
+        return _g(r_wt_root / slug, "status", "--porcelain", "--untracked-files=all").stdout.strip()
+
+    try:
+        # A stage failing on every attempt: one clear line, nothing landed, worktree consistent.
+        t1 = [{"role": "user", "content": "FEATURE=fa EXEC_FAIL_2 build it"}]
+        a_reason, a_content, a_err = _turn(r_orch, "r-tree", "r-fail", t1)
+        a_rec = r_orch.turn_states.load("r-fail")
+        a_failed = sorted((r_wt_root / "r-fail" / ".harness_tree" / "failed").glob("*.patch")) if (r_wt_root / "r-fail").exists() else []
+        check(
+            "a stage failing on every attempt ends the turn with one clear line (stage + why), lands nothing, leaves the worktree clean",
+            not a_err
+            and a_content.count("✗ ") == 1
+            and "✗ Stopped at Stage 2/3 · Executor:" in a_content
+            and ("agent crashed" in a_content or "exit" in a_content)
+            and "Nothing was landed" in a_content
+            and "Reply `continue` to retry from the Executor (the plan is kept)" in a_content
+            and _calls("exec", "fa") == 2
+            and not _landed("r-fail")
+            and _wt_status("r-fail") == ""
+            and bool(a_failed)
+            and a_rec.get("status") == "failed"
+            and a_rec.get("next_idx") == 1
+            and a_rec.get("stage_name") == "Executor",
+            f"content={a_content[-400:]!r} rec={ {k: a_rec.get(k) for k in ('status', 'next_idx', 'stage_name', 'error')} } wt={_wt_status('r-fail')!r} failed={a_failed}",
+        )
+
+        # `continue` resumes from the Executor: the Planner is not re-run, the turn lands.
+        plans_before = _calls("plan", "fa")
+        t1b = t1 + [{"role": "assistant", "content": a_content}, {"role": "user", "content": "continue"}]
+        b_reason, b_content, b_err = _turn(r_orch, "r-tree", "r-fail", t1b)
+        check(
+            "`continue` resumes from the failed stage with the kept plan (Planner not re-run) and lands",
+            not b_err
+            and "↻ Resuming the last task from Stage 2/3 · Executor" in b_reason
+            and _calls("plan", "fa") == plans_before
+            and _calls("exec", "fa") == 3
+            and "✓ Landed on v3.3" in b_content
+            and _origin_has("fa.txt")
+            and not _origin_has("partial_fa.txt")
+            and r_orch.turn_states.load("r-fail").get("status") == "done",
+            f"reason={b_reason[-300:]!r} content={b_content[-300:]!r}",
+        )
+
+        # The Reviewer failing everywhere: the Executor's edits stay (last finished stage), `continue` reviews and lands them.
+        rv = [{"role": "user", "content": "FEATURE=rv REVIEW_FAIL_2"}]
+        rv_reason, rv_content, _ = _turn(r_orch, "r-tree", "r-rvfail", rv)
+        rv_status = _wt_status("r-rvfail")
+        rv_landed_first = len(_landed("r-rvfail"))
+        rv2_reason, rv2_content, _ = _turn(r_orch, "r-tree", "r-rvfail", rv + [{"role": "assistant", "content": rv_content}, {"role": "user", "content": "continue"}])
+        check(
+            "a Reviewer failing on every attempt keeps the Executor's work; `continue` re-runs only the Reviewer and lands it",
+            "✗ Stopped at Stage 3/3 · Reviewer:" in rv_content
+            and rv_status == "?? rv.txt"
+            and rv_landed_first == 0
+            and _calls("plan", "rv") == 1
+            and _calls("exec", "rv") == 1
+            and _calls("review", "rv") == 3
+            and "✓ Landed on v3.3" in rv2_content
+            and _origin_has("rv.txt"),
+            f"status={rv_status!r} content={rv_content[-200:]!r} then={rv2_content[-200:]!r}",
+        )
+
+        # The same turn sent again (client retry / regenerate) is never run twice.
+        execs_before = _calls("exec", "fa")
+        c_reason, c_content, c_err = _turn(r_orch, "r-tree", "r-fail", t1b)
+        check(
+            "a repeat of an already finished turn is replayed, not re-run (no second tree, no second land)",
+            c_content.startswith("↺ Already answered")
+            and "✓ Landed on v3.3" in c_content
+            and _calls("exec", "fa") == execs_before
+            and len(_landed("r-fail")) == 1,
+            f"content={c_content[:200]!r}",
+        )
+
+        # One failed attempt then success: the retry starts from a clean worktree, the turn lands.
+        d_reason, d_content, d_err = _turn(r_orch, "r-tree", "r-retry", [{"role": "user", "content": "FEATURE=rt EXEC_FAIL_1"}])
+        check(
+            "a crashed Executor is retried (another account when available) from the stage's start state; the turn lands",
+            not d_err
+            and "retrying agy" in d_reason
+            and "· retry 1" in d_reason
+            and _calls("exec", "rt") == 2
+            and "✓ Landed on v3.3" in d_content
+            and _origin_has("rt.txt")
+            and not _origin_has("partial_rt.txt"),
+            f"reason={d_reason[-500:]!r} content={d_content[-300:]!r}",
+        )
+
+        # The final stage dies mid-answer: the user sees why, the retry's answer follows, verdict lands.
+        e_reason, e_content, e_err = _turn(r_orch, "r-tree", "r-midans", [{"role": "user", "content": "FEATURE=ma REVIEW_CRASH_ONCE"}])
+        check(
+            "a final stage that dies mid-answer is retried; the answer says so and the retry's verdict counts",
+            not e_err
+            and "Half a review" in e_content
+            and "stopped mid-answer" in e_content
+            and "HARNESS_REVIEW: PASS" in e_content
+            and "✓ Landed on v3.3" in e_content,
+            f"content={e_content[-400:]!r}",
+        )
+
+        # A Planner that writes files breaks read-only: undone, retried, never committed.
+        f_reason, f_content, f_err = _turn(r_orch, "r-tree", "r-ro", [{"role": "user", "content": "FEATURE=ro PLAN_WRITES_ONCE"}])
+        check(
+            "a read-only stage that changes files fails that attempt, the change is undone, the retry runs, nothing leaks",
+            not f_err
+            and "read-only stage changed files (oops_ro.txt)" in f_reason
+            and _calls("plan", "ro") == 2
+            and "✓ Landed on v3.3" in f_content
+            and not _origin_has("oops_ro.txt")
+            and not (r_wt_root / "r-ro" / "oops_ro.txt").exists(),
+            f"reason={f_reason[-400:]!r} content={f_content[-200:]!r}",
+        )
+
+        # Harness test gate: failures go back to the Reviewer once, then pass.
+        g_reason, g_content, g_err = _turn(r_orch, "r-tree", "r-tests", [{"role": "user", "content": "FEATURE=tg MAKE_BAD"}])
+        check(
+            "the harness runs test_commands after a PASS review; failures go back to the Reviewer, the fix passes and lands",
+            not g_err
+            and "▶ Harness test: python3 check_ok.py" in g_reason
+            and "Harness test gate failed (`python3 check_ok.py` rc=3) → sending the failures back" in g_content
+            and "✓ Harness test gate passed" in g_content
+            and _calls("review", "tg") == 2
+            and "✓ Landed on v3.3" in g_content
+            and _origin_has("tg.txt")
+            and not _origin_has("bad.txt"),
+            f"content={g_content[-500:]!r}",
+        )
+        h_reason, h_content, h_err = _turn(r_orch, "r-tree", "r-tests2", [{"role": "user", "content": "FEATURE=tb MAKE_BAD STUBBORN"}])
+        check(
+            "tests still failing after the fix round fail the verdict (never lands)",
+            not h_err
+            and "✗ Harness test gate failed: `python3 check_ok.py` rc=3" in h_content
+            and "Verdict forced to FAIL" in h_content
+            and "harness test gate failed" in h_content
+            and not _origin_has("tb.txt"),
+            f"content={h_content[-400:]!r}",
+        )
+
+        # A harness restart mid-turn: the record says interrupted, `continue` finishes it without the Planner.
+        _turn(r_orch, "r-tree", "r-boot", [{"role": "user", "content": "FEATURE=bt EXEC_FAIL_2"}])
+        r_orch.turn_states.update("r-boot", status="running")
+        orch2 = _new_orch()
+        boot_rec = orch2.turn_states.load("r-boot")
+        plans_bt = _calls("plan", "bt")
+        i_reason, i_content, i_err = _turn(
+            orch2, "r-tree", "r-boot",
+            [{"role": "user", "content": "FEATURE=bt EXEC_FAIL_2"}, {"role": "assistant", "content": "…"}, {"role": "user", "content": "retry"}],
+        )
+        check(
+            "after a restart in-flight turns are marked interrupted; the next `retry` resumes them (Planner not re-run) and lands",
+            "r-boot" in orch2.interrupted_on_boot
+            and boot_rec.get("status") == "interrupted"
+            and _calls("plan", "bt") == plans_bt
+            and "✓ Landed on v3.3" in i_content
+            and _origin_has("bt.txt"),
+            f"rec={boot_rec.get('status')} content={i_content[-300:]!r}",
+        )
+
+        # R2: main chat answers itself; dev tasks get the route question; here/new.
+        g_before = _calls("gate", "none")
+        m_reason, m_content, m_err = _turn(r_orch, "r-gated", "r-main", [{"role": "user", "content": "Q_ONLY what does X do?"}], role="main")
+        check("main chat: a question is answered by the gate", m_content == "Gate answer." and _calls("gate", "none") == g_before + 1, repr(m_content))
+        mt = [{"role": "user", "content": "FEATURE=mn add a button"}]
+        n_reason, n_content, n_err = _turn(r_orch, "r-gated", "r-main", mt, role="main")
+        check(
+            "main chat: a dev task gets exactly the route question and nothing else runs",
+            n_content == route_question("FEATURE=mn add a button")
+            and _calls("plan", "mn") == 0
+            and _calls("exec", "mn") == 0,
+            repr(n_content),
+        )
+        mh = mt + [{"role": "assistant", "content": n_content}, {"role": "user", "content": "here"}]
+        o_reason, o_content, o_err = _turn(r_orch, "r-gated", "r-main", mh, role="main")
+        check(
+            "main chat: `here` runs the full tree on the pending task in the main chat (no second gate call)",
+            _calls("plan", "mn") == 1
+            and _calls("gate", "mn") == 1
+            and "✓ Landed on v3.3" in o_content
+            and _origin_has("mn.txt"),
+            f"content={o_content[-300:]!r}",
+        )
+        p_new = mt + [{"role": "assistant", "content": n_content}, {"role": "user", "content": "new"}]
+        _, p_content, _ = _turn(r_orch, "r-gated", "r-main2", p_new, role="main")
+        _, q_content, _ = _turn(r_orch, "r-gated", "r-main2", [{"role": "user", "content": "new"}], role="main")
+        check(
+            "main chat: `new` reaching the harness gets the paste fallback; a bare `new` with nothing pending says so",
+            p_content == new_chat_fallback("FEATURE=mn add a button")
+            and q_content == "Nothing pending; send `!new <task>`.",
+            f"{p_content!r} {q_content!r}",
+        )
+        main_solo_cfg_reason, main_solo_content, _ = _turn(r_orch, "r-tree", "r-main3", [{"role": "user", "content": "FEATURE=ms ESCAPED add a thing"}], role="main")
+        check(
+            "main chat on a pipeline without a gate stage uses main_gate_model as a read-only gate (escaped marker understood)",
+            main_solo_content == route_question("FEATURE=ms ESCAPED add a thing")
+            and _calls("gate", "ms") == 1
+            and _calls("plan", "ms") == 0,
+            repr(main_solo_content),
+        )
+
+        # R3: task chat — first message straight to the Planner, follow-ups through the gate.
+        tk = [{"role": "user", "content": "FEATURE=tk add a thing"}]
+        s_reason, s_content, _ = _turn(r_orch, "r-gated", "r-task", tk, role="task")
+        check(
+            "task chat: the first message skips the gate and goes straight to the Planner",
+            _calls("gate", "tk") == 0 and _calls("plan", "tk") == 1 and "✓ Landed on v3.3" in s_content,
+            f"reason={s_reason[-200:]!r}",
+        )
+        tk2 = tk + [{"role": "assistant", "content": s_content}, {"role": "user", "content": "FEATURE=tk Q_ONLY did it pass?"}]
+        u_reason, u_content, _ = _turn(r_orch, "r-gated", "r-task", tk2, role="task")
+        gate_rows = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines() if line.strip()]
+        check(
+            "task chat: follow-ups go through the gate, which also sees the tree's last report",
+            u_content == "Gate answer." and _calls("gate", "tk") == 1 and _calls("plan", "tk") == 1,
+            repr(u_content),
+        )
+        # After a failed turn, the next gate answer offers `continue` once.
+        _turn(r_orch, "r-gated", "r-offer", [{"role": "user", "content": "FEATURE=of EXEC_FAIL_2 do it"}], role="")
+        of1 = [{"role": "user", "content": "FEATURE=of EXEC_FAIL_2 do it"}, {"role": "assistant", "content": "✗"}, {"role": "user", "content": "Q_ONLY what happened?"}]
+        _, of_content, _ = _turn(r_orch, "r-gated", "r-offer", of1)
+        of2 = of1 + [{"role": "assistant", "content": of_content}, {"role": "user", "content": "Q_ONLY and now?"}]
+        _, of_content2, _ = _turn(r_orch, "r-gated", "r-offer", of2)
+        check(
+            "after a failed turn the next answer offers `continue` once (stage + why), not on every answer",
+            "Reply `continue` to resume it from there." in of_content
+            and "Stage 3/4 · Executor" in of_content
+            and of_content2 == "Gate answer.",
+            f"{of_content!r} {of_content2!r}",
+        )
+
+        # GATE_EMPTY_ONCE: an empty gate answer is a failed attempt, retried.
+        v_reason, v_content, _ = _turn(r_orch, "r-gated", "r-gempty", [{"role": "user", "content": "FEATURE=ge GATE_EMPTY_ONCE do it"}])
+        check(
+            "an empty gate answer counts as a failure: retried, then the tree runs",
+            "returned no output" in v_reason and _calls("gate", "ge") == 2 and _calls("plan", "ge") == 1,
+            f"reason={v_reason[-300:]!r}",
+        )
+
+        # 10c. TurnManager: attach/replay, busy, status, stop, detach → cancel, shutdown → interrupted.
+        import dataclasses as _dc
+
+        tm_cfg = _dc.replace(r_cfg, detach_grace_s=0.6, heartbeat_s=1.0)
+        tm_orch = _new_orch()
+        tm = TurnManager(tm_orch, tm_cfg)
+        hang = [{"role": "user", "content": "FEATURE=hg HANG"}]
+        run1, reply1 = tm.open("tm-1", "r-tree", hang)
+        time.sleep(0.3)
+        run2, reply2 = tm.open("tm-1", "r-tree", hang)
+        run3, busy = tm.open("tm-1", "r-tree", hang + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "other"}])
+        _, status_reply = tm.open("tm-1", "r-tree", hang + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "status"}])
+        check(
+            "one turn per chat: a retry of the same turn attaches to it; a different message gets 'busy' (not run); status answers",
+            run1 is not None and run2 is run1 and run1.subscribers == 2
+            and run3 is None and "Still working on your previous request" in busy and "not run" in busy
+            and status_reply.startswith("⏳ Working:"),
+            f"busy={busy!r} status={status_reply!r}",
+        )
+        deadline = time.time() + 20
+        while time.time() < deadline and not (r_wt_root / "tm-1" / "hg_hang.txt").exists():
+            time.sleep(0.2)
+        _, stop_reply = tm.open("tm-1", "r-tree", hang + [{"role": "assistant", "content": "x"}, {"role": "user", "content": "stop"}])
+        tm.release(run1)
+        tm.release(run2)
+        replay = "".join((d.content or "") for d in tm.stream(run1) if d is not None)
+        tm_rec = tm_orch.turn_states.load("tm-1")
+        check(
+            "`stop` cancels the running turn (CLI killed), reports where it stopped, nothing lands, worktree clean, resumable",
+            stop_reply.startswith("⏹ Stopped (")
+            and "Executor" in stop_reply
+            and run1.done
+            and tm_rec.get("status") == "cancelled"
+            and not _landed("tm-1")
+            and _wt_status("tm-1") == "",
+            f"stop={stop_reply!r} rec={tm_rec.get('status')} wt={_wt_status('tm-1')!r} replay={replay[-200:]!r}",
+        )
+        run4, _ = tm.open("tm-2", "r-tree", [{"role": "user", "content": "FEATURE=dt HANG"}])
+        time.sleep(1.5)
+        tm.release(run4)  # client went away
+        TurnManager._wait_done(run4, 20)
+        check(
+            "a client that disconnects and does not come back within detach_grace_s gets its turn cancelled (no orphan agents)",
+            run4.done and run4.cancel_event.is_set() and tm_orch.turn_states.load("tm-2").get("status") == "cancelled",
+            str(tm_orch.turn_states.load("tm-2").get("status")),
+        )
+        run5, _ = tm.open("tm-3", "r-tree", [{"role": "user", "content": "FEATURE=sd HANG"}])
+        time.sleep(1.5)
+        tm.shutdown(timeout=20)
+        tail = "".join((d.content or "") for d in tm.stream(run5) if d is not None)
+        check(
+            "shutdown stops running turns, records them interrupted (resumable) and tells the client",
+            run5.done
+            and tm_orch.turn_states.load("tm-3").get("status") == "interrupted"
+            and "The harness is restarting" in tail,
+            f"rec={tm_orch.turn_states.load('tm-3').get('status')} tail={tail[-200:]!r}",
+        )
+
+        class _BoomOrch:
+            def run_stream(self, *a, **k):
+                yield StreamDelta(reasoning="starting")
+                raise RuntimeError("kaboom")
+
+            def _log(self, msg):
+                pass
+
+            def turn_status_line(self, key):
+                return ""
+
+            def begin_shutdown(self):
+                pass
+
+        boom = TurnManager(_BoomOrch(), tm_cfg)
+        brun, _ = boom.open("b-1", "r-tree", [{"role": "user", "content": "x"}])
+        btext = "".join((d.content or "") for d in boom.stream(brun) if d is not None)
+        check(
+            "a harness exception mid-turn still ends the turn with a clear answer (never a dead stream)",
+            brun.done and "Harness error (RuntimeError: kaboom)" in btext,
+            repr(btext),
+        )
+    finally:
+        r_lander.close()
 
 
 # ---------------------------------------------------------------- Report
