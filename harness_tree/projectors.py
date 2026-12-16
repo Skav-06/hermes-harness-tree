@@ -3,52 +3,22 @@
 from __future__ import annotations
 
 import json
-import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
-_HTTP_429_RE = re.compile(r"(?<!\d)429(?!\d)")
-
-_QUOTA_ERROR_PHRASES: tuple[str, ...] = (
-    "rate_limit",
-    "rate limit",
-    "rate-limit",
-    "usage limit",
-    "quota exceeded",
-    "exceeded your current quota",
-    "resource_exhausted",
-    "resource exhausted",
-    "insufficient credits",
-    "credit balance is too low",
-    "overloaded_error",
-    "too many requests",
-    "limit reached",
-    # Claude Code subscription caps: "You've hit your weekly limit · resets 11am (UTC)",
-    # "5-hour limit reached", "Claude usage limit reached".
-    "hit your weekly limit",
-    "hit your session limit",
-    "hit your limit",
-    "weekly limit",
-    "5-hour limit",
-    "session limit reached",
-)
-
-_AUTH_ERROR_PHRASES: tuple[str, ...] = (
-    "authentication failed",
-    "authentication required",
-    "not logged in",
-    "please run /login",
-    "invalid api key",
-    "invalid_api_key",
-    "unauthorized",
-    "oauth token",
-    "expired token",
-)
+from . import failures as _failures
+from .failures import StageFailure, is_auth_error, is_quota_or_rate_error, is_sandbox_error
 
 
 @dataclass
 class StreamDelta:
-    """Normalized incremental chunk produced from a provider CLI stream."""
+    """Normalized incremental chunk produced from a provider CLI stream.
+
+    ``restart``: the stage is starting over on another account or a fresh session, so any
+    content collected from it so far is void (callers should drop their buffered stage text).
+    ``error_kind``: failure kind for ``is_error`` deltas (see ``failures.KINDS``).
+    """
 
     reasoning: str = ""
     content: str = ""
@@ -56,28 +26,14 @@ class StreamDelta:
     usage: dict[str, int] | None = None
     is_error: bool = False
     error_text: str = ""
+    restart: bool = False
+    error_kind: str = ""
 
 
-class QuotaLimitError(RuntimeError):
-    """Raised when a provider CLI hits a quota, credit, or rate-limit boundary."""
+class QuotaLimitError(StageFailure):
+    """Raised when a provider CLI hits a quota, credit, or rate-limit boundary on every account."""
 
-
-def is_quota_or_rate_error(text: str) -> bool:
-    """Return True when ``text`` describes a real quota, credit, or HTTP 429 rate limit."""
-    if not text:
-        return False
-    lowered = str(text).lower()
-    if _HTTP_429_RE.search(lowered):
-        return True
-    return any(phrase in lowered for phrase in _QUOTA_ERROR_PHRASES)
-
-
-def is_auth_error(text: str) -> bool:
-    """Return True when ``text`` describes a CLI authentication or missing-login error."""
-    if not text:
-        return False
-    lowered = str(text).lower()
-    return any(phrase in lowered for phrase in _AUTH_ERROR_PHRASES)
+    default_kind = _failures.QUOTA
 
 
 def _collapse_inline(value: str, limit: int = 160) -> str:
@@ -229,8 +185,19 @@ def _extract_tool_target(
     return ""
 
 
+_SANDBOX_HINTS: tuple[str, ...] = ("bwrap", "approval request failed", "sandbox", "landlock")
+
+
 class BaseProjector:
-    """Base interface for provider-specific NDJSON stream projectors."""
+    """Base interface for provider-specific NDJSON stream projectors.
+
+    Besides deltas, a projector tracks how the run ended so the runner can judge it:
+    ``completed`` (a terminal success event was seen), ``fatal_error`` (a terminal failure
+    event), ``last_error`` (any error event, possibly a transient one the CLI recovered
+    from), ``sandbox_error`` (a tool call failed because the command sandbox could not
+    start) and ``non_json_tail`` (stdout lines that were not stream JSON, e.g. a usage
+    message or a crash trace).
+    """
 
     def __init__(self) -> None:
         self.session_id: str = ""
@@ -240,6 +207,11 @@ class BaseProjector:
             "total_tokens": 0,
         }
         self.last_error: str = ""
+        self.fatal_error: str = ""
+        self.completed: bool = False
+        self.sandbox_error: str = ""
+        self.non_json_lines: int = 0
+        self.non_json_tail: deque[str] = deque(maxlen=20)
 
     def feed_line(self, line: str) -> list[StreamDelta]:
         """Parse a single NDJSON line from stdout and return zero or more deltas."""
@@ -249,10 +221,44 @@ class BaseProjector:
         try:
             data = json.loads(stripped)
         except json.JSONDecodeError:
+            self._note_non_json(stripped)
             return []
         if not isinstance(data, dict):
+            self._note_non_json(stripped)
             return []
-        return self._handle_event(data)
+        deltas = self._handle_event(data)
+        if not self.sandbox_error:
+            lowered = stripped.lower()
+            if any(hint in lowered for hint in _SANDBOX_HINTS) and self._is_tool_output_event(data):
+                match = _failures._SANDBOX_RE.search(stripped.replace("\\n", " "))
+                if match is not None:
+                    snippet = stripped[max(0, match.start() - 40) : match.end() + 80]
+                    self.sandbox_error = "command sandbox failed: " + _collapse_inline(snippet, 220)
+                    deltas = list(deltas) + [
+                        StreamDelta(
+                            is_error=True,
+                            error_text=self.sandbox_error,
+                            session_id=self.session_id,
+                            error_kind=_failures.SANDBOX,
+                        )
+                    ]
+        return deltas
+
+    def _note_non_json(self, text: str) -> None:
+        self.non_json_lines += 1
+        self.non_json_tail.append(_collapse_inline(text, 300))
+
+    def _is_tool_output_event(self, data: dict[str, Any]) -> bool:
+        """True for events that carry tool/command results (where sandbox failures show)."""
+        return False
+
+    def run_error(self) -> str:
+        """The error that decided the run: a terminal failure, or an error never recovered from."""
+        if self.fatal_error:
+            return self.fatal_error
+        if self.last_error and not self.completed:
+            return self.last_error
+        return ""
 
     def flush(self) -> list[StreamDelta]:
         """Flush any buffered state at EOF."""
@@ -382,6 +388,7 @@ class CodexStreamProjector(BaseProjector):
             return self._handle_item(ev_type, item)
 
         if ev_type == "turn.completed":
+            self.completed = True
             usage = self._update_usage(data.get("usage"), accumulate=True)
             if usage is not None:
                 return [StreamDelta(session_id=self.session_id, usage=usage)]
@@ -391,6 +398,9 @@ class CodexStreamProjector(BaseProjector):
             err_source = data.get("error") if data.get("error") is not None else data
             err_text = _extract_error_text(err_source, fallback=f"Codex {ev_type}")
             self.last_error = err_text
+            if ev_type == "turn.failed":
+                self.fatal_error = err_text
+                self.completed = False
             return [
                 StreamDelta(
                     is_error=True,
@@ -400,6 +410,14 @@ class CodexStreamProjector(BaseProjector):
             ]
 
         return []
+
+    def _is_tool_output_event(self, data: dict[str, Any]) -> bool:
+        if str(data.get("type") or "") not in ("item.started", "item.updated", "item.completed"):
+            return False
+        item = data.get("item")
+        if not isinstance(item, dict):
+            return False
+        return str(item.get("type") or "") not in ("agent_message", "reasoning", "todo_list", "")
 
     def _handle_item(self, ev_type: str, item: dict[str, Any]) -> list[StreamDelta]:
         item_type = str(item.get("type") or "")
@@ -673,6 +691,8 @@ class AgyStreamProjector(BaseProjector):
             if err_obj or (status and status != "SUCCESS"):
                 err_text = _extract_error_text(err_obj, fallback=str(status)) if err_obj else str(status)
                 self.last_error = err_text
+                self.fatal_error = err_text
+                self.completed = False
                 return [
                     StreamDelta(
                         is_error=True,
@@ -682,6 +702,7 @@ class AgyStreamProjector(BaseProjector):
                     )
                 ]
 
+            self.completed = True
             fallback_content = ""
             if not self._emitted_any_content:
                 cand = res.get("text") or res.get("response")
@@ -712,6 +733,20 @@ class AgyStreamProjector(BaseProjector):
             ]
 
         return []
+
+    _TEXT_STEP_TYPES: frozenset[str] = frozenset(
+        {"thought", "thinking", "agent_response", "response", "text", "message", "assistant", ""}
+    )
+
+    def _is_tool_output_event(self, data: dict[str, Any]) -> bool:
+        event = str(data.get("event") or data.get("type") or "")
+        if event != "step_update":
+            return False
+        step = data.get("step_update")
+        if not isinstance(step, dict):
+            return False
+        step_type = str(step.get("step_type") or step.get("type") or "").lower()
+        return step_type not in self._TEXT_STEP_TYPES
 
 
 @dataclass
@@ -797,6 +832,11 @@ class ClaudeStreamProjector(BaseProjector):
         if ev_type == "result":
             return self._handle_result(data)
 
+        if ev_type == "user":
+            # Tool results; nothing to show, but sandbox failures are detected in feed_line.
+            self._capture_session_id(data)
+            return []
+
         if ev_type == "error":
             err_source = data.get("error") if data.get("error") is not None else data
             err_text = _extract_error_text(err_source, fallback="Claude CLI error")
@@ -810,6 +850,9 @@ class ClaudeStreamProjector(BaseProjector):
             ]
 
         return []
+
+    def _is_tool_output_event(self, data: dict[str, Any]) -> bool:
+        return str(data.get("type") or "") == "user"
 
     def _handle_stream_event(self, data: dict[str, Any]) -> list[StreamDelta]:
         self._capture_session_id(data)
@@ -1038,6 +1081,8 @@ class ClaudeStreamProjector(BaseProjector):
                 err_text = subtype or "Claude execution error"
 
             self.last_error = err_text
+            self.fatal_error = err_text
+            self.completed = False
             return [
                 StreamDelta(
                     is_error=True,
@@ -1047,6 +1092,7 @@ class ClaudeStreamProjector(BaseProjector):
                 )
             ]
 
+        self.completed = True
         content = ""
         res_text = data.get("result")
         if not self._emitted_any_content and isinstance(res_text, str) and res_text:
@@ -1079,8 +1125,10 @@ def make_projector(provider: str) -> BaseProjector:
 __all__ = [
     "StreamDelta",
     "QuotaLimitError",
+    "StageFailure",
     "is_quota_or_rate_error",
     "is_auth_error",
+    "is_sandbox_error",
     "BaseProjector",
     "CodexStreamProjector",
     "AgyStreamProjector",
