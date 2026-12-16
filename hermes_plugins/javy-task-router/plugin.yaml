@@ -1,0 +1,13 @@
+name: javy-task-router
+version: "1.0.0"
+manifest_version: 2
+requires_hermes: ">=0.22.5"
+description: "Javy Dev main chat: answering `new` to the harness's \"do it here or in a new chat?\" question (or sending `!new <task>`) opens a titled chat in the same profile, submits the task there as its first message and confirms in the main chat, without a model call. Every failure passes the message through to the harness."
+author: Skav-06
+license: MIT
+homepage: https://github.com/Skav-06/hermes-harness-tree
+provides_hooks:
+  - pre_llm_call
+tags:
+  - harness-tree
+  - routing
