@@ -1214,19 +1214,23 @@ def _stage_attempts(
                         sandbox_home.scratch_base(cfg.state_dir), stage.provider, env,
                         resume_id=active_resume_id,
                     )
-                except OSError as exc:
+                    inv.argv = wrap_readonly_sandbox(
+                        inv.argv, readonly_sandbox_dirs(cfg, cwd, ro_home.root), require=sandbox == "require"
+                    )
+                except Exception as exc:  # noqa: BLE001 - whatever broke, this is a sandbox failure
+                    # Not only OSError: a failure here must never look like a failed CLI run (the
+                    # pipeline would then fall back to an unsandboxed Planner).
+                    if ro_home is not None:
+                        ro_home.close()
                     raise _final(_fail(
                         F.SANDBOX,
-                        f"could not prepare the read-only stage's private home: {exc}",
+                        f"could not prepare the read-only stage's private home: {type(exc).__name__}: {exc}",
                         slot_id=sid,
                         rc=None,
                         attempts=attempt_no,
                         retry_same=False,
                     ))
                 env = ro_home.env
-                inv.argv = wrap_readonly_sandbox(
-                    inv.argv, readonly_sandbox_dirs(cfg, cwd, ro_home.root), require=sandbox == "require"
-                )
                 meta["readonly_sandbox"] = True
             elif sandbox == "require":
                 raise _final(_fail(
@@ -1241,6 +1245,7 @@ def _stage_attempts(
 
         if guard_snap is not None:
             meta["readonly_pending"] = True
+        res: _Attempt | None = None
         try:
             res = yield from _run_attempt(
                 cfg,
@@ -1254,8 +1259,12 @@ def _stage_attempts(
             )
         finally:
             if ro_home is not None:
-                for note in ro_home.close():
+                # Only this run's own transcript comes back: the resumed one, or the new session
+                # the CLI reported (set only when the run succeeded, as only then it is resumed).
+                reported = res.session_id if res is not None else ""
+                for note in ro_home.close(session_id=reported):
                     log.warning("stage=%s slot=%s read-only sandbox: %s", stage.name, sid or "-", note)
+        assert res is not None
         any_output = any_output or res.emitted_content or res.emitted_reasoning
         record = {
             "attempt": attempt_no,
