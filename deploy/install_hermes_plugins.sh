@@ -6,6 +6,8 @@
 #       (/home/javydev/.hermes):
 #         plugins/javy-task-router/                 general plugin (pre_llm_call: `new` -> new chat)
 #         plugins/model-providers/harness-tree/      model-provider plugin (repo root __init__.py)
+#         desktop-plugins/javy-route/plugin.js       "new chat / here" buttons for the Webapp
+#                                                    (phone and browser; polled, no restart)
 #       then enables javy-task-router in that profile with `hermes plugins enable` (the CLI writes
 #       config.yaml through Hermes's own admission path; the file is never edited here).
 #
@@ -44,7 +46,7 @@ DRY_RUN=0
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 CHANGED=0
 
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 log() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
@@ -74,7 +76,7 @@ if [ "$MODE" = "vps" ] && [ -z "${JAVY_PLUGINS_AS_TARGET:-}" ] && is_root && [ "
   mkdir -p "$STAGE_DIR/deploy" "$STAGE_DIR/hermes_plugins"
   cp "$REPO_ROOT/__init__.py" "$REPO_ROOT/plugin.yaml" "$STAGE_DIR/"
   cp "${BASH_SOURCE[0]}" "$STAGE_DIR/deploy/install_hermes_plugins.sh"
-  cp -R "$ROUTER_SRC" "$STAGE_DIR/hermes_plugins/"
+  cp -R "$ROUTER_SRC" "$DESKTOP_SRC" "$STAGE_DIR/hermes_plugins/"
   chmod -R a+rX,go-w "$STAGE_DIR"
   log "running as $TARGET_USER (files are written by the profile owner, never by root)"
   rc=0
@@ -183,10 +185,16 @@ install_vps() {
     install_file "$REPO_ROOT/__init__.py" "$provider_dst/__init__.py" 0644
     own_tree "$provider_dst"
   fi
+  # The Webapp (phone, browser) loads desktop plugins from the host's own desktop-plugins/.
+  check_desktop_js
+  local desktop_dst="$TARGET_HOME/desktop-plugins/$DESKTOP_NAME"
+  log "Webapp desktop plugin $DESKTOP_NAME:"
+  install_file "$DESKTOP_SRC/plugin.js" "$desktop_dst/plugin.js" 0644
+  own_tree "$desktop_dst"
   if [ -d "$TARGET_HOME/backups/javy-plugins" ]; then own_tree "$TARGET_HOME/backups/javy-plugins"; fi
   # Parent dirs this run may have created as root (Hermes writes into backups/ itself).
   if [ "$DRY_RUN" -eq 0 ] && is_root && id "$TARGET_USER" >/dev/null 2>&1; then
-    for dir in "$TARGET_HOME/plugins" "$TARGET_HOME/plugins/model-providers" "$TARGET_HOME/backups"; do
+    for dir in "$TARGET_HOME/plugins" "$TARGET_HOME/plugins/model-providers" "$TARGET_HOME/desktop-plugins" "$TARGET_HOME/backups"; do
       if [ -d "$dir" ] && [ "$(stat -c %u "$dir")" = "0" ]; then chown "$TARGET_USER:$TARGET_USER" "$dir"; fi
     done
   fi
@@ -212,9 +220,7 @@ install_vps() {
   fi
 }
 
-install_laptop() {
-  [ -n "$TARGET_HOME" ] || TARGET_HOME="${HERMES_HOME:-$HOME/.hermes}"
-  log "Desktop plugin -> $TARGET_HOME/desktop-plugins/$DESKTOP_NAME"
+check_desktop_js() {
   if command -v node >/dev/null 2>&1; then
     local tmp
     tmp="$(mktemp -d)"
@@ -222,6 +228,12 @@ install_laptop() {
     node --check "$tmp/plugin.mjs" || { rm -rf "$tmp"; die "syntax error in $DESKTOP_SRC/plugin.js"; }
     rm -rf "$tmp"
   fi
+}
+
+install_laptop() {
+  [ -n "$TARGET_HOME" ] || TARGET_HOME="${HERMES_HOME:-$HOME/.hermes}"
+  log "Desktop plugin -> $TARGET_HOME/desktop-plugins/$DESKTOP_NAME"
+  check_desktop_js
   [ "$DRY_RUN" -eq 1 ] || mkdir -p "$TARGET_HOME/desktop-plugins"
   install_file "$DESKTOP_SRC/plugin.js" "$TARGET_HOME/desktop-plugins/$DESKTOP_NAME/plugin.js" 0644
   log ""

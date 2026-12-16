@@ -2876,7 +2876,7 @@ from harness_tree.turns import TurnManager  # noqa: E402
 _rq = route_question("Fix the \"login\" {bug} in app.py\nand more lines")
 check(
     "route question has the exact contract format (title one line, <= 60 chars, no quotes/braces)",
-    _rq == 'Dev task → do it here or in a new chat?\n\n::javy-route{title="Fix the login bug in app.py"}\n\nReply `here` or `new`.'
+    _rq == 'Dev task → run it in a `new` chat or `here`?\n\n::javy-route{title="Fix the login bug in app.py"}'
     and len(route_title("x" * 200)) <= 60
     and route_title("") == "Dev task",
     repr(_rq),

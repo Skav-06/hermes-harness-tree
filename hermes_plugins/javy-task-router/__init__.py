@@ -3,7 +3,7 @@
 Flow (Javy Dev profile, harness-tree model provider):
 
 1. A dev task typed in the profile's hidden main chat ("Bot Chat") gets the harness reply
-   ``Dev task → do it here or in a new chat?`` with a ``::javy-route{title="…"}`` directive.
+   ``Dev task → run it in a `new` chat or `here`?`` with a ``::javy-route{title="…"}`` directive.
 2. The answer ``new`` (also ``n``, ``2``, ``new chat``) or ``!new <task>`` reaches this
    plugin's ``pre_llm_call`` hook before any model call. The hook opens a titled, visible
    chat in the same profile through the gateway's documented client route

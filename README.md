@@ -357,7 +357,8 @@ The Hermes plugin sends `harness_session_id` (physical session), `harness_conver
 `harness_chat_role`:
 
 - `main`: the gate answers questions and never edits code. A dev task gets
-  `Dev task → do it here or in a new chat?` with a `::javy-route{title="…"}` line. `here` runs the
+  `Dev task → run it in a `new` chat or `here`?` with a `::javy-route{title="…"}` line (buttons in
+  Desktop and the Webapp through the `javy-route` desktop plugin; typing the word works too). `here` runs the
   tree on that task in the main chat; `new` is handled by the Hermes router plugin (if it reaches the
   harness, the answer says how to open the chat by hand).
 - `task`: the first message goes straight to the Planner; follow-ups go through the gate, which

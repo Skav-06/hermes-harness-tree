@@ -315,9 +315,8 @@ def route_title(task: str) -> str:
 
 def route_question(task: str) -> str:
     return (
-        "Dev task → do it here or in a new chat?\n\n"
-        f'{ROUTE_DIRECTIVE}title="{route_title(task)}"}}\n\n'
-        "Reply `here` or `new`."
+        "Dev task → run it in a `new` chat or `here`?\n\n"
+        f'{ROUTE_DIRECTIVE}title="{route_title(task)}"}}'
     )
 
 

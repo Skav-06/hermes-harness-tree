@@ -270,8 +270,8 @@ def attach_fn_ok(deadline):
 WITHHELD_NEW = {"role": "user", "content": "[Message withheld: a pre_llm_call policy hook blocked it.]",
                 "display_metadata": {"withheld_prompt": "new"}}
 
-ROUTE_REPLY = ('Dev task → do it here or in a new chat?\n\n'
-               '::javy-route{title="Add dark mode toggle to settings"}\n\nReply `here` or `new`.')
+ROUTE_REPLY = ('Dev task → run it in a `new` chat or `here`?\n\n'
+               '::javy-route{title="Add dark mode toggle to settings"}')
 
 
 def main_history(answer: str = "new") -> list[dict]:
@@ -1080,11 +1080,14 @@ let tree = plugin.RouteButtons({ attrs: { title: 'Add "dark" {mode}\n now' }, se
 out.title = tree.props.title
 out.labels = tree.props.children.map(b => b.props.children)
 out.disabledOpen = tree.props.children.map(b => b.props.disabled)
+out.variants = tree.props.children.map(b => b.props.variant ?? 'default')
+out.tips = tree.props.children.map(b => b.props.title)
 press(tree, 'New chat')
 out.sentAfterNew = globalThis.__sent.slice()
 out.state = globalThis.__state
 tree = plugin.RouteButtons({ attrs: {}, sessionId: 'local-main', streaming: false })
 out.disabledAfterClick = tree.props.children.map(b => b.props.disabled)
+out.labelsAfterNew = tree.props.children.map(b => b.props.children)
 press(tree, 'Here')
 out.sentAfterDisabledClick = globalThis.__sent.length
 globalThis.__state = undefined
@@ -1130,7 +1133,10 @@ class DesktopPluginTests(unittest.TestCase):
         self.assertEqual(out["id"], "javy-route")
         self.assertEqual(out["area"], "transcript.directives")
         self.assertEqual(out["name"], "javy-route")
-        self.assertEqual(out["labels"], ["Here", "New chat"])
+        self.assertEqual(out["labels"], ["New chat", "Here"])
+        self.assertEqual(out["variants"], ["default", "outline"])
+        self.assertTrue(all(out["tips"]))
+        self.assertEqual(out["labelsAfterNew"], ["✓ New chat", "Here"])
         self.assertEqual(out["title"], "Add dark mode now")
         self.assertEqual(out["disabledOpen"], [False, False])
         self.assertEqual(out["sentAfterNew"], [["local-main", "new"]])
@@ -1194,6 +1200,8 @@ class InstallScriptTests(unittest.TestCase):
                              (ROUTER_PATH.parent / "plugin.yaml").read_bytes())
             self.assertEqual((provider_dir / "__init__.py").read_bytes(), (ROOT / "__init__.py").read_bytes())
             self.assertEqual(sorted(p.name for p in router_dir.iterdir()), ["__init__.py", "plugin.yaml"])
+            self.assertEqual((home / "desktop-plugins" / "javy-route" / "plugin.js").read_bytes(),
+                             DESKTOP_PATH.read_bytes())
             self.assertIn("hermes gateway restart", first.stdout)
             second = self.run_script("vps", "--hermes-home", str(home), "--no-enable")
             self.assertEqual(second.returncode, 0, second.stderr)
