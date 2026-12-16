@@ -779,8 +779,8 @@ def _tree_names(cwd: Path, sha: str) -> frozenset[str]:
     list it)."""
     try:
         proc = subprocess.run(
-            ["git", "ls-tree", "-r", "-z", "--name-only", sha],
-            cwd=str(cwd), capture_output=True, timeout=60,
+            landing.git_cmd("ls-tree", "-r", "-z", "--name-only", sha),
+            cwd=str(cwd), capture_output=True, timeout=60, env=landing.git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return frozenset()
@@ -4001,8 +4001,8 @@ class HarnessOrchestrator:
             return None
         try:
             add = subprocess.run(
-                ["git", "worktree", "add", "-q", "--detach", str(tmp), base_sha],
-                cwd=str(cwd), capture_output=True, text=True, timeout=120,
+                landing.git_cmd("worktree", "add", "-q", "--detach", str(tmp), base_sha),
+                cwd=str(cwd), capture_output=True, text=True, timeout=120, env=landing.git_env(),
             )
             if add.returncode != 0:
                 self._log(f"baseline checkout of {base_sha[:7]} failed: {_short(add.stderr, 200)}")
@@ -4017,10 +4017,11 @@ class HarnessOrchestrator:
             self._log(f"baseline check of `{cmd}` failed: {exc}")
             return None
         finally:
-            subprocess.run(["git", "worktree", "remove", "--force", str(tmp)], cwd=str(cwd),
-                           capture_output=True, timeout=60)
+            subprocess.run(landing.git_cmd("worktree", "remove", "--force", str(tmp)), cwd=str(cwd),
+                           capture_output=True, timeout=60, env=landing.git_env())
             shutil.rmtree(tmp, ignore_errors=True)
-            subprocess.run(["git", "worktree", "prune"], cwd=str(cwd), capture_output=True, timeout=60)
+            subprocess.run(landing.git_cmd("worktree", "prune"), cwd=str(cwd), capture_output=True, timeout=60,
+                           env=landing.git_env())
 
     def _test_baseline(self, turn: _ChatTurn | None, cwd: Path) -> str:
         """The commit this chat's work started from (where a failing test is re-checked)."""
