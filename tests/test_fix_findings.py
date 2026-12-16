@@ -459,6 +459,47 @@ sys.exit(1)
             "lint: problems found",
         ])
 
+    def test_left_cut_checkout_path_is_masked(self) -> None:
+        # lockdown_guard prints `G3 shut: {str(p)[-70:]}`: the tail can start in any folder
+        # of the checkout path. Base and chat paths have the same length, so both masks agree.
+        chat = "/w/wt/20261216_041200_7f3a21"
+        base = "/w/wt/.baselines/813ec8a52df"
+        a = pipeline._test_failure_lines("ok   G3 shut: 21/tools/x.py\n413 of 414", [chat])
+        b = pipeline._test_failure_lines("ok   G3 shut: nes/813ec8a52df/tools/x.py\n413 of 414", [base])
+        self.assertEqual(a, b)
+        self.assertEqual(pipeline._mask_left_cut_root("FAIL G9 drive/My Drive/b.zip", chat),
+                         "FAIL G9 drive/My Drive/b.zip")
+        self.assertEqual(pipeline._mask_left_cut_root("ok G3 shut: esting/tmp_test/x", chat),
+                         "ok G3 shut: esting/tmp_test/x")
+
+    def _left_cut_guard_run(self, chat: str) -> tuple[Env, str]:
+        # Shaped like tools/testing/lockdown_guard.py on v3.3: a pass line holding the last 70
+        # characters of a path inside the checkout, a G9 failure the base has too, a count.
+        env = self.env(test_fix_rounds=0)
+        guard = env.td / "guard.py"
+        guard.write_text(
+            "import os, sys\n"
+            "p = os.getcwd() + '/tools/testing/tmp_test/lockdown_guard/server/brands/acme/brand.json'\n"
+            "print('ok   G3 shut: ' + p[-70:])\n"
+            "print(\"FAIL G9 still covered ['drive/My Drive/Backups/b.zip']\")\n"
+            "print('413 of 414')\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        env.cfg.test_commands = [f"python3 {guard}"]
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, content = run(orch, chat, [{"role": "user", "content": "add feature b"}], chat_role="task")
+        return env, content
+
+    def test_identical_failure_waived_whatever_the_chat_id(self) -> None:
+        # Hermes ids end in 6 hex characters; about 4 in 10 end in two digits ("...7f3a21").
+        for chat in ("20261216_041200_a1b2c3", "20261216_041200_7f3a21"):
+            with self.subTest(chat=chat):
+                env, content = self._left_cut_guard_run(chat)
+                self.assertIn("not counted against this change", content)
+                self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], content)
+
     def test_noise_masks_never_merge_two_names(self) -> None:
         # Run-to-run noise is still masked: temp names, commit ids of one length, addresses.
         a = pipeline._test_failure_lines(

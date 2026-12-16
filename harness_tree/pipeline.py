@@ -789,6 +789,45 @@ def _tree_names(cwd: Path, sha: str) -> frozenset[str]:
     return _name_like_noise(p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p)
 
 
+_LEFT_CUT_BOUNDARY = re.compile(r"(?:^|(?<=[\s'\"`(\[=:,]))(?=[^\s/])")
+
+
+def _mask_left_cut_root(line: str, root: str) -> str:
+    """Mask a checkout path whose start was cut off. Where a token begins at a word boundary
+    (line start, blank, quote, bracket, ``=``, ``:`` or ``,``), the longest piece of it that
+    is a proper tail of ``root`` and ends right before a ``/`` (the path inside the checkout
+    goes on there) becomes ``<root>``. The cut can fall in any of the root's folders
+    (``nes/813ec8a52df/tools/...`` or ``21/tools/...``). Both checkouts' paths have the same
+    length (``_same_length_dir``), so the base's run and the change's run cut them at the same
+    place and both pieces mask to the same text."""
+    if "/" not in line or len(root) < 2:
+        return line
+    out: list[str] = []
+    pos = 0
+    for match in _LEFT_CUT_BOUNDARY.finditer(line):
+        start = match.start()
+        if start < pos:
+            continue
+        best = -1
+        slash = line.find("/", start)
+        while 0 < slash - start < len(root):
+            piece = line[start:slash]
+            if any(ch.isspace() for ch in piece):
+                break
+            if root.endswith(piece):
+                best = slash
+            slash = line.find("/", slash + 1)
+        if best < 0:
+            continue
+        out.append(line[pos:start])
+        out.append("<root>")
+        pos = best
+    if not out:
+        return line
+    out.append(line[pos:])
+    return "".join(out)
+
+
 def _test_failure_lines(text: str, roots: list[str], names: frozenset[str] = frozenset()) -> list[str]:
     """The lines of a test command's output that may report a failure, normalized.
 
@@ -815,6 +854,9 @@ def _test_failure_lines(text: str, roots: list[str], names: frozenset[str] = fro
             cut = line.rfind(root[:_TEST_ROOT_CUT_MIN])
             if cut >= 0 and root.startswith(line[cut:]):
                 line = line[:cut] + "<root>"
+        for root in variants:
+            # A tool that keeps only a path's tail (``str(p)[-70:]``) may start in the middle of it.
+            line = _mask_left_cut_root(line, root)
         for pattern, repl, name_like in _TEST_OUTPUT_NOISE:
             line = pattern.sub(lambda m, r=repl, n=name_like: _mask(m, r, n), line)
         line = " ".join(line.split())
@@ -4325,6 +4367,8 @@ class HarnessOrchestrator:
             usage_rows.append({"stage": stage_name, "provider": provider, **norm})
 
         idx = start_idx
+        exc_mark: int | None = None
+        exc_head = ""
         try:
             for idx in range(start_idx, total_stages):
                 stage = stages[idx]
@@ -4479,6 +4523,9 @@ class HarnessOrchestrator:
                 writes = _stage_writes(stage)
                 is_git = (cwd / ".git").exists()
                 pre_head = landing.rev_parse(cwd, "HEAD") if writes and is_git else ""
+                # What a harness error mid-stage undoes: this stage's edits and its landing problems.
+                exc_mark = len(turn.land_blockers) if turn is not None else 0
+                exc_head = pre_head
 
                 fanout_pkgs: list[fanout.WorkPackage] = []
                 branch_preambles: list[str] | None = None
@@ -4799,7 +4846,9 @@ class HarnessOrchestrator:
             error = f"harness error {type(exc).__name__}: {_short(str(exc), 300)}"
             if self._own_worktree(turn, cwd) and cur_snap:
                 try:
-                    yield from self._restore_partial(cwd, cur_snap, f"failed {stage_name}", turn.slug if turn else "chat", turn)
+                    undone = yield from self._restore_partial(cwd, cur_snap, f"failed {stage_name}", turn.slug if turn else "chat", turn)
+                    if exc_mark is not None:
+                        self._forget_undone_stage(turn, exc_mark, undone, cwd, exc_head)
                 except Exception:  # noqa: BLE001
                     pass
             if record is not None:
@@ -4845,6 +4894,7 @@ class HarnessOrchestrator:
                 own = writes and self._own_worktree(turn, turn.cwd)
                 start_snap = self._snapshot(turn.cwd) if own else ""
                 pre_head = landing.rev_parse(turn.cwd, "HEAD") if writes and (turn.cwd / ".git").exists() else ""
+                guard_mark = len(turn.land_blockers)
                 had_error = False
                 for delta in self._run_single_model(
                     stage, messages, session_id, turn.cwd, cancel_event, rollback_on_retry=own
@@ -4856,7 +4906,8 @@ class HarnessOrchestrator:
                 if had_error or _stopping(cancel_event):
                     if own and start_snap:
                         # Nothing half-done stays in the chat's worktree (saved as a patch).
-                        yield from self._restore_partial(turn.cwd, start_snap, f"failed {stage.name}", turn.slug, turn)
+                        undone = yield from self._restore_partial(turn.cwd, start_snap, f"failed {stage.name}", turn.slug, turn)
+                        self._forget_undone_stage(turn, guard_mark, undone, turn.cwd, pre_head)
                     return
                 if writes:
                     turn.wrote = True
