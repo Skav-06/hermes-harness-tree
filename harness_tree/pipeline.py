@@ -688,12 +688,15 @@ class HarnessOrchestrator:
     ) -> Iterator[StreamDelta]:
         session_key = _provider_session_key(stage.provider, stage.mode)
         resume_id = self.sessions.get_provider_session(session_id, session_key)
+        pinned_slot = self.sessions.get_provider_session(session_id, session_key + "@slot")
         prompt = _extract_user_prompt(messages, include_context=not bool(resume_id))
+        fresh_prompt = _extract_user_prompt(messages, include_context=True) if resume_id else None
         if not prompt:
             yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
             return
 
         captured_session_id = ""
+        run_meta: dict[str, Any] = {}
         try:
             for delta in stream_stage(
                 self.cfg,
@@ -703,6 +706,9 @@ class HarnessOrchestrator:
                 cwd,
                 resume_id=resume_id,
                 cancel_event=cancel_event,
+                preferred_slot_id=pinned_slot,
+                fresh_prompt=fresh_prompt,
+                meta=run_meta,
             ):
                 if delta.session_id:
                     captured_session_id = delta.session_id
@@ -713,6 +719,8 @@ class HarnessOrchestrator:
 
         if captured_session_id:
             self.sessions.set_provider_session(session_id, session_key, captured_session_id)
+            if run_meta.get("slot_id"):
+                self.sessions.set_provider_session(session_id, session_key + "@slot", run_meta["slot_id"])
 
         if stage.mode not in {"plan", "gate"} and self.cfg.forbidden_prefixes:
             reverted = enforce_forbidden_paths(cwd, self.cfg.forbidden_prefixes)
@@ -1241,11 +1249,17 @@ class HarnessOrchestrator:
                     yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
                     return
 
+                fresh_stage_prompt: str | None = None
                 if cand.mode == "gate":
                     stage_prompt = _build_gate_prompt(
                         user_prompt,
                         force_qa=(routing_override == "force_qa"),
                     )
+                    if resume_id:
+                        fresh_stage_prompt = _build_gate_prompt(
+                            _extract_user_prompt(messages, include_context=True),
+                            force_qa=(routing_override == "force_qa"),
+                        )
                 elif cand.mode == "plan":
                     stage_prompt = _build_planner_prompt(
                         user_prompt,
@@ -1280,6 +1294,7 @@ class HarnessOrchestrator:
                 stage_usage = None
                 captured_session_id = ""
                 active_provider = cand.provider
+                run_meta: dict[str, Any] = {}
 
                 try:
                     for delta in stream_stage(
@@ -1290,6 +1305,11 @@ class HarnessOrchestrator:
                         cwd,
                         resume_id=resume_id,
                         cancel_event=cancel_event,
+                        preferred_slot_id=self.sessions.get_provider_session(
+                            session_id, session_key + "@slot"
+                        ),
+                        fresh_prompt=fresh_stage_prompt if fresh_stage_prompt is not None else stage_prompt,
+                        meta=run_meta,
                     ):
                         if delta.session_id:
                             captured_session_id = delta.session_id
@@ -1346,6 +1366,10 @@ class HarnessOrchestrator:
             if captured_session_id:
                 active_session_key = _provider_session_key(active_provider, stage.mode)
                 self.sessions.set_provider_session(session_id, active_session_key, captured_session_id)
+                if run_meta.get("slot_id"):
+                    self.sessions.set_provider_session(
+                        session_id, active_session_key + "@slot", run_meta["slot_id"]
+                    )
 
             _add_usage(total_usage, stage_usage)
             stage_output = "".join(stage_content_chunks).strip()

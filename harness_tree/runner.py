@@ -6,6 +6,7 @@ import fnmatch
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -261,6 +262,19 @@ def _stderr_drainer(stream: Any, tail: deque[str]) -> None:
         pass
 
 
+_RESUME_NOT_FOUND_RE = re.compile(
+    r"(conversation|session|thread|rollout)[^\n]{0,80}not\s+found"
+    r"|no\s+(conversation|session|thread)[^\n]{0,20}found"
+    r"|(could\s+not|couldn't|unable\s+to|failed\s+to)\s+(find|load|resume)[^\n]{0,40}(conversation|session|thread|rollout)",
+    re.IGNORECASE,
+)
+
+
+def is_resume_not_found_error(text: str) -> bool:
+    """True when a CLI failed because the session it was asked to resume does not exist."""
+    return bool(text) and bool(_RESUME_NOT_FOUND_RE.search(text))
+
+
 def _slot_id(slot: AccountSlot | dict[str, Any]) -> str:
     if isinstance(slot, dict):
         return str(slot.get("id", ""))
@@ -276,8 +290,18 @@ def stream_stage(
     *,
     resume_id: str = "",
     cancel_event: threading.Event | None = None,
+    preferred_slot_id: str = "",
+    fresh_prompt: str | None = None,
+    meta: dict[str, Any] | None = None,
 ) -> Iterator[StreamDelta]:
-    """Execute a CLI stage, stream deltas live, and roll over accounts on quota errors."""
+    """Execute a CLI stage, stream deltas live, and roll over accounts on quota errors.
+
+    A resumed CLI session only exists inside the account home that created it, so a
+    resume is pinned to ``preferred_slot_id``. If that slot is unavailable, or the CLI
+    reports the session as not found, the stage restarts fresh with ``fresh_prompt``
+    (the prompt that carries the full chat context). ``meta['slot_id']`` reports the
+    slot that ran the stage so callers can pin the next resume to it.
+    """
     if not cwd.exists():
         raise FileNotFoundError(f"Working directory does not exist: {cwd}")
 
@@ -289,9 +313,19 @@ def stream_stage(
 
     registered_slots = pool.list_slots(provider=stage.provider) if pool is not None else []
     use_pool = len(registered_slots) > 0
-    max_attempts = len(registered_slots) if use_pool else 1
+    # +1 so a "resumed session not found" restart never costs the last account attempt.
+    max_attempts = (len(registered_slots) if use_pool else 1) + 1
     excluded_ids: set[str] = set()
     active_resume_id = resume_id
+    resume_retry_done = False
+    pinned_slot_id = preferred_slot_id.strip() if preferred_slot_id else ""
+
+    def _go_fresh() -> None:
+        nonlocal active_resume_id, prompt, pinned_slot_id
+        active_resume_id = ""
+        pinned_slot_id = ""
+        if fresh_prompt:
+            prompt = fresh_prompt
 
     for attempt in range(max_attempts):
         if cancel_event is not None and cancel_event.is_set():
@@ -299,11 +333,29 @@ def stream_stage(
 
         slot: AccountSlot | None = None
         if use_pool:
-            slot = pool.select_slot(
-                stage.provider,
-                allow_reserve=cfg.allow_reserve_accounts,
-                exclude_ids=excluded_ids,
-            )
+            slot = None
+            if active_resume_id and pinned_slot_id and pinned_slot_id not in excluded_ids:
+                # Exclude every other slot so select_slot returns the pinned one
+                # only if it is still eligible (not benched).
+                others = {
+                    _slot_id(s)
+                    for s in registered_slots
+                    if _slot_id(s) != pinned_slot_id
+                }
+                slot = pool.select_slot(
+                    stage.provider,
+                    allow_reserve=cfg.allow_reserve_accounts,
+                    exclude_ids=others | excluded_ids,
+                )
+                if slot is None:
+                    # The account that owns this conversation is benched or gone.
+                    _go_fresh()
+            if slot is None:
+                slot = pool.select_slot(
+                    stage.provider,
+                    allow_reserve=cfg.allow_reserve_accounts,
+                    exclude_ids=excluded_ids,
+                )
             if slot is None:
                 if attempt == 0:
                     raise QuotaLimitError(
@@ -314,6 +366,8 @@ def stream_stage(
                     f"[{stage.provider}] All eligible account slots exhausted."
                 )
 
+        if meta is not None:
+            meta["slot_id"] = _slot_id(slot) if slot is not None else ""
         cmd = build_cli_command(cfg, stage, prompt, resume_id=active_resume_id)
         if pool is not None:
             env = pool.build_env(slot, stage.provider)
@@ -465,6 +519,24 @@ def stream_stage(
             for part in (quota_error_text, non_quota_error_text, projector_error, stderr_text)
             if part
         ).strip()
+
+        failed = proc.returncode not in (0, None) or bool(non_quota_error_text) or bool(projector_error)
+        if (
+            failed
+            and active_resume_id
+            and not resume_retry_done
+            and not quota_error_text
+            and is_resume_not_found_error(combined_error)
+        ):
+            resume_retry_done = True
+            _go_fresh()
+            yield StreamDelta(
+                reasoning=(
+                    f"\n⟳ [{stage.provider}] Previous conversation not found on this account "
+                    "→ starting a fresh one with the chat history...\n"
+                )
+            )
+            continue
 
         is_quota = bool(quota_error_text) or (
             (proc.returncode not in (0, None) or bool(projector_error))
