@@ -58,9 +58,38 @@ git_author_email: "hermes-javy-dev@users.noreply.github.com"
 exec_fanout: "off"
 exec_fanout_max: 4
 
-# Execution watchdogs (seconds).
+# Execution watchdogs (seconds). A CLI silent for stall_timeout_s is killed; turn_timeout_s is
+# the default wall-clock limit of one CLI run, stage_timeouts overrides it per stage mode.
 stall_timeout_s: 300.0
 turn_timeout_s: 1800.0
+stage_timeouts:
+  gate: 900
+  plan: 3600
+  exec: 5400
+  review: 5400
+
+# When a stage fails (crash, stall, timeout, auth, quota, sandbox, empty output, a read-only
+# stage that changed files) it is tried again stage_retries more times (another account when
+# one is free), then on each fallback provider. If every attempt fails the turn stops with one
+# line naming the stage and why, nothing is committed or landed, the chat's worktree goes back
+# to where the last finished stage left it, and `continue` resumes from that stage.
+stage_retries: 1
+
+# A client that disconnects mid-turn (Stop pressed, stream cut): after detach_grace_s without a
+# reconnect the turn is cancelled ("cancel") or left to finish in the background ("finish").
+# A retry of the same turn attaches to it and replays its output; finished turns stay
+# replayable for replay_keep_s. heartbeat_s: SSE keep-alive comment interval.
+detach_policy: "cancel"
+detach_grace_s: 45
+replay_keep_s: 900
+heartbeat_s: 10
+
+# Context window advertised on /v1/models (Hermes sizes its own history against it).
+context_length: 1000000
+
+# Main chat (harness_chat_role "main"): answers through the pipeline's gate stage, or through
+# this single model as a read-only gate when the pipeline has none.
+main_gate_model: "agy-carbon-medium"
 
 # Multi-account quota rollover controls.
 # Slots marked `reserve: true` are only used when allow_reserve_accounts is true.
@@ -71,7 +100,22 @@ quota_cooldown_s: 3600.0
 cliproxy_url: ""
 cliproxy_api_key: ""
 
-# Relative path prefixes inside workspace_dir that automated stages may not modify.
+# Relative path prefixes (or globs) inside workspace_dir that automated stages may not modify.
+# Checked after every writing stage (uncommitted edits AND commits an agent made itself) and
+# again before a turn's commit. Plain paths that do not exist protect nothing: /v1/tree lists
+# them under "warnings" and the server logs them at start-up.
+# For the Javy app (javy-editing-v3) the guarded files are, for example:
+#   - "app/editreview/hermes/policy.py"
+#   - "app/editreview/lockdown.py"
+#   - "app/editreview/netguard.py"
+#   - "tools/linux/guards"
+#   - "tools/lockdown_pre.py"
+#   - "tools/linux/release.py"
+#   - "app/launcher.py"
+#   - "tools/py311_check.py"
+#   - "tools/testing/lockdown_guard.py"
+#   - "tools/testing/hermes_coverage.py"
+#   - "tools/testing/hermes_guard.py"
 forbidden_prefixes:
   - ".env"
   - ".env."
@@ -79,9 +123,16 @@ forbidden_prefixes:
   - ".git/hooks/"
   - ".github/workflows/"
 
-# Verification commands executed during the review/testing stage before finalizing changes.
+# Verification commands. The Reviewer is told to run them, and the harness itself runs every
+# one in the chat's worktree after a PASS review (shell, cwd = worktree, test_env added to the
+# environment, test_timeout_s each). Failures go back to the Reviewer up to test_fix_rounds
+# times; still failing = verdict FAIL (never lands). Use commands that work inside the runtime
+# image as written (e.g. the right interpreter and its dependencies).
 test_commands:
   - "pytest -q"
+test_timeout_s: 1200
+test_fix_rounds: 1
+test_env: {}
 
 # Binary names or absolute paths for each native coding CLI inside the runtime environment.
 cli_commands:
@@ -164,13 +215,6 @@ single_models:
     name: "Claude Opus Max"
     provider: "claude"
     model: "opus"
-    effort: "max"
-    mode: "exec"
-    sandbox: "workspace-write"
-  claude-fable:
-    name: "Claude Fable Max"
-    provider: "claude"
-    model: "fable"
     effort: "max"
     mode: "exec"
     sandbox: "workspace-write"
