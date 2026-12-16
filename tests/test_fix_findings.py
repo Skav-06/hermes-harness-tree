@@ -1,0 +1,679 @@
+#!/usr/bin/env python3
+"""Regression tests for the R1 review findings (a stage that stops must not wreck the tree).
+
+Every test drives the real orchestrator / TurnManager with the scriptable fake CLIs of
+``tests/fake_cli.py`` (plus a few extra modes) in temporary git repositories, with chat
+worktrees and auto-landing on. Nothing outside the temporary directories is touched; no
+model API is called.
+
+Run: ``python3 tests/test_fix_findings.py`` (or pytest).
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from harness_tree import pipeline, procs, runner  # noqa: E402
+from harness_tree import failures as F  # noqa: E402
+from harness_tree.accounts import AccountPool  # noqa: E402
+from harness_tree.config import HarnessConfig, StageConfig  # noqa: E402
+from harness_tree.pipeline import HarnessOrchestrator, SessionStore  # noqa: E402
+from harness_tree.turns import TurnManager  # noqa: E402
+
+EXTRA_MODES = '''elif MODE == "pass":
+    ok("Looks good.\\nHARNESS_REVIEW: PASS")
+elif MODE == "edit_a":
+    Path("feature_a.py").write_text("a = 1\\n", encoding="utf-8")
+    ok("did A")
+elif MODE == "edit_b":
+    Path("feature_b.py").write_text("b = 1\\n", encoding="utf-8")
+    ok("did B")
+elif MODE == "switch_edit":
+    git("checkout", "-q", "-b", "agent-branch")
+    Path("feature_a.py").write_text("a = 1\\n", encoding="utf-8")
+    ok("did A on my own branch")
+elif MODE == "edit_hang":
+    Path("app.py").write_text("print('half edit')\\n", encoding="utf-8")
+    session()
+    content("working")
+    while True:
+        time.sleep(0.2)
+elif MODE == "partial_fix":
+    Path("half_fix.py").write_text("x = 1\\n", encoding="utf-8")
+    session()
+    print("panic: fix round died", file=sys.stderr, flush=True)
+    sys.exit(2)
+elif MODE == "daemon":
+    child = subprocess.Popen(["sleep", "300"], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path(os.environ["FAKE_PIDFILE"]).write_text(str(child.pid), encoding="utf-8")
+    ok("started a daemon")
+elif MODE == "escape":
+    results = {}
+    for name, target in json.loads(os.environ["FAKE_TARGETS"]).items():
+        target = os.path.expandvars(target)
+        try:
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            Path(target).write_text("x", encoding="utf-8")
+            results[name] = "written"
+        except OSError as exc:
+            results[name] = type(exc).__name__
+    ok("ESCAPE=" + json.dumps(results, sort_keys=True))
+elif MODE == "prompt_file":'''
+
+PLANNER = StageConfig(name="Planner", provider="codex", model="astra", effort="high", mode="plan", sandbox="read-only")
+EXEC = StageConfig(name="Executor", provider="agy", model="neon", effort="high", mode="exec", sandbox="workspace-write")
+REV = StageConfig(name="Reviewer", provider="claude", model="opus", effort="high", mode="review", sandbox="workspace-write")
+GATE = StageConfig(name="Front-Door", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate",
+                   sandbox="read-only")
+BRANCH_A = StageConfig(name="A", provider="agy", model="neon", effort="high", mode="exec", sandbox="workspace-write")
+BRANCH_B = StageConfig(name="B", provider="codex", model="astra", effort="high", mode="exec", sandbox="workspace-write")
+FANOUT = dataclasses.replace(EXEC, branches=[BRANCH_A, BRANCH_B])
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _wait(pred: Callable[[], bool], timeout: float = 20.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.1)
+    return pred()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        return state != "Z"
+    except OSError:
+        return False
+
+
+class Env:
+    """A temp repo, fake codex/agy/claude, two accounts per provider, an orchestrator factory."""
+
+    def __init__(self, pipelines: dict[str, list[StageConfig]], **overrides: Any) -> None:
+        self.td = Path(tempfile.mkdtemp(prefix="htfix_"))
+        self.bins = self.td / "bin"
+        self.bins.mkdir()
+        src = (ROOT / "tests" / "fake_cli.py").read_text(encoding="utf-8")
+        assert 'elif MODE == "prompt_file":' in src
+        src = src.replace('elif MODE == "prompt_file":', EXTRA_MODES, 1)
+        for name in ("codex", "agy", "claude"):
+            (self.bins / name).write_text(src, encoding="utf-8")
+            (self.bins / name).chmod(0o755)
+        self.repo = self.td / "w" / "v3"
+        self.repo.mkdir(parents=True)
+        _git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "app.py").write_text("print('v1')\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+        cfg: dict[str, Any] = dict(
+            workspace_dir=self.repo, state_dir=self.td / "state",
+            cli_commands={p: str(self.bins / p) for p in ("codex", "agy", "claude")},
+            stall_timeout_s=60.0, turn_timeout_s=120.0, stage_retries=1,
+            pipelines=pipelines, single_models={}, worktree_isolation=True,
+            land_mode="auto", land_wait_s=0.5, base_branch="main",
+            # The fakes log next to their plan file inside this temp tree; the kernel write
+            # block for read-only stages has its own test below.
+            readonly_sandbox="off",
+        )
+        cfg.update(overrides)
+        self.cfg = HarnessConfig(**cfg)
+        self.pool = AccountPool(self.cfg.state_dir / "accounts.json", auth_root=self.cfg.state_dir / "auth")
+        for prov in ("codex", "agy", "claude"):
+            self.pool.add_slot(prov, f"{prov}-1", priority=10)
+            self.pool.add_slot(prov, f"{prov}-2", priority=20)
+        self.n = 0
+        self.plan_dir = self.td
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.td, ignore_errors=True)
+
+    def orch(self) -> HarnessOrchestrator:
+        return HarnessOrchestrator(self.cfg, self.pool, SessionStore(self.cfg.sessions_state_path))
+
+    def plan(self, **modes: list[str]) -> Path:
+        self.n += 1
+        path = self.plan_dir / f"plan{self.n}.json"
+        path.write_text(json.dumps(modes), encoding="utf-8")
+        os.environ["FAKE_PLAN"] = str(path)
+        return path
+
+    @staticmethod
+    def calls(plan: Path, provider: str | None = None) -> list[dict[str, Any]]:
+        log = plan.with_name(plan.name + ".log")
+        if not log.exists():
+            return []
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [r for r in rows if provider is None or r["provider"] == provider]
+
+    def unbench(self) -> None:
+        for prov in ("codex", "agy", "claude"):
+            for slot in (f"{prov}-1", f"{prov}-2"):
+                self.pool.unbench_slot(prov, slot)
+
+    def requests(self) -> list[dict[str, Any]]:
+        qdir = self.cfg.land_queue_dir
+        return [json.loads(p.read_text()) for p in sorted(qdir.glob("*.request.json"))] if qdir.is_dir() else []
+
+    @staticmethod
+    def worktree(orch: HarnessOrchestrator, chat: str) -> Path:
+        return Path(orch.sessions.get(chat)["worktree"])
+
+
+def run(orch: HarnessOrchestrator, chat: str, messages: list[dict[str, Any]], model: str = "t",
+        **kw: Any) -> tuple[str, str]:
+    reasoning, content = [], []
+    for delta in orch.run_stream(model, messages, session_id=chat, **kw):
+        reasoning.append(delta.reasoning or "")
+        content.append(delta.content or "")
+    return "".join(reasoning), "".join(content)
+
+
+def follow_up(first: str, answer: str, text: str) -> list[dict[str, str]]:
+    return [{"role": "user", "content": first}, {"role": "assistant", "content": answer},
+            {"role": "user", "content": text}]
+
+
+class FixFindingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.envs: list[Env] = []
+
+    def tearDown(self) -> None:
+        for env in self.envs:
+            env.cleanup()
+        os.environ.pop("FAKE_PLAN", None)
+
+    def env(self, pipelines: dict[str, list[StageConfig]] | None = None, **overrides: Any) -> Env:
+        env = Env(pipelines or {"t": [PLANNER, EXEC, REV]}, **overrides)
+        self.envs.append(env)
+        return env
+
+    # ------------------------------------------------------------------ finding 1: land blockers
+    def test_land_blockers_survive_continue_and_clear_after_full_pass(self) -> None:
+        env = self.env({"t": [PLANNER, FANOUT, REV]})
+        orch = env.orch()
+        env.plan(codex=["ok", "crash"], agy=["edit_a"], claude=["quota"])
+        _, c1 = run(orch, "chatB", [{"role": "user", "content": "build A and B"}], chat_role="task")
+        rec = orch.turn_states.load("chatB")
+        self.assertEqual(rec.get("status"), "failed", c1)
+        self.assertTrue(any("parallel branch" in b for b in rec.get("land_blockers", [])), rec.get("land_blockers"))
+
+        env.unbench()
+        p2 = env.plan(codex=["ok"], agy=["ok"], claude=["pass"])
+        _, c2 = run(orch, "chatB", follow_up("build A and B", c1, "continue"), chat_role="task")
+        self.assertEqual(env.calls(p2, "codex"), [], "the finished Planner must not run again")
+        self.assertIn("Verdict forced to FAIL", c2)
+        self.assertEqual([r["verdict"] for r in env.requests()], ["FAIL"])
+        self.assertIn("parallel branch", orch.sessions.get("chatB").get("land_blockers", ""))
+
+        # A later turn that is not a full Executor → Reviewer pass keeps the chat blocked...
+        # ...and one that is (Executor ran, Reviewer passed with the problems in its prompt) clears it.
+        p3 = env.plan(codex=["ok", "edit_b"], agy=["edit_a"], claude=["pass"])
+        _, c3 = run(orch, "chatB", follow_up("build A and B", c2, "now build B too"), chat_role="task")
+        prompts = [" ".join(r["argv"]) for r in env.calls(p3, "claude")]
+        self.assertTrue(any("parallel branch" in p for p in prompts), "the Reviewer is told about the open problem")
+        self.assertEqual(env.requests()[-1]["verdict"], "PASS", c3)
+        self.assertEqual(orch.sessions.get("chatB").get("land_blockers", ""), "")
+
+    # ------------------------------------------------------------------ finding 4: branch switch
+    def test_agent_branch_switch_is_healed(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["switch_edit"], claude=["pass"])
+        _, c1 = run(orch, "chatS", [{"role": "user", "content": "task one"}], chat_role="task")
+        wt = env.worktree(orch, "chatS")
+        branch = _git(wt, "branch", "--show-current")
+        self.assertTrue(branch.startswith("hermes/"), branch)
+        self.assertNotIn("left uncommitted", c1)
+        self.assertIn("feature_a.py", _git(wt, "show", "--name-only", "--format=", "HEAD"))
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], c1)
+
+        # A chat already stuck on another branch heals itself at the next turn.
+        _git(wt, "checkout", "-q", "-b", "stray")
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, c2 = run(orch, "chatS", follow_up("task one", c1, "task two"), chat_role="task")
+        self.assertEqual(_git(wt, "branch", "--show-current"), branch)
+        self.assertNotIn("left uncommitted", c2)
+        self.assertIn("feature_b.py", _git(wt, "show", "--name-only", "--format=", "HEAD"))
+
+    # ------------------------------------------------------------------ findings 6/11: fix round
+    def test_failed_test_fix_round_is_undone(self) -> None:
+        env = self.env(test_commands=["test ! -f feature_a.py"], test_fix_rounds=1)  # this change breaks it
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass", "partial_fix"])
+        run(orch, "chatF", [{"role": "user", "content": "add feature a"}], chat_role="task")
+        wt = env.worktree(orch, "chatF")
+        self.assertFalse((wt / "half_fix.py").exists(), "half-done fix edits must not stay")
+        committed = _git(wt, "show", "--name-only", "--format=", "HEAD")
+        self.assertIn("feature_a.py", committed)
+        self.assertNotIn("half_fix.py", committed)
+        saved = list((wt / ".harness_tree" / "failed").glob("*.patch"))
+        self.assertTrue(any("half_fix.py" in p.read_text() for p in saved), saved)
+        self.assertEqual(env.requests()[-1]["verdict"], "FAIL")
+
+    # ------------------------------------------------------------------ finding 22: box-broken tests
+    def test_test_failing_on_the_base_too_does_not_block(self) -> None:
+        # A gate the box cannot run (missing package): it fails on the fork point as well.
+        env = self.env(test_commands=["python3 -c 'import definitely_missing_module_xyz'"], test_fix_rounds=1)
+        orch = env.orch()
+        p = env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, content = run(orch, "chatE", [{"role": "user", "content": "add feature a"}], chat_role="task")
+        self.assertIn("fails on the base", content)
+        self.assertEqual(len(env.calls(p, "claude")), 1, "no fix round for a pre-existing failure")
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], content)
+        self.assertFalse(list((env.cfg.resolved_worktree_root / ".baselines").iterdir()))
+
+        # A test this change breaks (passes on the base) still blocks the landing.
+        env2 = self.env(test_commands=["test ! -f feature_a.py"], test_fix_rounds=1)
+        orch2 = env2.orch()
+        env2.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, content2 = run(orch2, "chatE2", [{"role": "user", "content": "add feature a"}], chat_role="task")
+        self.assertNotIn("fails on the base", content2)
+        self.assertIn("Harness test gate failed", content2)
+        self.assertEqual([r["verdict"] for r in env2.requests()], ["FAIL"])
+
+    # ------------------------------------------------------------------ finding 5: orphans
+    def test_detached_daemon_of_a_cli_is_killed(self) -> None:
+        env = self.env()
+        pidfile = env.td / "daemon.pid"
+        os.environ["FAKE_PIDFILE"] = str(pidfile)
+        try:
+            env.plan(agy=["daemon"])
+            out = list(runner.stream_stage(env.cfg, env.pool, EXEC, "start it", env.repo))
+            self.assertTrue(any("started a daemon" in (d.content or "") for d in out))
+            pid = int(pidfile.read_text())
+            self.assertTrue(_wait(lambda: not _alive(pid), 10), f"daemon {pid} outlived its stage")
+        finally:
+            os.environ.pop("FAKE_PIDFILE", None)
+
+    def test_test_command_background_process_is_killed(self) -> None:
+        env = self.env()
+        pidfile = env.td / "testbg.pid"
+        env.cfg.test_commands = [f"setsid sleep 300 & echo $! > {pidfile}; exit 0"]
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        run(orch, "chatT", [{"role": "user", "content": "add feature a"}], chat_role="task")
+        pid = int(pidfile.read_text())
+        self.assertTrue(_wait(lambda: not _alive(pid), 10), f"test background process {pid} survived")
+
+    def test_marker_scan_kills_only_marked_processes(self) -> None:
+        marker = procs.new_run_marker()
+        marked = subprocess.Popen(["sleep", "300"], env={**os.environ, procs.RUN_MARKER_ENV: marker},
+                                  start_new_session=True)
+        other = subprocess.Popen(["sleep", "300"], start_new_session=True)
+        try:
+            self.assertIn(marked.pid, procs.marked_pids(marker))
+            self.assertNotIn(other.pid, procs.marked_pids(marker))
+            self.assertEqual(procs.kill_marked(marker, grace_s=1.0), 1)
+            marked.wait(timeout=5)
+            self.assertIsNone(other.poll())
+        finally:
+            for proc in (marked, other):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    # ------------------------------------------------------------------ findings 9/13/7: reviewed
+    def test_done_turn_retry_runs_nothing_and_says_where_the_work_went(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        msgs = [{"role": "user", "content": "add feature a"}]
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        run(orch, "chatD", msgs, chat_role="task")
+        rec = orch.turn_states.load("chatD")
+        self.assertEqual(rec.get("status"), "done")
+        self.assertTrue(rec.get("land_queued"))
+        head = str(rec.get("land_head"))
+        note = orch.turn_end_note("chatD", str(rec.get("run_id")))
+        self.assertIn(f"committed as {head[:7]} and handed to the lander", note)
+        self.assertNotIn("continue", note)
+
+        # A hard kill during the lander wait: done, but no saved answer. A retry runs nothing.
+        orch.turn_states.update("chatD", final_text="")
+        p2 = env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, c2 = run(orch, "chatD", msgs, chat_role="task")
+        self.assertEqual(env.calls(p2), [])
+        self.assertIn("already ran to the end", c2)
+        self.assertIn(head[:7], c2)
+
+    def test_reviewed_work_is_committed_on_continue(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        real = orch._commit_and_land
+
+        def killed_before_commit(*args: Any, **kwargs: Any):
+            return iter(())
+
+        orch._commit_and_land = killed_before_commit  # the process "dies" right after the Reviewer
+        msgs = [{"role": "user", "content": "add feature a"}]
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, c1 = run(orch, "chatR", msgs, chat_role="task")
+        rec = orch.turn_states.load("chatR")
+        self.assertEqual(rec.get("status"), "reviewed")
+        self.assertIn("Reply `continue`", orch.turn_end_note("chatR", str(rec.get("run_id"))))
+        self.assertEqual(env.requests(), [])
+
+        orch._commit_and_land = real
+        p2 = env.plan(codex=["ok"], agy=["ok"], claude=["pass"])
+        _, c2 = run(orch, "chatR", follow_up("add feature a", c1, "continue"), chat_role="task")
+        self.assertEqual(env.calls(p2), [], "nothing but the commit/land step may run again")
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"])
+        self.assertEqual(orch.turn_states.load("chatR").get("status"), "done")
+
+    def test_cancel_right_after_review_still_commits(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        cancel = threading.Event()
+        original_save = orch.turn_states.save
+
+        def save(chat: str, record: dict[str, Any]) -> None:
+            original_save(chat, record)
+            if record.get("status") == "reviewed":
+                cancel.set()  # Stop pressed / client gone the moment the Reviewer finished
+
+        orch.turn_states.save = save  # type: ignore[method-assign]
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        run(orch, "chatC", [{"role": "user", "content": "add feature a"}], chat_role="task", cancel_event=cancel)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"])
+        rec = orch.turn_states.load("chatC")
+        self.assertEqual(rec.get("status"), "done")
+        self.assertTrue(rec.get("land_head"))
+
+    # ------------------------------------------------------------------ finding 8: hard kill
+    def test_interrupted_stage_edits_are_undone_for_any_next_message(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_hang"], claude=["pass"])
+        cancel = threading.Event()
+        box: dict[str, Any] = {}
+        thread = threading.Thread(target=lambda: box.update(out=run(
+            orch, "chatK", [{"role": "user", "content": "task one"}], chat_role="task", cancel_event=cancel)))
+        thread.start()
+        self.assertTrue(_wait(lambda: bool(orch.sessions.get("chatK").get("worktree"))
+                              and "half edit" in (env.worktree(orch, "chatK") / "app.py").read_text()))
+        frozen = dict(orch.turn_states.load("chatK"))
+        self.assertEqual(frozen.get("status"), "running")
+        cancel.set()
+        thread.join(30)
+        wt = env.worktree(orch, "chatK")
+        # What a SIGKILL leaves behind: the half edit, and a record that says running.
+        (wt / "app.py").write_text("print('half edit')\n", encoding="utf-8")
+        orch.turn_states.save("chatK", frozen)
+
+        orch2 = env.orch()  # boot after the crash
+        self.assertEqual(orch2.turn_states.load("chatK").get("status"), "interrupted")
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        run(orch2, "chatK", follow_up("task one", "(cut)", "actually, add feature b instead"), chat_role="task")
+        self.assertEqual((wt / "app.py").read_text(), "print('v1')\n")
+        committed = _git(wt, "show", "--name-only", "--format=", "HEAD")
+        self.assertIn("feature_b.py", committed)
+        self.assertNotIn("app.py", committed)
+        self.assertTrue(list((wt / ".harness_tree" / "failed").glob("*.patch")))
+
+    # ------------------------------------------------------------------ finding 14: start over
+    def test_start_over_starts_from_a_clean_tree(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["quota"])
+        _, c1 = run(orch, "chatO", [{"role": "user", "content": "do it"}], chat_role="task")
+        wt = env.worktree(orch, "chatO")
+        self.assertTrue((wt / "feature_a.py").exists())
+        env.unbench()
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        run(orch, "chatO", follow_up("do it", c1, "start over"), chat_role="task")
+        self.assertFalse((wt / "feature_a.py").exists(), "the abandoned attempt's edits must be gone")
+        committed = _git(wt, "show", "--name-only", "--format=", "HEAD")
+        self.assertIn("feature_b.py", committed)
+        self.assertNotIn("feature_a.py", committed)
+
+    # ------------------------------------------------------------------ findings 10/20: !code main
+    def test_force_tree_prefix_in_main_chat_asks_first(self) -> None:
+        env = self.env({"t": [GATE, PLANNER, EXEC, REV]})
+        orch = env.orch()
+        p1 = env.plan(agy=["ok"], codex=["ok"], claude=["pass"])
+        _, c1 = run(orch, "main", [{"role": "user", "content": "!code rewrite app.py"}], chat_role="main")
+        self.assertIn("::javy-route{", c1)
+        self.assertIn('title="rewrite app.py"', c1)
+        self.assertEqual(env.calls(p1), [], "no CLI may run before the here/new answer")
+        self.assertEqual(env.requests(), [])
+
+        p2 = env.plan(agy=["edit_a"], codex=["ok"], claude=["pass"])
+        run(orch, "main", follow_up("!code rewrite app.py", c1, "here"), chat_role="main")
+        self.assertEqual(len(env.calls(p2, "codex")), 1)
+        self.assertEqual(len(env.calls(p2, "agy")), 1, "`here` runs the tree without the gate")
+        self.assertEqual(len(env.requests()), 1)
+
+    # ------------------------------------------------------------------ finding 12: fan-out race
+    def test_fanout_done_events_are_never_dropped(self) -> None:
+        env = self.env({"t": [PLANNER, FANOUT, REV]})
+        orch = env.orch()
+
+        class RacyQueue(queue.Queue):  # every timed poll "misses" the item that is already there
+            def get(self, block: bool = True, timeout: float | None = None):
+                if block and timeout is not None:
+                    time.sleep(min(timeout, 0.05))
+                    raise queue.Empty
+                return super().get(block, timeout)
+
+        real_queue = pipeline.queue.Queue
+        pipeline.queue.Queue = RacyQueue  # type: ignore[misc]
+        try:
+            env.plan(codex=["ok", "edit_b"], agy=["edit_a"], claude=["pass"])
+            _, content = run(orch, "chatQ", [{"role": "user", "content": "build A and B"}], chat_role="task")
+        finally:
+            pipeline.queue.Queue = real_queue  # type: ignore[misc]
+        self.assertNotIn("failed", content.lower().replace("failed to", ""))
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], content)
+        committed = _git(env.worktree(orch, "chatQ"), "show", "--name-only", "--format=", "HEAD")
+        self.assertIn("feature_a.py", committed)
+        self.assertIn("feature_b.py", committed)
+
+    # ------------------------------------------------------------------ finding 23: patch dir
+    def test_branch_retry_patch_is_kept_in_the_chat_worktree(self) -> None:
+        env = self.env({"t": [PLANNER, FANOUT, REV]})
+        orch = env.orch()
+        env.plan(codex=["ok", "edit_and_fail", "edit_b"], agy=["edit_a"], claude=["pass"])
+        reasoning, _ = run(orch, "chatP", [{"role": "user", "content": "build A and B"}], chat_role="task")
+        wt = env.worktree(orch, "chatP")
+        marker = "partial work saved at "
+        self.assertIn(marker, reasoning)
+        saved = Path(reasoning.split(marker, 1)[1].split(")", 1)[0])
+        self.assertTrue(saved.is_file(), f"{saved} was deleted with the branch worktree")
+        self.assertEqual(saved.parent, wt / ".harness_tree" / "failed")
+
+    # ------------------------------------------------------------------ finding 18: role memory
+    def test_chat_role_is_remembered(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        self.assertEqual(orch.resolve_chat_role("local-main", "main"), "main")
+        self.assertEqual(orch.resolve_chat_role("local-main", ""), "main")
+        self.assertEqual(orch.resolve_chat_role("local-task", "task"), "task")
+        self.assertEqual(orch.resolve_chat_role("local-task", ""), "task")
+        self.assertEqual(orch.resolve_chat_role("never-seen", ""), "")
+        self.assertEqual(orch.resolve_chat_role("anon-1", ""), "")
+        # ...so a dev request on the main chat without a role still gets the route question.
+        p = env.plan(codex=["ok"], agy=["ok"], claude=["pass"])
+        role = orch.resolve_chat_role("local-main", "")
+        _, content = run(orch, "local-main", [{"role": "user", "content": "!tree add feature a"}], chat_role=role)
+        self.assertIn("::javy-route{", content)
+        self.assertEqual(env.calls(p), [])
+
+    # ------------------------------------------------------------------ finding 15: sandbox
+    def test_readonly_stage_cannot_write_outside_its_own_dirs(self) -> None:
+        if runner.rosandbox_abi() <= 0:
+            self.skipTest("this kernel has no Landlock")
+        plans = Path(tempfile.mkdtemp(prefix="htfix_plans_"))
+        old_tmp = os.environ.get("TMPDIR")
+        os.environ["TMPDIR"] = str(plans)  # the fake's plan/log files live in an allowed dir
+        env = self.env(readonly_sandbox="auto")
+        env.plan_dir = plans
+        try:
+            other_wt = env.cfg.resolved_worktree_root / "other-chat"
+            other_wt.mkdir(parents=True)
+            targets = {
+                "land_queue": str(env.cfg.land_queue_dir / "evil.request.json"),
+                "workspace": str(env.repo / "app.py"),
+                "git_dir": str(env.repo / ".git" / "info" / "attributes"),
+                "other_chat": str(other_wt / "x.py"),
+                "own_home": "${CODEX_HOME}/scratch.txt",
+                "tmpdir": str(plans / "scratch.txt"),
+            }
+            os.environ["FAKE_TARGETS"] = json.dumps(targets)
+            env.plan(codex=["escape"])
+            meta: dict[str, Any] = {}
+            out = list(runner.stream_stage(env.cfg, env.pool, PLANNER, "plan it", env.repo, meta=meta))
+            text = "".join(d.content or "" for d in out)
+            self.assertIn("ESCAPE=", text, text)
+            results = json.loads(text.split("ESCAPE=", 1)[1].strip().splitlines()[0])
+            for name in ("land_queue", "workspace", "git_dir", "other_chat"):
+                self.assertEqual(results[name], "PermissionError", (name, results))
+            self.assertEqual(results["own_home"], "written")
+            self.assertEqual(results["tmpdir"], "written")
+            self.assertFalse((env.cfg.land_queue_dir / "evil.request.json").exists())
+            self.assertEqual((env.repo / "app.py").read_text(), "print('v1')\n")
+            self.assertTrue(meta.get("readonly_sandbox"))
+
+            # Executor stages are never sandboxed; "on" without Landlock fails the stage cleanly.
+            self.assertEqual(runner.readonly_sandbox_mode(env.cfg, EXEC), "")
+            self.assertEqual(runner.readonly_sandbox_mode(env.cfg, PLANNER), "auto")
+            on_cfg = dataclasses.replace(env.cfg, readonly_sandbox="on")
+            self.assertEqual(runner.readonly_sandbox_mode(on_cfg, GATE), "require")
+            saved_abi = runner._landlock_abi
+            runner._landlock_abi = 0
+            try:
+                with self.assertRaises(runner.StageExecutionError) as ctx:
+                    list(runner.stream_stage(on_cfg, env.pool, PLANNER, "plan it", env.repo))
+                self.assertEqual(ctx.exception.kind, F.SANDBOX)
+            finally:
+                runner._landlock_abi = saved_abi
+        finally:
+            os.environ.pop("FAKE_TARGETS", None)
+            if old_tmp is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = old_tmp
+            shutil.rmtree(plans, ignore_errors=True)
+
+    def test_sandbox_never_allows_a_dir_holding_protected_paths(self) -> None:
+        env = self.env()
+        allowed = runner.readonly_sandbox_dirs(
+            env.cfg, env.repo, {"HOME": str(env.td), "TMPDIR": str(env.td / "w"), "CODEX_HOME": str(env.bins)})
+        self.assertNotIn(str(env.td.resolve()), allowed)
+        self.assertNotIn(str((env.td / "w").resolve()), allowed)
+        self.assertIn(str(env.bins.resolve()), allowed)
+        self.assertIn("/dev", allowed)
+
+    # ------------------------------------------------------------------ finding 16: compose
+    def test_compose_passes_no_plain_api_key(self) -> None:
+        compose = (ROOT / "docker" / "docker-compose.yml").read_text(encoding="utf-8")
+        env_lines = [line.strip() for line in compose.splitlines() if not line.strip().startswith("#")]
+        self.assertFalse(any(line.startswith("HARNESS_TREE_API_KEY:") for line in env_lines))
+        self.assertTrue(any(line.startswith("HARNESS_TREE_API_KEY_SHA256:") for line in env_lines))
+
+
+class TurnManagerFixTests(unittest.TestCase):
+    """Findings 2, 3 and 7 at the TurnManager level."""
+
+    def setUp(self) -> None:
+        self.env = Env({"t": [PLANNER, EXEC, REV]})
+        self.orch = self.env.orch()
+
+    def tearDown(self) -> None:
+        self.env.cleanup()
+        os.environ.pop("FAKE_PLAN", None)
+
+    def _hang_until_edit(self, tm: TurnManager, chat: str, msgs: list[dict[str, str]]):
+        run1, reply = tm.open(chat, "t", msgs, "task")
+        self.assertEqual(reply, "")
+        self.assertTrue(_wait(lambda: bool(self.orch.sessions.get(chat).get("worktree"))
+                              and "half edit" in (Env.worktree(self.orch, chat) / "app.py").read_text()))
+        return run1
+
+    def test_continue_after_cut_stream_follows_the_running_turn(self) -> None:
+        tm = TurnManager(self.orch, dataclasses.replace(self.env.cfg, detach_grace_s=60.0, heartbeat_s=1.0))
+        try:
+            msgs = [{"role": "user", "content": "task one"}]
+            self.env.plan(codex=["ok"], agy=["edit_hang"], claude=["pass"])
+            run1 = self._hang_until_edit(tm, "chatC", msgs)
+            tm.release(run1)  # the stream was cut: nobody watches, the agents keep working
+            run2, reply = tm.open("chatC", "t", follow_up("task one", "", "continue"), "task")
+            self.assertIs(run2, run1)
+            self.assertEqual(reply, "")
+            self.assertFalse(run1.cancel_event.is_set(), "`continue` must not kill the healthy stage")
+            run3, busy = tm.open("chatC", "t", follow_up("task one", "", "something else"), "task")
+            self.assertIsNone(run3)
+            self.assertIn("`continue`", busy)
+            self.assertFalse(run1.cancel_event.is_set())
+            _, stopped = tm.open("chatC", "t", follow_up("task one", "", "stop"), "task")
+            self.assertTrue(stopped.startswith("⏹ Stopped ("), stopped)
+            self.assertIn("Nothing was landed", stopped)
+            tm.release(run2)
+        finally:
+            tm.shutdown(timeout=20)
+
+    def test_retry_after_detach_cancel_resumes_instead_of_empty_replay(self) -> None:
+        tm = TurnManager(self.orch, dataclasses.replace(self.env.cfg, detach_grace_s=0.5, heartbeat_s=1.0))
+        try:
+            msgs = [{"role": "user", "content": "task one"}]
+            self.env.plan(codex=["ok"], agy=["edit_hang"], claude=["pass"])
+            run1 = self._hang_until_edit(tm, "chatR", msgs)
+            tm.release(run1)
+            self.assertTrue(TurnManager._wait_done(run1, 30))
+            self.assertTrue(run1.ended_cancelled)
+            tail = "".join((d.content or "") for d in tm.stream(run1) if d is not None)
+            self.assertIn("⏹ Stopped", tail, "a cancelled run's answer ends with one clear line")
+            self.assertEqual(self.orch.turn_states.load("chatR").get("status"), "cancelled")
+
+            p2 = self.env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+            run2, reply = tm.open("chatR", "t", msgs, "task")  # Hermes re-sends the same request
+            self.assertEqual(reply, "")
+            self.assertIsNot(run2, run1)
+            out = "".join(((d.reasoning or "") + (d.content or "")) for d in tm.stream(run2) if d is not None)
+            tm.release(run2)
+            self.assertIn("Resuming", out)
+            self.assertEqual(self.env.calls(p2, "codex"), [], "the finished Planner is not redone")
+            self.assertEqual(self.orch.turn_states.load("chatR").get("status"), "done")
+        finally:
+            tm.shutdown(timeout=20)
+
+    def test_stop_during_lander_wait_says_work_was_handed_over(self) -> None:
+        self.orch.turn_states.save("chatL", {
+            "chat": "chatL", "run_id": "r1", "status": "done", "land_head": "abcdef1234567", "land_queued": True})
+        note = self.orch.turn_end_note("chatL", "r1")
+        self.assertIn("committed as abcdef1 and handed to the lander; it may still land", note)
+        self.assertNotIn("Nothing was landed", note)
+        self.assertNotIn("continue", note)
+        self.orch.turn_states.save("chatL", {"chat": "chatL", "run_id": "r2", "status": "cancelled"})
+        self.assertIn("Reply `continue`", self.orch.turn_end_note("chatL", "r2"))
+        self.assertIn("once it is back", self.orch.turn_end_note("chatL", "r2", restarting=True))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

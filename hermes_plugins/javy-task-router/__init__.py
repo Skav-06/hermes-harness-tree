@@ -62,8 +62,9 @@ ROUTE_DIRECTIVE = "::javy-route{"
 #: Start of the harness's reply when a `new` reached it (this plugin passed or failed).
 FALLBACK_PREFIX = "Couldn't open a new chat automatically"
 _ROUTE_TITLE_RE = re.compile(r'::javy-route\{[^{}]*?\btitle="([^"{}\n]*)"[^{}]*\}')
-NEW_ANSWERS = frozenset({"new", "n", "2", "new chat"})
-HERE_ANSWERS = frozenset({"here", "h", "1", "do it here"})
+# Must equal the harness's sets (harness_tree/pipeline.py NEW_ANSWERS / HERE_ANSWERS; a test checks).
+NEW_ANSWERS = frozenset({"new", "n", "2", "new chat", "in a new chat"})
+HERE_ANSWERS = frozenset({"here", "h", "1", "do it here", "here please", "run it here"})
 _BANG_NEW_RE = re.compile(r"^\s*!new\b[ \t]*(?P<task>.*)$", re.S | re.I)
 _ANSWER_MAX_CHARS = 40
 
@@ -204,9 +205,69 @@ def _is_task_text(text: str) -> bool:
     return not (match and not match.group("task").strip())
 
 
+_FORCE_TREE_PREFIX_RE = re.compile(r"^\s*!(?:code|tree)[ \t]+", re.I)
+
+
 def _task_of(text: str) -> str:
     match = _BANG_NEW_RE.match(text)
-    return match.group("task").strip() if match else text.strip()
+    task = match.group("task").strip() if match else text.strip()
+    # `!code X` / `!tree X` asked in the main chat: the new chat's first message runs the tree
+    # anyway, so the prefix is dropped.
+    stripped = _FORCE_TREE_PREFIX_RE.sub("", task, count=1).strip()
+    return stripped or task
+
+
+# Earlier main-chat messages handed to the new chat with its task: a short follow-up such as
+# "ok fix it" means nothing without the discussion it follows.
+CONTEXT_HEADER = "Context from the main chat (earlier messages, for reference):"
+CONTEXT_MAX_ROWS = 6
+CONTEXT_ROW_CHARS = 1200
+CONTEXT_TOTAL_CHARS = 5000
+
+
+def _is_routing_row(role: Optional[str], text: str) -> bool:
+    """A routing question/answer row (the harness's or this plugin's), not part of the discussion."""
+    stripped = (text or "").strip()
+    if role == "assistant":
+        return (ROUTE_DIRECTIVE in stripped or stripped.startswith(FALLBACK_PREFIX)
+                or stripped.startswith(CONFIRM_PREFIX) or stripped.startswith(PENDING_PREFIX))
+    normalized = normalize_answer(stripped)
+    return (normalized in NEW_ANSWERS or normalized in HERE_ANSWERS
+            or stripped.startswith(WITHHELD_PREFIX) or bool(_BANG_NEW_RE.match(stripped)))
+
+
+def _clip(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def main_chat_context(messages: list[Any], before: int) -> str:
+    """The last few user/assistant rows before ``messages[before]``, minus routing rows."""
+    rows: list[str] = []
+    total = 0
+    for index in range(min(before, len(messages)) - 1, -1, -1):
+        message = messages[index]
+        role = _role(message)
+        if role not in ("user", "assistant"):
+            continue
+        text = _user_text(message) if role == "user" else flatten_text(message.get("content"))
+        if not text or not text.strip() or _is_routing_row(role, text):
+            continue
+        row = f"{'User' if role == 'user' else 'Assistant'}: {_clip(text, CONTEXT_ROW_CHARS)}"
+        if total + len(row) > CONTEXT_TOTAL_CHARS:
+            break
+        rows.append(row)
+        total += len(row)
+        if len(rows) >= CONTEXT_MAX_ROWS:
+            break
+    return "\n\n".join(reversed(rows))
+
+
+def task_with_context(task: str, context: str) -> str:
+    """What the new chat receives: the task, then the main-chat discussion it came from."""
+    if not context.strip():
+        return task
+    return f"{task}\n\n---\n{CONTEXT_HEADER}\n\n{context}"
 
 
 @dataclass(frozen=True)
@@ -217,6 +278,7 @@ class RouteRequest:
     task_key: str
     gist: str = ""
     title: str = ""  # set when an earlier attempt already named the chat
+    context: str = ""  # earlier main-chat messages, sent along with the task (not part of the ids)
 
 
 @dataclass(frozen=True)
@@ -241,7 +303,8 @@ def find_route_request(history: list[Any], kind: str, bang_task: str = "",
             key = _message_key(messages[current], current)
         else:
             key = f"turn={turn_id}" if turn_id else f"index={len(messages)}"
-        return RouteRequest(task=bang_task, task_key=key)
+            current = len(messages)
+        return RouteRequest(task=_task_of(bang_task), task_key=key, context=main_chat_context(messages, current))
     end = len(messages)
     while end > 0 and _role(messages[end - 1]) == "user":
         end -= 1
@@ -253,16 +316,26 @@ def find_route_request(history: list[Any], kind: str, bang_task: str = "",
         return None
     reply = flatten_text(messages[reply_at].get("content")).strip()
     title = ""
-    if reply.startswith(FALLBACK_PREFIX):
-        # `new` again after the harness's fallback: retry the same route question, with the same
-        # title and ids as the failed attempt (a chat it half-opened is resumed, not doubled).
+    while reply.startswith(FALLBACK_PREFIX):
+        # `new` again after the harness's fallback: retry what failed, with the same title and
+        # ids as the failed attempt (a chat it half-opened is resumed, not doubled). That is a
+        # `!new <task>` right before the fallback, or else the route question before it.
+        users_end = reply_at
         reply_at -= 1
         while reply_at >= 0 and _role(messages[reply_at]) == "user":
             reply_at -= 1
+        for index in range(users_end - 1, reply_at, -1):
+            text = _user_text(messages[index]) or ""
+            bang = _BANG_NEW_RE.match(text)
+            if bang and bang.group("task").strip():
+                return RouteRequest(task=_task_of(bang.group("task").strip()),
+                                    task_key=_message_key(messages[index], index),
+                                    context=main_chat_context(messages, index))
         if reply_at < 0 or _role(messages[reply_at]) != "assistant":
             return None
         reply = flatten_text(messages[reply_at].get("content")).strip()
-        if ROUTE_DIRECTIVE not in reply:
+        if not (ROUTE_DIRECTIVE in reply or reply.startswith(FALLBACK_PREFIX)
+                or reply.startswith(PENDING_PREFIX) or reply.startswith(CONFIRM_PREFIX)):
             return None
     if reply.startswith(CONFIRM_PREFIX):
         return Echo(reply)
@@ -283,7 +356,8 @@ def find_route_request(history: list[Any], kind: str, bang_task: str = "",
             return None  # can't tell what was asked there: never reach past it to an older ask
         if _is_task_text(text):
             task = _task_of(text)
-            return RouteRequest(task=task, task_key=_message_key(message, index), gist=gist, title=title)
+            return RouteRequest(task=task, task_key=_message_key(message, index), gist=gist, title=title,
+                                context=main_chat_context(messages, index))
     return None
 
 
@@ -430,7 +504,11 @@ def resolve_chat_identity(session_id: str) -> tuple[Optional[str], Optional[str]
             role = "main" if _is_main_chat(store, sid, ids) else "task"
     except Exception as exc:
         logger.debug("%s: session store unreadable for %s: %s", PLUGIN_ID, sid, exc)
-        return (conversation or _bound_chat_id() or None), None
+        conversation = conversation or _bound_chat_id() or None
+        # The last role seen for this chat, even past its TTL, beats no role at all.
+        with _identity_lock:
+            stale = _role_cache.get(conversation) if conversation else None
+        return conversation, (stale[1] if stale else None)
     with _identity_lock:
         if len(_conversation_cache) > _CACHE_MAX:
             _conversation_cache.clear()
@@ -740,7 +818,8 @@ def route_turn(session_id: Any, user_message: Any, conversation_history: Any, tu
             return _block(pending_message(title))
         seconds = hook_budget(configured_hook_timeout()) if budget is None else budget
         try:
-            new_session, status = opener(task=request.task, title=title, ids=ids,
+            new_session, status = opener(task=task_with_context(request.task, request.context),
+                                         title=title, ids=ids,
                                          profile=_session_env("HERMES_SESSION_PROFILE"),
                                          deadline=Deadline(seconds))
         except RouterError as exc:
@@ -783,6 +862,8 @@ __all__ = [
     "confirmation_message",
     "derive_ids",
     "find_route_request",
+    "main_chat_context",
+    "task_with_context",
     "gateway_attach",
     "gateway_rpc",
     "gateway_socket",

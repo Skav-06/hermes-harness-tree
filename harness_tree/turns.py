@@ -6,12 +6,17 @@ request only *watches* the turn:
 
 * a client retry of the very same turn (same chat, same messages) attaches to the running or
   just-finished turn and replays its output from the start instead of starting a second tree;
+  a turn that ended by being cancelled is not replayed: the retry starts a new run, which
+  resumes it from the last finished stage;
+* ``continue`` while the chat's turn still runs (the stream was cut, the agents are healthy)
+  attaches to that run instead of killing it;
 * a different message while a turn runs is answered at once ("still working on Stage 3/4 ·
-  Executor"), never queued behind it; ``stop`` cancels the running turn, ``status`` reports it;
+  Executor"), never queued behind it and never killing it; ``stop`` cancels the running turn,
+  ``status`` reports it;
 * when the last watcher disconnects (Stop pressed, stream cut), the turn is cancelled after
   ``detach_grace_s`` unless a retry re-attaches first (``detach_policy: finish`` lets it finish
   in the background instead); cancelling kills the stage's CLI process group, so nothing is
-  left running;
+  left running, and the run's answer ends with one line saying where it stopped;
 * on shutdown every running turn is stopped and recorded as interrupted, so the next message
   can resume it from the last finished stage.
 """
@@ -28,6 +33,7 @@ from typing import Any
 
 from .config import HarnessConfig
 from .pipeline import (
+    CONTINUE_ANSWERS,
     STATUS_ANSWERS,
     STOP_ANSWERS,
     HarnessOrchestrator,
@@ -56,6 +62,7 @@ class TurnRun:
     subscribers: int = 0
     detached_at: float = 0.0
     thread: threading.Thread | None = None
+    ended_cancelled: bool = False  # finished because it was cancelled (stop, detach, shutdown)
 
     def minutes(self) -> int:
         return int(max(0.0, time.monotonic() - self.started) // 60)
@@ -96,11 +103,14 @@ class TurnManager:
                     return None, "The harness is restarting; send the message again in a moment."
                 run = self._runs.get(key)
                 if run is not None and run.fingerprint == fingerprint and run.model == model:
-                    if not run.done or time.monotonic() - run.finished_at <= self.cfg.replay_keep_s:
-                        run.subscribers += 1
-                        run.detached_at = 0.0
-                        self.orchestrator._log(f"chat={key} attached to its running/finished turn (replay)")
-                        return run, ""
+                    if not run.done:
+                        return self._attach(run, "attached to its running turn (replay)"), ""
+                    if run.ended_cancelled:
+                        # A cancelled run is never replayed (its answer has no ending): this
+                        # retry starts a new run, which resumes the turn from its last stage.
+                        self.orchestrator._log(f"chat={key} retry of a cancelled turn: resuming it")
+                    elif time.monotonic() - run.finished_at <= self.cfg.replay_keep_s:
+                        return self._attach(run, "attached to its finished turn (replay)"), ""
                 waiting: TurnRun | None = None
                 if run is not None and not run.done:
                     if norm in STOP_ANSWERS:
@@ -108,16 +118,19 @@ class TurnManager:
                         waiting = run
                     elif norm in STATUS_ANSWERS:
                         return None, f"⏳ Working: {self._where(run)}. Reply `stop` to cancel it."
-                    elif run.subscribers <= 0 and self.cfg.detach_policy == "cancel":
-                        # Nobody watches the old turn any more (Stop was pressed, or the stream
-                        # was cut and this is the next message): cancel it and run the new one.
-                        run.cancel_event.set()
+                    elif norm in CONTINUE_ANSWERS and not run.cancel_event.is_set():
+                        # The stream was cut but the agents are fine: follow the running turn
+                        # (its output so far, then the rest) instead of killing and redoing it.
+                        return self._attach(run, "`continue` attached to its running turn"), ""
+                    elif run.cancel_event.is_set():
+                        # Already being cancelled (Stop pressed / nobody reconnected in time):
+                        # let it wind down, then run the new message.
                         waiting = run
                     else:
                         return None, (
                             f"⏳ Still working on your previous request ({self._where(run)}). This message "
-                            "was not run. Reply `stop` to cancel the running turn, or wait for it to finish "
-                            "and send it again."
+                            "was not run. Reply `continue` to follow the running turn, `stop` to cancel it, "
+                            "or wait for it to finish and send it again."
                         )
                 if waiting is None:
                     new_run = TurnRun(key=key, fingerprint=fingerprint, model=model, subscribers=1)
@@ -136,10 +149,7 @@ class TurnManager:
             if norm in STOP_ANSWERS:
                 if not finished:
                     return None, f"⏹ Stopping ({where}); the agent is still shutting down."
-                return None, (
-                    f"⏹ Stopped ({where}). Nothing was landed. "
-                    "Reply `continue` to resume from the last finished stage."
-                )
+                return None, f"⏹ Stopped ({where}). {self._end_note(waiting)}"
             if not finished:
                 return None, f"⏳ The previous turn ({where}) is still stopping; send the message again in a moment."
             # Loop: the old turn is done, start the new one.
@@ -206,6 +216,24 @@ class TurnManager:
 
     # ------------------------------------------------------------------ internals
 
+    def _attach(self, run: TurnRun, why: str) -> TurnRun:
+        """Register one more watcher of ``run`` (caller holds ``self._lock``)."""
+        run.subscribers += 1
+        run.detached_at = 0.0
+        self.orchestrator._log(f"chat={run.key} {why}")
+        return run
+
+    def _end_note(self, run: TurnRun, *, restarting: bool = False) -> str:
+        """What the run left behind (committed? handed to the lander? resumable?)."""
+        note_fn = getattr(self.orchestrator, "turn_end_note", None)
+        if callable(note_fn):
+            try:
+                return str(note_fn(run.key, run.run_id, restarting=restarting))
+            except Exception:  # noqa: BLE001 - the answer line must always be written
+                pass
+        later = " once it is back" if restarting else ""
+        return f"Nothing was landed. Reply `continue`{later} to resume from the last finished stage."
+
     def _where(self, run: TurnRun) -> str:
         line = self.orchestrator.turn_status_line(run.key)
         if line and run.minutes() >= 0:
@@ -230,6 +258,7 @@ class TurnManager:
 
     def _work(self, run: TurnRun, messages: list[dict[str, Any]], chat_role: str) -> None:
         gen = None
+        crashed = False
         try:
             gen = self.orchestrator.run_stream(
                 run.model,
@@ -238,19 +267,16 @@ class TurnManager:
                 cancel_event=run.cancel_event,
                 chat_role=chat_role,
                 fingerprint=run.fingerprint,
+                run_id=run.run_id,
             )
             for delta in gen:
                 self._push(run, delta)
         except Exception as exc:  # noqa: BLE001 - the turn must always end with an answer
             self.orchestrator._log(f"chat={run.key} turn crashed:\n{traceback.format_exc()}")
+            crashed = True
             self._push(
                 run,
-                StreamDelta(
-                    content=(
-                        f"\n\n✗ Harness error ({type(exc).__name__}: {exc}). Nothing was landed. "
-                        "Reply `continue` to resume from the last finished stage."
-                    )
-                ),
+                StreamDelta(content=f"\n\n✗ Harness error ({type(exc).__name__}: {exc}). {self._end_note(run)}"),
             )
         finally:
             if gen is not None:
@@ -258,16 +284,31 @@ class TurnManager:
                     gen.close()
                 except Exception:  # noqa: BLE001
                     pass
-            if self._closing and run.cancel_event.is_set():
-                self._push(
-                    run,
-                    StreamDelta(
-                        content=(
-                            "\n\n⚠ The harness is restarting, so this turn stopped. Nothing was landed. "
-                            "Reply `continue` once it is back to resume from the last finished stage."
-                        )
-                    ),
-                )
+            if run.cancel_event.is_set():
+                run.ended_cancelled = True
+                if self._closing:
+                    self._push(
+                        run,
+                        StreamDelta(
+                            content=(
+                                "\n\n⚠ The harness is restarting, so this turn stopped. "
+                                + self._end_note(run, restarting=True)
+                            )
+                        ),
+                    )
+                elif not crashed:
+                    # Stop pressed or nobody reconnected in time: the answer still ends with
+                    # one clear line (a cancelled stage itself says nothing).
+                    try:
+                        where = self.orchestrator.turn_status_line(run.key)
+                    except Exception:  # noqa: BLE001 - the closing line must always be written
+                        where = ""
+                    self._push(
+                        run,
+                        StreamDelta(
+                            content=f"\n\n⏹ Stopped{f' ({where})' if where else ''}. {self._end_note(run)}"
+                        ),
+                    )
             with run.cond:
                 run.done = True
                 run.finished_at = time.monotonic()

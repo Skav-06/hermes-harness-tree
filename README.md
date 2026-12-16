@@ -51,8 +51,10 @@ cd hermes-harness-tree
 cp config.example.yaml config.yaml
 mkdir -p workspace auth
 
-# Optional: set a bearer token shared between Hermes and the devbox
+# Optional: a bearer token shared between Hermes and the devbox. Only its SHA-256 goes into
+# the container (agents there can read the container's environment); Hermes keeps the token.
 export HARNESS_TREE_API_KEY="replace-with-a-strong-random-token"
+export HARNESS_TREE_API_KEY_SHA256="$(printf %s "$HARNESS_TREE_API_KEY" | sha256sum | cut -d' ' -f1)"
 
 # Build and start (binds strictly to 127.0.0.1:8320 on the host)
 docker compose -f docker/docker-compose.yml --project-directory . up -d --build
@@ -184,14 +186,14 @@ When loaded with Hermes plugin tool registration, `harness_accounts` allows insp
 | `HARNESS_TREE_CONFIG` | *(empty)* | Path to YAML/JSON server config file |
 | `HARNESS_TREE_HOST` | `127.0.0.1` | Listener address inside server process (`0.0.0.0` inside Docker container) |
 | `HARNESS_TREE_PORT` | `8320` | Listener port inside server process |
-| `HARNESS_TREE_API_KEY` | *(empty)* | Bearer token required on `/v1/*` endpoints when non-empty |
+| `HARNESS_TREE_API_KEY` | *(empty)* | Bearer token required on `/v1/*` endpoints when non-empty (outside Docker; the compose file passes only the SHA-256) |
 | `HARNESS_TREE_API_KEY_SHA256` | *(empty)* | SHA-256 (hex) of the Bearer token: the server checks keys against it and never holds the plain key |
 | `HARNESS_TREE_REQUIRE_CREDENTIALS` | `1` | `0` lets the server pick account slots that have no login files |
 | `HARNESS_TREE_DUMPABLE` | *(unset)* | `1` keeps the server process dumpable (by default agents cannot read its memory or environment) |
 | `HARNESS_TREE_WORKSPACE` | `/workspace` | Target project directory for CLI execution |
 | `HARNESS_TREE_STATE_DIR` | `/srv/harness-auth` | Directory storing `accounts.json`, `sessions.json`, and slot homes |
 | `HARNESS_TREE_CLIPROXY_URL` | *(empty)* | Optional OpenAI-compatible fallback endpoint |
-| `HARNESS_TREE_CLIPROXY_API_KEY` | *(empty)* | Optional API key for `HARNESS_TREE_CLIPROXY_URL` |
+| `HARNESS_TREE_CLIPROXY_API_KEY` | *(empty)* | Optional API key for `HARNESS_TREE_CLIPROXY_URL`; agents in the container can read it (see Security Model) |
 | `HARNESS_TREE_ALLOW_RESERVE` | `false` | Allow automatic failover into `reserve: true` slots |
 | `HARNESS_TREE_WORKTREE_ISOLATION` | `false` | Give every chat its own git worktree on branch `hermes/<slug>` |
 | `HARNESS_TREE_WORKTREE_ROOT` | *(parent of workspace)*`/.hermes-worktrees` | Directory holding per-chat worktrees |
@@ -372,6 +374,8 @@ The Hermes plugin sends `harness_session_id` (physical session), `harness_conver
 - **Localhost-first transport**: Docker Compose binds `127.0.0.1:8320` on the host by default. Only override `HARNESS_BIND_IP` on an encrypted private network and always configure `HARNESS_TREE_API_KEY` when binding off-loopback.
 - **Strict filesystem boundary**: The container mounts only the designated project workspace, a dedicated `/srv/harness-auth` credential volume, and a read-only `config.yaml`. Host `~/.hermes`, SSH keys, and root filesystem paths are never mounted.
 - **Least privilege**: The container runs as non-root `devbox` (`uid 1000`) with `cap_drop: [ALL]`, `no-new-privileges:true`, `init: true`, and `pids_limit: 512`.
+- **Secrets in the container environment are visible to agents**: the server makes itself non-dumpable, but `docker-init` (PID 1, same uid) holds the whole container environment and every agent CLI can read `/proc/1/environ`. So the compose file passes only `HARNESS_TREE_API_KEY_SHA256` (never the plain token), and a configured `HARNESS_TREE_CLIPROXY_API_KEY` must be treated as readable by the agents.
+- **Read-only stages are write-blocked by the kernel**: gate/plan stages of CLIs without a sandbox of their own (codex, whose bubblewrap cannot start in the container) run under Landlock (`readonly_sandbox`), so they cannot write the workspace, worktrees, the shared `.git`, the land queue or the config.
 - **Third-party CLIs**: This plugin connects to a user-hosted Harness Tree server that invokes locally installed coding CLIs (`codex`, `agy`, `claude`) using the user's own accounts and credentials. Use in accordance with each CLI provider's terms of service.
 
 ## Local Development

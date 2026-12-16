@@ -769,6 +769,10 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
             if adopted:
                 logger.info("chat %s adopted the session record of %s", conversation_id, adopted)
 
+        # A request whose role is missing (the plugin could not read Hermes' session store) on a
+        # chat known to be the main chat stays the main chat: never run the tree there unasked.
+        chat_role = self.server.orchestrator.resolve_chat_role(chat_key, chat_role)
+
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         run, direct_reply = self.server.turns.open(chat_key, model, messages, chat_role)

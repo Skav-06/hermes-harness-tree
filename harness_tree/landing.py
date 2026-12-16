@@ -347,6 +347,37 @@ def fold_agent_commits(cwd: Path, pre_head: str) -> tuple[list[str], str]:
     return local, ""
 
 
+def reattach_branch(cwd: Path, branch: str) -> tuple[str, bool, str]:
+    """Put ``HEAD`` back on ``refs/heads/<branch>`` after an agent switched branch or detached it.
+
+    The files are kept exactly as they are and the index is reset to the branch tip, so whatever
+    the agent did on the other branch (edits and commits) shows up as uncommitted changes on
+    ``branch``; the harness reviews and commits them like any other edit. The other branch's
+    ref is left alone. Returns ``(left, foreign, problem)``: ``left`` names the branch (or
+    detached commit) HEAD was on ("" when it already was on ``branch``); ``foreign`` is True
+    when that HEAD was not built on ``branch``'s tip (a checkout of unrelated history, so the
+    files may now differ in ways the agent never meant); ``problem`` is set when nothing could
+    be done.
+    """
+    if not branch:
+        return "", False, "no branch"
+    current = current_branch(cwd)
+    if current == branch:
+        return "", False, ""
+    head = rev_parse(cwd, "HEAD")
+    tip = rev_parse(cwd, f"refs/heads/{branch}")
+    if not tip:
+        return current or head[:12], False, f"branch {branch} does not exist"
+    proc = run_git(cwd, "symbolic-ref", "-m", "harness: back to the chat branch", "HEAD", f"refs/heads/{branch}")
+    if proc.returncode != 0:
+        return current or head[:12], False, f"could not switch back to {branch}: {git_error(proc)}"
+    reset = run_git(cwd, "reset", "-q")
+    if reset.returncode != 0:
+        return current or head[:12], False, f"git reset failed: {git_error(reset)}"
+    foreign = bool(head) and head != tip and not is_ancestor(cwd, tip, head)
+    return current or (f"detached {head[:7]}" if head else "an unborn branch"), foreign, ""
+
+
 def paths_changed_in(cwd: Path, commits: list[str]) -> list[str]:
     """Every path the given commits touch (renames split into delete + add)."""
     paths: set[str] = set()

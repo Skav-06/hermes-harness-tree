@@ -315,6 +315,7 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
     fake_claude.chmod(0o755)
 
     cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         host="127.0.0.1",
         port=0,
         api_key="test-bearer-token",
@@ -1414,6 +1415,7 @@ with tempfile.TemporaryDirectory(prefix="htree_iso_") as td:
     iso_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
     iso_gate = StageConfig(name="Gate", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate", sandbox="read-only")
     iso_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=main_repo,
         state_dir=td_p / "state",
         worktree_isolation=True,
@@ -1743,6 +1745,7 @@ with tempfile.TemporaryDirectory(prefix="htree_iso_") as td:
 
         # Through the real HTTP server: concurrent chats, explicit worktree_root, land_mode=off.
         http_cfg = HarnessConfig(
+            readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
             host="127.0.0.1",
             port=0,
             workspace_dir=main_repo,
@@ -2072,6 +2075,7 @@ with tempfile.TemporaryDirectory(prefix="htree_fan_") as td:
     fan_exec = StageConfig(name="Executor", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write")
     fan_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
     fan_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=main_repo,
         state_dir=td_p / "state",
         worktree_isolation=True,
@@ -2232,6 +2236,7 @@ with tempfile.TemporaryDirectory(prefix="htree_fan_") as td:
     _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(plain_repo))
     (plain_repo / "dirty_marker.txt").write_text("not committed\n", encoding="utf-8")
     plain_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=plain_repo,
         state_dir=td_p / "state-plain",
         exec_fanout="auto",
@@ -2457,6 +2462,7 @@ with tempfile.TemporaryDirectory(prefix="htree_fix_") as td:
     fx_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
     fx_gate = StageConfig(name="Gate", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate", sandbox="read-only")
     fx_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=main_repo,
         state_dir=td_p / "state",
         worktree_isolation=True,
@@ -2748,6 +2754,7 @@ with tempfile.TemporaryDirectory(prefix="htree_fanfix_") as td:
         fake.chmod(0o755)
 
     ff_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=main_repo,
         state_dir=td_p / "state",
         worktree_isolation=True,
@@ -3069,6 +3076,7 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
     r_exec = StageConfig(name="Executor", provider="agy", model="m", mode="exec", sandbox="workspace-write")
     r_review = StageConfig(name="Reviewer", provider="claude", model="m", mode="review", sandbox="workspace-write")
     r_cfg = HarnessConfig(
+        readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
         workspace_dir=main_repo,
         state_dir=td_p / "state",
         worktree_isolation=True,

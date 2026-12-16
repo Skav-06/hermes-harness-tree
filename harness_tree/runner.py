@@ -17,6 +17,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -758,6 +759,109 @@ def readonly_guard_wanted(cfg: HarnessConfig, stage: StageConfig, cwd: Path) -> 
     return True
 
 
+_ROSANDBOX_SCRIPT = Path(__file__).resolve().with_name("rosandbox.py")
+_landlock_abi: int | None = None
+
+
+def rosandbox_abi() -> int:
+    """This kernel's Landlock ABI version (0: no kernel write block for read-only stages)."""
+    global _landlock_abi
+    if _landlock_abi is None:
+        from . import rosandbox
+
+        _landlock_abi = rosandbox.abi_version()
+        if _landlock_abi <= 0:
+            log.warning("Landlock is not available: read-only stages run without the kernel write block")
+    return _landlock_abi
+
+
+def _landlock_available() -> bool:
+    return rosandbox_abi() > 0
+
+
+def readonly_sandbox_mode(cfg: HarnessConfig, stage: StageConfig) -> str:
+    """"" (no sandbox), "auto" (use it when the kernel supports it) or "require" for ``stage``."""
+    if stage.mode not in READ_ONLY_MODES:
+        return ""
+    setting = str(getattr(cfg, "readonly_sandbox", "auto")).strip().lower()
+    if setting == "off":
+        return ""
+    if setting == "on":
+        return "require"
+    # auto: the CLIs with no write protection of their own (codex with its sandbox bypassed).
+    if stage.provider.strip().lower() == "codex" and _codex_bypass(cfg):
+        return "auto"
+    return ""
+
+
+def _git_common_dir(cwd: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=str(cwd), capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = proc.stdout.strip()
+    return Path(text) if proc.returncode == 0 and text.startswith("/") else None
+
+
+def _protected_paths(cfg: HarnessConfig, cwd: Path) -> list[Path]:
+    paths = [Path(cfg.workspace_dir), cfg.resolved_worktree_root, Path(cfg.state_dir), cwd]
+    if cfg.config_path is not None:
+        paths.append(Path(cfg.config_path).parent)
+    common = _git_common_dir(cwd)
+    if common is not None:
+        paths.append(common)
+    out: list[Path] = []
+    for path in paths:
+        try:
+            out.append(path.resolve())
+        except OSError:
+            continue
+    return out
+
+
+def readonly_sandbox_dirs(cfg: HarnessConfig, cwd: Path, env: dict[str, str]) -> list[str]:
+    """Directories a sandboxed read-only stage may still write: its CLI's home/config and temp.
+
+    A directory that contains anything the stage must not write (the workspace, a worktree, the
+    harness state with the land queue, the git dir, the config) is left out entirely: Landlock
+    can only allow subtrees, not carve holes in them.
+    """
+    candidates = [
+        env.get("HOME", ""), env.get("CODEX_HOME", ""), env.get("CLAUDE_CONFIG_DIR", ""),
+        env.get("TMPDIR", ""), env.get("XDG_CACHE_HOME", ""), env.get("XDG_CONFIG_HOME", ""),
+        env.get("XDG_STATE_HOME", ""), env.get("XDG_DATA_HOME", ""), env.get("XDG_RUNTIME_DIR", ""),
+        "/tmp", "/var/tmp", "/dev",
+    ]
+    protected = _protected_paths(cfg, cwd)
+    allowed: list[str] = []
+    for raw in candidates:
+        if not raw or not raw.startswith("/"):
+            continue
+        try:
+            path = Path(raw).resolve()
+        except OSError:
+            continue
+        if path == Path("/") or not path.is_dir():
+            continue
+        if any(prot == path or path in prot.parents for prot in protected):
+            continue
+        if str(path) not in allowed:
+            allowed.append(str(path))
+    return allowed
+
+
+def wrap_readonly_sandbox(cmd: list[str], allowed: list[str], *, require: bool) -> list[str]:
+    wrapped = [sys.executable, "-I", str(_ROSANDBOX_SCRIPT)]
+    if require:
+        wrapped.append("--require")
+    for path in allowed:
+        wrapped.extend(["--allow", path])
+    return wrapped + ["--", *cmd]
+
+
 def _check_readonly(
     snap: stage_guard.WorktreeSnapshot, meta: dict[str, Any] | None
 ) -> tuple[stage_guard.GuardReport, bool, list[str]]:
@@ -856,6 +960,7 @@ def stream_stage(
     rollback_on_retry: bool = False,
     raise_on_cancel: bool = False,
     exclude_slot_ids: tuple[str, ...] | list[str] | set[str] = (),
+    patch_dir: Path | None = None,
 ) -> Iterator[StreamDelta]:
     """Execute a CLI stage, stream deltas live, and retry on other accounts when that can help.
 
@@ -876,7 +981,8 @@ def stream_stage(
     edits are undone and the stage fails with kind ``readonly_violation`` (stray new
     untracked files are just removed). ``rollback_on_retry`` (writing stages) restores the
     stage's starting snapshot before each retry, saving the partial work as a patch under
-    ``.harness_tree/failed/``; the snapshot is in ``meta['start_snapshot']``.
+    ``patch_dir`` (default ``<cwd>/.harness_tree/failed/``; a temporary branch worktree passes
+    its chat worktree's, which outlives it); the snapshot is in ``meta['start_snapshot']``.
 
     Cancel (``cancel_event`` or server shutdown) kills the CLI tree and returns, or raises
     kind ``cancelled`` when ``raise_on_cancel``. ``meta`` receives ``slot_id`` (pin the next
@@ -930,6 +1036,7 @@ def stream_stage(
             write_snap=write_snap,
             raise_on_cancel=raise_on_cancel,
             avoid_slot_ids={str(x).strip() for x in exclude_slot_ids or () if str(x).strip()},
+            patch_dir=patch_dir,
         )
     finally:
         if guard_snap is not None and meta.pop("readonly_pending", False):
@@ -958,6 +1065,7 @@ def _stage_attempts(
     write_snap: stage_guard.WorktreeSnapshot | None,
     raise_on_cancel: bool,
     avoid_slot_ids: set[str] | None = None,
+    patch_dir: Path | None = None,
 ) -> Iterator[StreamDelta]:
     provider = stage.provider.strip().lower()
     registered_slots = pool.list_slots(provider=stage.provider) if pool is not None else []
@@ -1072,7 +1180,9 @@ def _stage_attempts(
         if write_snap is not None and attempt_no > 1:
             cur_tree = stage_guard.current_tree(write_snap)
             if cur_tree and cur_tree != write_snap.tree:
-                saved = stage_guard.save_patch(write_snap, cur_tree, cwd / ".harness_tree" / "failed", stage.name)
+                saved = stage_guard.save_patch(
+                    write_snap, cur_tree, patch_dir or (cwd / ".harness_tree" / "failed"), stage.name
+                )
                 ok, notes = stage_guard.restore_snapshot(write_snap)
                 yield StreamDelta(
                     reasoning=(
@@ -1093,6 +1203,24 @@ def _stage_attempts(
             status = ensure_agy_credits_off(Path(env.get("HOME") or slot.home_dir))
             if status != "ok" and status != "written":
                 log.warning("agy slot %s settings.json: %s (useG1Credits still forced off via --settings)", sid, status)
+
+        sandbox = readonly_sandbox_mode(cfg, stage)
+        if sandbox:
+            if _landlock_available():
+                inv.argv = wrap_readonly_sandbox(
+                    inv.argv, readonly_sandbox_dirs(cfg, cwd, env), require=sandbox == "require"
+                )
+                meta["readonly_sandbox"] = True
+            elif sandbox == "require":
+                raise _final(_fail(
+                    F.SANDBOX,
+                    "readonly_sandbox is 'on' but this kernel has no Landlock support "
+                    "(set readonly_sandbox: auto to run read-only stages with the after-the-fact check only)",
+                    slot_id=sid,
+                    rc=None,
+                    attempts=attempt_no,
+                    retry_same=False,
+                ))
 
         if guard_snap is not None:
             meta["readonly_pending"] = True

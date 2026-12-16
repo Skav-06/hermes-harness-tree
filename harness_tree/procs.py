@@ -4,6 +4,12 @@ Every agent CLI runs as the leader of its own session/process group. The tracker
 records descendants by walking ``/proc`` (parent chain and session id), so children that
 move to another process group, or are re-parented after their parent exits, are still
 killed when the stage ends, is cancelled, stalls, times out, or the server shuts down.
+
+Each spawned tree also gets its own environment marker (``JAVY_HARNESS_RUN=<id>``), which
+every process it starts inherits. A daemon that ``setsid()``s and whose parent exits before
+the next ``/proc`` poll is re-parented to the container's init and invisible to the parent
+chain; the kill also scans ``/proc/*/environ`` for the marker, so ``nohup server &`` or
+``setsid sleep … &`` started by an agent tool never outlives its stage.
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ import signal
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -68,12 +75,68 @@ def _pid_alive(pid: int, start: int | None) -> bool:
     return start is None or stat[4] == start
 
 
+# Not under the HARNESS_TREE_ prefix (scrubbed from agent environments) and no secret: just an
+# id that ties every process of one CLI run (or harness test command) to it.
+RUN_MARKER_ENV = "JAVY_HARNESS_RUN"
+
+
+def new_run_marker() -> str:
+    return uuid.uuid4().hex
+
+
+def marked_pids(marker: str) -> dict[int, int]:
+    """``{pid: starttime}`` of every live process whose environment carries ``marker``."""
+    if not marker or not _HAS_PROC:
+        return {}
+    needle = f"{RUN_MARKER_ENV}={marker}".encode()
+    me = os.getpid()
+    found: dict[int, int] = {}
+    for pid in _all_pids():
+        if pid == me:
+            continue
+        try:
+            data = (_PROC / str(pid) / "environ").read_bytes()
+        except OSError:
+            continue  # gone, or another user's process
+        if needle not in data or needle not in data.split(b"\0"):
+            continue
+        st = _read_stat(pid)
+        if st is not None:
+            found[pid] = st[4]
+    return found
+
+
+def kill_marked(marker: str, grace_s: float = 1.0) -> int:
+    """SIGTERM, then SIGKILL, every process carrying ``marker``; returns how many were found."""
+    victims = marked_pids(marker)
+    if not victims:
+        return 0
+    for pid, start in victims.items():
+        if _pid_alive(pid, start):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    deadline = time.monotonic() + max(0.0, grace_s)
+    while time.monotonic() < deadline and any(_pid_alive(p, s) for p, s in victims.items()):
+        time.sleep(0.05)
+    victims.update(marked_pids(marker))  # anything forked meanwhile
+    for pid, start in victims.items():
+        if _pid_alive(pid, start):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    return len(victims)
+
+
 class ProcessTree:
     """A spawned CLI and every process it starts."""
 
-    def __init__(self, proc: subprocess.Popen[Any], label: str = "") -> None:
+    def __init__(self, proc: subprocess.Popen[Any], label: str = "", marker: str = "") -> None:
         self.proc = proc
         self.label = label
+        self.marker = marker  # RUN_MARKER_ENV value every process of this tree inherits
         self.root = proc.pid
         root_stat = _read_stat(self.root) if _HAS_PROC else None
         self.root_start = root_stat[4] if root_stat else None
@@ -173,10 +236,22 @@ class ProcessTree:
             return True
         return bool(self.live_members())
 
+    def _adopt_marked(self) -> None:
+        """Track every process carrying this tree's marker (detached daemons included)."""
+        if not self.marker:
+            return
+        found = marked_pids(self.marker)
+        with self._lock:
+            for pid, start in found.items():
+                prev = self.members.get(pid)
+                if prev is None or prev == start:
+                    self.members[pid] = start
+
     def kill(self, grace_s: float = 3.0) -> None:
         """SIGTERM the whole tree, wait ``grace_s``, then SIGKILL what is left; reap the root."""
         try:
             self.refresh()
+            self._adopt_marked()
         except Exception:  # pragma: no cover - /proc races
             pass
         if self._anything_alive() or self._group_alive():
@@ -186,6 +261,10 @@ class ProcessTree:
                 if not self._anything_alive() and not self._group_alive():
                     break
                 time.sleep(0.05)
+            try:
+                self._adopt_marked()  # forked while we waited
+            except Exception:  # pragma: no cover - /proc races
+                pass
             if self._anything_alive() or self._group_alive():
                 self._signal_all(signal.SIGKILL)
         try:
@@ -290,6 +369,9 @@ def spawn(
     label: str = "",
 ) -> ProcessTree:
     """Start ``cmd`` as a new session leader with piped stdout/stderr and register it."""
+    marker = new_run_marker()
+    env = dict(env)
+    env[RUN_MARKER_ENV] = marker
     try:
         proc = subprocess.Popen(
             cmd,
@@ -315,7 +397,7 @@ def spawn(
         else:
             msg = f"could not start the CLI: {exc}"
         raise SpawnError(msg, err=code, transient=code in _TRANSIENT_ERRNOS) from exc
-    tree = ProcessTree(proc, label)
+    tree = ProcessTree(proc, label, marker)
     register(tree)
     return tree
 
@@ -378,7 +460,11 @@ def wait_cli_slot(cfg: Any, cancelled: Callable[[], bool]) -> threading.BoundedS
 
 
 __all__ = [
+    "RUN_MARKER_ENV",
     "ProcessTree",
+    "kill_marked",
+    "marked_pids",
+    "new_run_marker",
     "SpawnError",
     "concurrency_cap",
     "try_acquire_cli_slot",

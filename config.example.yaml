@@ -100,6 +100,13 @@ max_concurrent_cli: 0
 # the container). true restores codex's own --sandbox flags.
 codex_native_sandbox: false
 
+# Read-only stages (gate / plan) run under a kernel (Landlock) write block: they can write only
+# their CLI's own home / config dir and temp dirs, never the workspace, any worktree, the shared
+# .git, the land queue or this config. "auto": codex stages (their own sandbox is bypassed),
+# skipped with a log line when the kernel has no Landlock; "on": every read-only stage, and the
+# stage fails without Landlock; "off".
+readonly_sandbox: "auto"
+
 # A client that disconnects mid-turn (Stop pressed, stream cut): after detach_grace_s without a
 # reconnect the turn is cancelled ("cancel") or left to finish in the background ("finish").
 # A retry of the same turn attaches to it and replays its output; finished turns stay

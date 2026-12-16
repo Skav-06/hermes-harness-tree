@@ -368,6 +368,25 @@ class ProviderExtraBodyTests(unittest.TestCase):
         self.assertEqual(body["harness_conversation_id"], "root")
         self.assertEqual(body["harness_chat_role"], "main")
 
+    def test_store_error_keeps_last_known_role(self) -> None:
+        """Finding 18: a store read failing after the cache expired must not drop the role."""
+        for module in (provider, router):
+            module._clear_identity_cache()
+            with FakeHermes(standard_store()) as hermes:
+                self.assertEqual(module.resolve_chat_identity("phys-main-2"), ("local-main", "main"))
+                with module._identity_lock:
+                    module._role_cache["local-main"] = (0.0, "main")  # expired
+                hermes.fail_store = RuntimeError("database is locked")
+                self.assertEqual(module.resolve_chat_identity("phys-main-2"), ("local-main", "main"), module)
+            module._clear_identity_cache()
+        with FakeHermes(standard_store()) as hermes:
+            self.profile.build_extra_body(session_id="phys-main-2")
+            with provider._identity_lock:
+                provider._role_cache["local-main"] = (0.0, "main")
+            hermes.fail_store = RuntimeError("schema drift")
+            body = self.profile.build_extra_body(session_id="phys-main-2")
+        self.assertEqual(body.get("harness_chat_role"), "main")
+
     def test_identity_errors_never_break_the_call(self) -> None:
         original = provider.resolve_chat_identity
         provider.resolve_chat_identity = lambda sid: (_ for _ in ()).throw(ValueError("boom"))
@@ -389,6 +408,91 @@ class ProviderExtraBodyTests(unittest.TestCase):
 # =================================================================================================
 
 class RouterParsingTests(unittest.TestCase):
+    def test_answer_sets_match_the_harness(self) -> None:
+        """Finding 19: the router and the harness accept exactly the same here/new answers."""
+        sys.path.insert(0, str(ROOT))
+        try:
+            from harness_tree import pipeline as harness_pipeline
+        finally:
+            sys.path.remove(str(ROOT))
+        self.assertEqual(router.NEW_ANSWERS, harness_pipeline.NEW_ANSWERS)
+        self.assertEqual(router.HERE_ANSWERS, harness_pipeline.HERE_ANSWERS)
+        self.assertEqual(router.classify_message("in a new chat"), ("new", ""))
+        self.assertFalse(router._is_task_text("here please"))
+        self.assertFalse(router._is_task_text("run it here"))
+
+    def test_short_follow_up_carries_main_chat_context(self) -> None:
+        """Finding 17: `ok fix it` reaches the new chat together with the discussion it follows."""
+        history = [
+            {"role": "user", "content": "the export button crashes on 4k files", "_row_id": 1},
+            {"role": "assistant", "content": "The encoder buffer is sized for 1080p.", "_row_id": 2},
+            {"role": "user", "content": "ok fix it", "_row_id": 3},
+            {"role": "assistant", "content": ROUTE_REPLY, "_row_id": 4},
+            {"role": "user", "content": "new"},
+        ]
+        request = router.find_route_request(history, "new")
+        self.assertEqual(request.task, "ok fix it")
+        self.assertEqual(request.task_key, "_row_id=3")
+        self.assertEqual(request.context, "User: the export button crashes on 4k files\n\n"
+                                          "Assistant: The encoder buffer is sized for 1080p.")
+        text = router.task_with_context(request.task, request.context)
+        self.assertTrue(text.startswith("ok fix it\n\n---\n" + router.CONTEXT_HEADER))
+        self.assertIn("4k files", text)
+        self.assertIn("1080p", text)
+        # Routing rows never become context, and the context is bounded.
+        noisy = [
+            {"role": "user", "content": "x" * 5000, "_row_id": 1},
+            {"role": "user", "content": "!new something else", "_row_id": 2},
+            {"role": "assistant", "content": ROUTE_REPLY, "_row_id": 3},
+            {"role": "user", "content": "here", "_row_id": 4},
+            {"role": "assistant", "content": "Couldn't open a new chat automatically. Click + …", "_row_id": 5},
+        ]
+        context = router.main_chat_context(noisy, len(noisy))
+        self.assertNotIn("javy-route", context)
+        self.assertNotIn("!new", context)
+        self.assertNotIn("Couldn't", context)
+        self.assertLessEqual(len(context), router.CONTEXT_ROW_CHARS + 10)
+
+    def test_new_after_failed_bang_new_retries_it(self) -> None:
+        """Finding 21: `new` after the fallback to a failed `!new <task>` retries that task, same key."""
+        fallback = "Couldn't open a new chat automatically. Click + next to Javy Editing and paste:\n\nadd dark mode"
+        history = [
+            {"role": "user", "content": "!new add dark mode", "_row_id": 7},
+            {"role": "assistant", "content": fallback, "_row_id": 8},
+            {"role": "user", "content": "new"},
+        ]
+        request = router.find_route_request(history, "new")
+        self.assertIsInstance(request, router.RouteRequest)
+        self.assertEqual(request.task, "add dark mode")
+        first = router.find_route_request(history[:1], "bang", "add dark mode")
+        self.assertEqual(request.task_key, first.task_key)  # same title and ids as the first attempt
+        # ... and again after a second fallback
+        history += [{"role": "assistant", "content": fallback, "_row_id": 9}, {"role": "user", "content": "new"}]
+        again = router.find_route_request(history, "new")
+        self.assertEqual((again.task, again.task_key), ("add dark mode", first.task_key))
+        # a withheld `!new` row keeps its typed text in display_metadata
+        withheld = [
+            {"role": "user", "content": "[Message withheld by a plugin]", "_row_id": 7,
+             "display_metadata": {"withheld_prompt": "!new add dark mode"}},
+            {"role": "assistant", "content": fallback, "_row_id": 8},
+            {"role": "user", "content": "n"},
+        ]
+        self.assertEqual(router.find_route_request(withheld, "new").task, "add dark mode")
+        # `new` after a route question → fallback → `new` → fallback still finds the route question
+        chain = main_history() + [
+            {"role": "assistant", "content": fallback, "_row_id": 6}, {"role": "user", "content": "new"},
+            {"role": "assistant", "content": fallback, "_row_id": 8}, {"role": "user", "content": "new"},
+        ]
+        self.assertEqual(router.find_route_request(chain, "new").task, "Add a dark mode toggle to the settings page")
+
+    def test_force_tree_prefix_is_dropped_from_the_task(self) -> None:
+        history = [
+            {"role": "user", "content": "!code rewrite app.py", "_row_id": 1},
+            {"role": "assistant", "content": ROUTE_REPLY, "_row_id": 2},
+            {"role": "user", "content": "new"},
+        ]
+        self.assertEqual(router.find_route_request(history, "new").task, "rewrite app.py")
+
     def test_classify(self) -> None:
         for text in ("new", "New", " NEW. ", "`new`", "n", "2", "new chat", "New chat!", "!new"):
             self.assertEqual(router.classify_message(text), ("new", ""), text)
@@ -741,9 +845,12 @@ class HookTests(unittest.TestCase):
                                    opener=opener, budget=5)
         self.assertEqual(result["action"], "block")
         call = opener.calls[0]
-        self.assertEqual(call["task"], "Add a dark mode toggle to the settings page")
+        task = "Add a dark mode toggle to the settings page"
+        # The task, then the main-chat discussion it came from (ids depend on the task only).
+        self.assertEqual(call["task"], router.task_with_context(
+            task, "User: what does the export button do?\n\nAssistant: It renders the timeline."))
         self.assertRegex(call["title"], r"^Add dark mode toggle to settings · [0-9a-f]{8}$")
-        self.assertEqual(call["ids"], router.derive_ids("local-main", call["title"], call["task"]))
+        self.assertEqual(call["ids"], router.derive_ids("local-main", call["title"], task))
         self.assertEqual(result["message"], router.confirmation_message(call["title"], "local-newchat"))
         self.assertIn("@session:local-newchat", result["message"])
         self.assertLess(call["deadline"].remaining(), 5.01)
@@ -807,7 +914,7 @@ class HookTests(unittest.TestCase):
                    {"role": "user", "content": "!new Fix the crash on export", "_row_id": 5}]
         result = router.route_turn("local-main", "!new Fix the crash on export", history,
                                    identity=main_identity, opener=opener, budget=5)
-        self.assertEqual(opener.calls[0]["task"], "Fix the crash on export")
+        self.assertEqual(opener.calls[0]["task"], router.task_with_context("Fix the crash on export", "Assistant: Hello."))
         self.assertTrue(opener.calls[0]["title"].startswith("Fix the crash on export · "))
         self.assertEqual(result["action"], "block")
         self.assertIsNone(router.route_turn("local-task", "!new Fix it", history, identity=task_identity,
@@ -903,7 +1010,8 @@ class HookTests(unittest.TestCase):
         self.assertEqual(result["action"], "block")
         self.assertIn("@session:local-created", result["message"])
         self.assertEqual(ws.methods(), ["session.create", "prompt.submit"])
-        self.assertEqual(ws.sent[1]["params"]["text"], "Add a dark mode toggle to the settings page")
+        self.assertTrue(ws.sent[1]["params"]["text"].startswith(
+            "Add a dark mode toggle to the settings page\n\n---\n" + router.CONTEXT_HEADER))
         self.assertNotIn("HERMES_SESSION_CHAT_ID", calls[0][1]["env"])
         self.assertEqual(calls[0][0], ["/opt/hermes/bin/hermes", "gateway", "attach", "--json"])
 

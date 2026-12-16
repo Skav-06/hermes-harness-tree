@@ -77,6 +77,7 @@ class Env:
         self.wt = td / "wt-chat1"
         git(self.ws, "worktree", "add", "-q", "-b", "hermes/chat1", str(self.wt))
         self.cfg = HarnessConfig(
+            readonly_sandbox="off",  # fake CLIs log into the test dir; sandbox tested in test_fix_findings
             workspace_dir=self.ws,
             state_dir=td / "state",
             cli_commands={p: str(self.bins / p) for p in ("codex", "agy", "claude")},

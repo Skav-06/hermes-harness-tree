@@ -160,8 +160,12 @@ def _terminate_child_sessions(grace_s: float = 5.0) -> int:
 
 def _make_non_dumpable() -> str:
     """prctl(PR_SET_DUMPABLE, 0): agent CLIs run as the same uid and must not read this
-    process's /proc/<pid>/environ or memory (the API key, cliproxy key). Children get a
-    normal dumpable flag back when they exec. ``HARNESS_TREE_DUMPABLE=1`` skips it."""
+    process's memory or /proc/<pid>/environ. Children get a normal dumpable flag back when they
+    exec. ``HARNESS_TREE_DUMPABLE=1`` skips it.
+
+    This does not hide values the container itself was started with: under ``init: true``,
+    docker-init (PID 1, same uid) holds that environment and stays readable. Hence the compose
+    file passes only the API key's SHA-256, and a cliproxy key there is readable by agents."""
     if os.environ.get("HARNESS_TREE_DUMPABLE", "").strip().lower() in ("1", "true", "yes", "on"):
         return "skipped (HARNESS_TREE_DUMPABLE=1)"
     if not sys.platform.startswith("linux"):

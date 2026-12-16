@@ -37,9 +37,13 @@ services:
       HARNESS_TREE_CONFIG: "/etc/harness-tree/config.yaml"
       HARNESS_TREE_WORKSPACE: "/workspace"
       HARNESS_TREE_STATE_DIR: "/srv/harness-auth"
-      HARNESS_TREE_API_KEY: "${HARNESS_TREE_API_KEY:-}"
+      # Only the token's SHA-256 enters the container: every value in this block is readable by
+      # the agents (docker-init, PID 1 with `init: true`, holds the container environment as the
+      # same uid), so the plain bearer token is never passed here. Compute it on the host:
+      #   export HARNESS_TREE_API_KEY_SHA256="$(printf %s "$HARNESS_TREE_API_KEY" | sha256sum | cut -d' ' -f1)"
       HARNESS_TREE_API_KEY_SHA256: "${HARNESS_TREE_API_KEY_SHA256:-}"
       HARNESS_TREE_CLIPROXY_URL: "${HARNESS_TREE_CLIPROXY_URL:-}"
+      # Readable by every agent CLI in the container (see above): use a key scoped to the proxy.
       HARNESS_TREE_CLIPROXY_API_KEY: "${HARNESS_TREE_CLIPROXY_API_KEY:-}"
     volumes:
       - "${HARNESS_WORKSPACE:-./workspace}:/workspace"

@@ -292,6 +292,12 @@ class HarnessConfig:
     # codex runs with --dangerously-bypass-approvals-and-sandbox (the container is the sandbox;
     # bubblewrap cannot start in it). True brings codex's own --sandbox back.
     codex_native_sandbox: bool = False
+    # Kernel-enforced (Landlock) read-only filesystem for read-only stages, so a gate/plan CLI
+    # cannot write the workspace, other chats' worktrees, the shared .git, the land queue or the
+    # config, whatever its tools run: "auto" (codex stages, whose own sandbox is bypassed; used
+    # when the kernel supports it), "on" (every read-only stage; the stage fails when Landlock
+    # is unavailable), or "off".
+    readonly_sandbox: str = "auto"
     cliproxy_url: str = ""
     cliproxy_api_key: str = ""
     forbidden_prefixes: list[str] = field(default_factory=list)
@@ -369,6 +375,7 @@ class HarnessConfig:
             "max_concurrent_cli": self.max_concurrent_cli,
             "readonly_guard": self.readonly_guard,
             "codex_native_sandbox": self.codex_native_sandbox,
+            "readonly_sandbox": self.readonly_sandbox,
             "forbidden_prefixes": list(self.forbidden_prefixes),
             "test_commands": list(self.test_commands),
             "pipelines": {
@@ -474,6 +481,18 @@ def _parse_readonly_guard(value: Any) -> str:
     if text in {"auto", "always", "off"}:
         return text
     raise ValueError(f"'readonly_guard' must be 'auto', 'always' or 'off', got {value!r}")
+
+
+def _parse_readonly_sandbox(value: Any) -> str:
+    if value is False:
+        return "off"
+    if value is True:
+        return "on"
+    text = str(value).strip().lower()
+    aliases = {"auto": "auto", "on": "on", "all": "on", "always": "on", "true": "on", "off": "off", "false": "off"}
+    if text in aliases:
+        return aliases[text]
+    raise ValueError(f"'readonly_sandbox' must be 'auto', 'on' or 'off', got {value!r}")
 
 
 def _parse_sha256_hex(value: Any) -> str:
@@ -612,6 +631,8 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.readonly_guard = _parse_readonly_guard(data["readonly_guard"])
     if "codex_native_sandbox" in data and data["codex_native_sandbox"] is not None:
         cfg.codex_native_sandbox = _parse_bool(data["codex_native_sandbox"])
+    if "readonly_sandbox" in data and data["readonly_sandbox"] is not None:
+        cfg.readonly_sandbox = _parse_readonly_sandbox(data["readonly_sandbox"])
     if "cliproxy_url" in data and data["cliproxy_url"] is not None:
         cfg.cliproxy_url = str(data["cliproxy_url"])
     if "cliproxy_api_key" in data and data["cliproxy_api_key"] is not None:

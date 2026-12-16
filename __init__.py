@@ -234,7 +234,14 @@ def resolve_chat_identity(session_id: str) -> tuple[Optional[str], Optional[str]
             role = "main" if _is_main_chat(store, sid, ids) else "task"
     except Exception as exc:
         logger.debug("harness-tree: session store unreadable for %s: %s", sid, exc)
-        return (conversation or _bound_chat_id() or None), None
+        conversation = conversation or _bound_chat_id() or None
+        # The last role seen for this chat, even past its TTL, beats no role at all: without
+        # one the harness would treat the main chat like a legacy chat and run the tree there.
+        with _identity_lock:
+            stale = _role_cache.get(conversation) if conversation else None
+            if stale is None:
+                stale = _role_cache.get(sid)
+        return conversation, (stale[1] if stale else None)
     with _identity_lock:
         if len(_conversation_cache) > _CACHE_MAX:
             _conversation_cache.clear()
