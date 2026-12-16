@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -706,23 +706,40 @@ def _load_blockers(raw: Any) -> list[str]:
 
 # Parts of a test command's output that change from one run to the next without meaning
 # anything (clock times, durations, commit ids, addresses, temp names, progress): they are
-# masked before the change's output is compared with the base's.
+# masked before the change's output is compared with the base's. Each entry is (pattern,
+# placeholder, name-like); ``{n}`` in a placeholder is the masked text's length.
+#
+# A name-like mask matches text that could also be a real name (a file called
+# ``tmpl_render.py`` or ``deadbeef1.py``, a constant ``0x10``). Masking two different names to
+# one placeholder would let a change that fixes the base's failure in one of them and adds the
+# same failure in the other pass as "the same failure". So these masks match only the exact
+# shapes the noise has (Python's ``tmp`` + 8, Node's ``tmp`` + 6 and mktemp's ``tmp.`` + 10
+# random characters; ids keep their length; addresses have at least 6 hex digits), and never
+# a name the base's own tree uses (see ``_name_like_noise``).
 _TEST_OUTPUT_NOISE = (
-    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
-    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>"),
-    (re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:ns|us|µs|ms|s|secs?|seconds?|mins?|minutes?|h|hours?)\b"), "<duration>"),
-    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "0x<addr>"),
-    (re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,64}\b"), "<sha>"),
-    (re.compile(r"\btmp[A-Za-z0-9_]{6,}"), "tmp<name>"),
-    (re.compile(r"\bpytest-\d+\b"), "pytest-<n>"),
-    (re.compile(r"\[\s*\d{1,3}%\]"), "[<pct>]"),
-    (re.compile(r"\bpid[ =:]*\d+", re.IGNORECASE), "pid <n>"),
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>", False),
+    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>", False),
+    (re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:ns|us|µs|ms|s|secs?|seconds?|mins?|minutes?|h|hours?)\b"), "<duration>", False),
+    (re.compile(r"\b0x[0-9a-fA-F]{6,}\b"), "0x<addr>", True),
+    (re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,64}\b"), "<sha{n}>", True),
+    (re.compile(r"\btmp(?:[a-z0-9_]{8}|[A-Za-z0-9]{6}|\.[A-Za-z0-9]{10})(?![A-Za-z0-9_])"), "tmp<name>", True),
+    (re.compile(r"\bpytest-\d+\b"), "pytest-<n>", False),
+    (re.compile(r"\[\s*\d{1,3}%\]"), "[<pct>]", False),
+    (re.compile(r"\bpid[ =:]*\d+", re.IGNORECASE), "pid <n>", False),
 )
-# A line that reports a check as passed ("ok G1 ...", "PASS C16 ...", "test_x PASSED",
-# "test_x ... ok") is never a failure line, whatever the check's name says.
+# A line that reports one check as passed ("ok G1 ...", "PASS C16 ...", "test_x PASSED [ 50%]",
+# "test_x ... ok") is not a failure line, whatever the check's name says ...
 _TEST_PASS_LINE = re.compile(
-    r"^\[?\s*(?:ok|pass|passed|success|✓|✔)(?![\w-])|\bPASSED\b(?:\s*\[<pct>\])?$|\.\.\.\s*ok$",
-    re.IGNORECASE,
+    r"^\[?\s*(?i:ok|pass|passed|success|✓|✔)(?![\w-])|\bPASSED(?:\s*\[<pct>\])?$|(?i:\.\.\.\s*ok)$"
+)
+# ... unless it also names a failure or carries a count. Then it is a summary ("2 failed, 410
+# passed", "OK: 410, FAILED: 2", "Passed 410 of 414", "success=False errors=3") or a mixed
+# report, and it is compared like every other line: a count that differs from the base's is
+# new. A count is a number on its own, not part of a name ("G1", "test_x[1]", "3.12").
+_TEST_NOT_ONLY_PASS = re.compile(
+    r"(?i:fail|error|problem|issue|violation|warn|broken|crash|panic|abort|exception|traceback|"
+    r"timeout|timed out|missing|\bfalse\b|\bnot\b)"
+    r"|(?<![\w.\-])(?<!\w\[)\d+(?![\w.])"
 )
 _TEST_ROOT_CUT_MIN = 8  # shortest piece of a checkout path, cut off at a line's end, that is masked
 
@@ -745,14 +762,49 @@ def _test_root_variants(roots: list[str]) -> list[str]:
     return sorted(variants, key=len, reverse=True)
 
 
-def _test_failure_lines(text: str, roots: list[str]) -> list[str]:
+def _name_like_noise(paths: Iterable[str]) -> frozenset[str]:
+    """The parts of these file paths (a tree's file list) that a name-like noise mask would
+    match: they are names, so ``_test_failure_lines`` leaves them as they are."""
+    found: set[str] = set()
+    for path in paths:
+        for part in str(path).split("/"):
+            for pattern, _repl, name_like in _TEST_OUTPUT_NOISE:
+                if name_like:
+                    found.update(m.group(0) for m in pattern.finditer(part))
+    return frozenset(found)
+
+
+def _tree_names(cwd: Path, sha: str) -> frozenset[str]:
+    """``_name_like_noise`` of every path in the tree of commit ``sha`` (empty when git cannot
+    list it)."""
+    try:
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "-z", "--name-only", sha],
+            cwd=str(cwd), capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    if proc.returncode != 0:
+        return frozenset()
+    return _name_like_noise(p for p in proc.stdout.decode("utf-8", errors="replace").split("\0") if p)
+
+
+def _test_failure_lines(text: str, roots: list[str], names: frozenset[str] = frozenset()) -> list[str]:
     """The lines of a test command's output that may report a failure, normalized.
 
     The checkout's own path becomes ``<root>`` (also when a line was cut off inside it) and
-    run-to-run noise is masked; blank lines and lines that report a passed check are
-    dropped. Every other line counts (a summary such as "608 files, 2 problems" included),
-    so nothing else a check prints is ignored."""
+    run-to-run noise is masked, except text in ``names`` (names the base's tree uses, see
+    ``_name_like_noise``). Blank lines and lines that only report a passed check are dropped.
+    Every other line counts (a summary such as "608 files, 2 problems" or "2 failed, 410
+    passed" included), so nothing else a check prints is ignored."""
     variants = _test_root_variants(roots)
+
+    def _mask(match: re.Match[str], repl: str, name_like: bool) -> str:
+        text = match.group(0)
+        if name_like and text in names:
+            return text
+        return repl.format(n=len(text))
+
     lines: list[str] = []
     for raw in text.splitlines():
         line = raw.rstrip()
@@ -763,10 +815,10 @@ def _test_failure_lines(text: str, roots: list[str]) -> list[str]:
             cut = line.rfind(root[:_TEST_ROOT_CUT_MIN])
             if cut >= 0 and root.startswith(line[cut:]):
                 line = line[:cut] + "<root>"
-        for pattern, repl in _TEST_OUTPUT_NOISE:
-            line = pattern.sub(repl, line)
+        for pattern, repl, name_like in _TEST_OUTPUT_NOISE:
+            line = pattern.sub(lambda m, r=repl, n=name_like: _mask(m, r, n), line)
         line = " ".join(line.split())
-        if not line or _TEST_PASS_LINE.search(line):
+        if not line or (_TEST_PASS_LINE.search(line) and not _TEST_NOT_ONLY_PASS.search(line)):
             continue
         lines.append(line)
     return lines
@@ -3704,15 +3756,25 @@ class HarnessOrchestrator:
         a test that needs a missing package): the base fails with the same exit code, and
         every failure line of the change's output is in the base's output too, once paths,
         times and other run-to-run noise are masked. A waived failure is reported, added to
-        ``waived`` (the Reviewer is told about it) and not counted, so a broken base does not
-        block every turn's landing or trigger a pointless fix round. Anything else counts: a
-        failure that prints nothing to compare, a new line, a summary whose counts differ
-        from the base's. Such a failure carries the base's result as context for the fix round.
+        ``waived`` and not counted, so a broken base does not block every turn's landing or
+        trigger a pointless fix round. Anything else counts: a failure that prints nothing to
+        compare, a new line, a summary whose counts differ from the base's. Such a failure
+        carries the base's result as context for the fix round.
+
+        Limits. A command that stops at its first failure (``pytest -x``, ``a && b``) shows
+        nothing past the base's own failure, so a failure this change adds behind it cannot be
+        seen and the identical output is waived; a command that crashes the same way on both
+        sides (a missing package) is waived the same way while the base is broken. The gate
+        runs after the Reviewer's PASS, so the Reviewer of the turn that first waives a failure
+        has already answered: the waiver is shown in the answer, listed in the feedback of a
+        fix round (when another failure causes one) and kept on the chat's record for its next
+        Reviewer.
         """
         failures: list[dict[str, Any]] = []
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.test_env or {}).items()})
         timeout = max(1.0, float(self.cfg.test_timeout_s))
+        base_names: frozenset[str] | None = None  # names in the base's tree, listed when first needed
         for cmd in self.cfg.test_commands:
             yield StreamDelta(reasoning=f"\n▶ Harness test: {cmd}\n")
             item = yield from self._run_one_test(cmd, cwd, env, timeout, cancel_event)
@@ -3728,14 +3790,18 @@ class HarnessOrchestrator:
                     return failures
                 if base is not None and base.get("rc"):  # the base fails too (0 = passed there)
                     roots = [str(cwd), str(base.get("root") or "")]
-                    lines = _test_failure_lines(str(item.get("output") or ""), roots)
-                    new_lines = _lines_not_in(lines, _test_failure_lines(str(base.get("output") or ""), roots))
+                    if base_names is None:
+                        base_names = _tree_names(cwd, baseline_sha)
+                    lines = _test_failure_lines(str(item.get("output") or ""), roots, base_names)
+                    new_lines = _lines_not_in(
+                        lines, _test_failure_lines(str(base.get("output") or ""), roots, base_names)
+                    )
                     comparable = not item.get("clipped") and not base.get("clipped")
                     if base.get("rc") == item.get("rc") and comparable and lines and not new_lines:
                         note = (
                             f"⚠ Harness test `{cmd}` fails on the base {baseline_sha[:7]} too, with the same "
                             f"failure output (rc={item['rc']}): pre-existing, not counted against this change "
-                            "(the Reviewer is told)"
+                            "(the chat's next Reviewer is told)"
                         )
                         self._log(f"{note}: {_short(str(base.get('tail') or ''), 300)}")
                         yield StreamDelta(reasoning=f"\n{note}\n", content=f"\n\n{note}\n")

@@ -338,10 +338,14 @@ One stage failing never takes the whole tree down with it.
   itself; failures go back to the Reviewer (`test_fix_rounds`), and a still-failing gate fails the
   verdict. A command that also fails on the chat's fork point is re-run there each time (a failing
   base result is never cached) and is waived only when the change adds nothing to it: same exit
-  code, and every failure line of the change's output (paths, times and ids masked) is in the
-  base's output too. A new line, a changed count in a summary, or a failure with no output to
-  compare still counts. Waived failures are shown in the answer and told to the chat's next
-  Reviewer.
+  code, and every failure line of the change's output (paths, times and ids masked, never a
+  name the base's tree uses) is in the base's output too. A new line, a changed count in a
+  summary (`2 failed, 410 passed`, `Passed 410 of 414`), or a failure with no output to compare
+  still counts; only lines that just report one passed check are left out. Waived failures are
+  shown in the answer and told to the chat's next Reviewer (the gate runs after the Reviewer's
+  PASS, so the Reviewer of that turn has already answered). A command that stops at its first
+  failure (`pytest -x`, `a && b`) hides whatever comes after the base's own failure, so prefer
+  commands that report every failure.
 - **Usage.** `usage.prompt_tokens` is the size of the conversation Hermes sent (what Hermes's own
   compression can act on), not the CLIs' cumulative token use; those totals are in
   `usage.harness_usage`. `/v1/models` advertises `context_length`.

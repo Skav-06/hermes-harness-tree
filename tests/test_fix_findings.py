@@ -56,6 +56,11 @@ elif MODE == "orphan_crash":
 elif MODE == "edit_a":
     Path("feature_a.py").write_text("a = 1\\n", encoding="utf-8")
     ok("did A")
+elif MODE == "swap_bad":
+    fixed, broken = os.environ["FAKE_SWAP"].split(",")
+    Path(fixed).write_text("ok = 1\\n", encoding="utf-8")
+    Path(broken).write_text("BAD = 1\\n", encoding="utf-8")
+    ok("fixed one, broke another")
 elif MODE == "edit_b":
     Path("feature_b.py").write_text("b = 1\\n", encoding="utf-8")
     ok("did B")
@@ -377,6 +382,123 @@ sys.exit(1)
                 chat = f"20261216_0412{len(name):02d}_c0ffee"
                 env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
                 _, content = run(orch, chat, [{"role": "user", "content": "add feature a"}], chat_role="task")
+                self.assertNotIn("not counted against this change", content)
+                self.assertIn("Harness test gate failed", content)
+                self.assertEqual([r["verdict"] for r in env.requests()], ["FAIL"], content)
+
+    def test_summary_line_with_a_pass_word_is_compared(self) -> None:
+        # The base has one violation (app.py); the change adds feature_a.py, a second one. The
+        # gate prints only a fixed line and a summary, so the summary is all that differs.
+        cases = {
+            "failed_passed": "{n} failed, {m} passed",
+            "ok_prefix": "OK: {m}, FAILED: {n}",
+            "passed_prefix": "Passed: {m}, Failed: {n}",
+            "success_false": "success=False errors={n}",
+            "passed_of": "Passed {m} of 5",
+            "ok_slash": "ok {m}/5 checks",
+        }
+        for name, fmt in cases.items():
+            with self.subTest(name):
+                gate = (
+                    "python3 -c \"import os,sys; bad=[f for f in ('app.py','feature_a.py') if os.path.exists(f)]; "
+                    "print('lint: problems found'); n=len(bad); m=5-n; "
+                    f"print({fmt!r}.format(n=n, m=m)); sys.exit(1 if bad else 0)\""
+                )
+                env = self.env(test_commands=[gate], test_fix_rounds=0)
+                orch = env.orch()
+                env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+                _, content = run(orch, "20261216_041400_5a5a5a", [{"role": "user", "content": "add feature a"}],
+                                 chat_role="task")
+                self.assertNotIn("not counted against this change", content)
+                self.assertIn("Harness test gate failed", content)
+                self.assertEqual([r["verdict"] for r in env.requests()], ["FAIL"], content)
+
+        # The same summary on both sides (the change does not touch what fails) is still waived.
+        gate = ("python3 -c \"import sys; print('lint: problems found'); print('1 failed, 4 passed'); "
+                "print('ok G1 the lockdown is on'); print('tests/test_a.py::test_b PASSED [ 50%]'); sys.exit(1)\"")
+        env = self.env(test_commands=[gate], test_fix_rounds=0)
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, content = run(orch, "20261216_041401_5a5a5a", [{"role": "user", "content": "add feature b"}],
+                         chat_role="task")
+        self.assertIn("not counted against this change", content)
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], content)
+
+    def test_failure_lines_drop_only_plain_pass_reports(self) -> None:
+        lines = pipeline._test_failure_lines(
+            "\n".join([
+                "ok   G1 the lockdown is on for a hosted workspace in a brand",
+                "PASS C16 the reader stays read-only",
+                "tests/test_a.py::test_b[1-2] PASSED [ 50%]",
+                "test_x (tests.test_a.T.test_x) ... ok",
+                "✓ renders the header",
+                "ok  \tgithub.com/acme/app\t0.012s",
+                "OK",
+                # Summaries and mixed lines: kept, whatever word they start or end with.
+                "2 failed, 410 passed in 3.21s",
+                "OK: 410, FAILED: 2",
+                "Passed: 410, Failed: 2",
+                "success=False errors=3",
+                "Passed 410 of 414",
+                "ok 1 - first test",
+                "PASSED with warnings",
+                "checking 410 files ... ok",
+                "lint: problems found",
+            ]),
+            [],
+        )
+        self.assertEqual(lines, [
+            "2 failed, 410 passed in <duration>",
+            "OK: 410, FAILED: 2",
+            "Passed: 410, Failed: 2",
+            "success=False errors=3",
+            "Passed 410 of 414",
+            "ok 1 - first test",
+            "PASSED with warnings",
+            "checking 410 files ... ok",
+            "lint: problems found",
+        ])
+
+    def test_noise_masks_never_merge_two_names(self) -> None:
+        # Run-to-run noise is still masked: temp names, commit ids of one length, addresses.
+        a = pipeline._test_failure_lines(
+            "FAIL G9 in /tmp/tmpab12_x9z/out.json at 3f2a9c1 (obj 0x7f8a3c2b1d40) tmp.Ab3dE6gH9k", [])
+        b = pipeline._test_failure_lines(
+            "FAIL G9 in /tmp/tmpq0_w8e7r/out.json at 9be04d2 (obj 0x55d1e2a3b4c5) tmp.Zz9yX8wV7u", [])
+        self.assertEqual(a, b)
+        # Names are not noise: a short constant, ids of another length, names that only start
+        # like a temp name, and names the base's own tree uses all stay as they are.
+        pairs = [
+            ("FAIL G7 flag 0x10 is set", "FAIL G7 flag 0x20 is set"),
+            ("FAIL G4 commit 3f2a9c1", "FAIL G4 commit 3f2a9c1e"),
+            ("FAIL G4 tmpl_renderer.py", "FAIL G4 tmpl_handler.py"),
+            ("FAIL G4 tmpl_render.py", "FAIL G4 tmpl_header.py"),
+            ("FAIL G4 deadbeef1.py", "FAIL G4 c0ffee42a.py"),
+        ]
+        names = pipeline._name_like_noise({"src/tmpl_render.py", "deadbeef1.py", "docs/a.md"})
+        self.assertEqual(names, {"tmpl_render", "deadbeef1"})
+        for one, other in pairs:
+            with self.subTest(one):
+                self.assertNotEqual(pipeline._test_failure_lines(one, [], names),
+                                    pipeline._test_failure_lines(other, [], names))
+
+    def test_fixing_one_named_file_and_breaking_another_is_counted(self) -> None:
+        # Two file names a noise mask matches (a temp-name shape, a hex id): the change fixes the
+        # base's violation in one file and adds the same violation in another.
+        gate = ("python3 -c \"import glob,sys; bad=[f for f in sorted(glob.glob('*.py')) if 'BAD' in open(f).read()]; "
+                "[print('FAIL G4 a held chat may not open', f) for f in bad]; sys.exit(1 if bad else 0)\"")
+        for fixed, broken in (("tmpl_render.py", "tmpl_header.py"), ("deadbeef1.py", "c0ffee42a.py")):
+            with self.subTest(fixed):
+                env = self.env(test_commands=[gate], test_fix_rounds=0)
+                (env.repo / fixed).write_text("BAD = 1\n", encoding="utf-8")
+                _git(env.repo, "add", ".")
+                _git(env.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "bad base")
+                os.environ["FAKE_SWAP"] = f"{fixed},{broken}"
+                self.addCleanup(os.environ.pop, "FAKE_SWAP", None)
+                orch = env.orch()
+                env.plan(codex=["ok"], agy=["swap_bad"], claude=["pass"])
+                _, content = run(orch, "20261216_041500_5b5b5b", [{"role": "user", "content": "move it"}],
+                                 chat_role="task")
                 self.assertNotIn("not counted against this change", content)
                 self.assertIn("Harness test gate failed", content)
                 self.assertEqual([r["verdict"] for r in env.requests()], ["FAIL"], content)
