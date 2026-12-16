@@ -28,9 +28,10 @@ from pathlib import Path
 from typing import Any
 
 from . import failures as F
-from . import procs, stage_guard
+from . import procs, sandbox_home, stage_guard
 from .accounts import AccountPool, AccountSlot
 from .config import HarnessConfig, StageConfig
+from .gitsafe import git_cmd, git_env
 from .failures import (
     StageFailure,
     classify_error_text,
@@ -797,8 +798,8 @@ def readonly_sandbox_mode(cfg: HarnessConfig, stage: StageConfig) -> str:
 def _git_common_dir(cwd: Path) -> Path | None:
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            cwd=str(cwd), capture_output=True, text=True, timeout=15,
+            git_cmd("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            cwd=str(cwd), capture_output=True, text=True, timeout=15, env=git_env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -822,19 +823,17 @@ def _protected_paths(cfg: HarnessConfig, cwd: Path) -> list[Path]:
     return out
 
 
-def readonly_sandbox_dirs(cfg: HarnessConfig, cwd: Path, env: dict[str, str]) -> list[str]:
-    """Directories a sandboxed read-only stage may still write: its CLI's home/config and temp.
+def readonly_sandbox_dirs(cfg: HarnessConfig, cwd: Path, scratch: Path | str) -> list[str]:
+    """Directories a sandboxed read-only stage may still write: its run's scratch dir and /dev.
 
+    The scratch dir (see ``sandbox_home``) holds the stage's throwaway HOME, TMPDIR, XDG dirs and
+    the per-run copy of its CLI's state dir. Never the real home, CODEX_HOME or /tmp: whatever is
+    written there outlives the run and is read by unsandboxed git, python and agent CLIs later.
     A directory that contains anything the stage must not write (the workspace, a worktree, the
     harness state with the land queue, the git dir, the config) is left out entirely: Landlock
     can only allow subtrees, not carve holes in them.
     """
-    candidates = [
-        env.get("HOME", ""), env.get("CODEX_HOME", ""), env.get("CLAUDE_CONFIG_DIR", ""),
-        env.get("TMPDIR", ""), env.get("XDG_CACHE_HOME", ""), env.get("XDG_CONFIG_HOME", ""),
-        env.get("XDG_STATE_HOME", ""), env.get("XDG_DATA_HOME", ""), env.get("XDG_RUNTIME_DIR", ""),
-        "/tmp", "/var/tmp", "/dev",
-    ]
+    candidates = [str(scratch), "/dev"]
     protected = _protected_paths(cfg, cwd)
     allowed: list[str] = []
     for raw in candidates:
@@ -1205,10 +1204,28 @@ def _stage_attempts(
                 log.warning("agy slot %s settings.json: %s (useG1Credits still forced off via --settings)", sid, status)
 
         sandbox = readonly_sandbox_mode(cfg, stage)
+        ro_home: sandbox_home.SandboxHome | None = None
         if sandbox:
             if _landlock_available():
+                # A private HOME, TMPDIR and CLI state copy for this run only: the write block
+                # allows nothing else, so the stage leaves nothing behind for a later run.
+                try:
+                    ro_home = sandbox_home.prepare(
+                        sandbox_home.scratch_base(cfg.state_dir), stage.provider, env,
+                        resume_id=active_resume_id,
+                    )
+                except OSError as exc:
+                    raise _final(_fail(
+                        F.SANDBOX,
+                        f"could not prepare the read-only stage's private home: {exc}",
+                        slot_id=sid,
+                        rc=None,
+                        attempts=attempt_no,
+                        retry_same=False,
+                    ))
+                env = ro_home.env
                 inv.argv = wrap_readonly_sandbox(
-                    inv.argv, readonly_sandbox_dirs(cfg, cwd, env), require=sandbox == "require"
+                    inv.argv, readonly_sandbox_dirs(cfg, cwd, ro_home.root), require=sandbox == "require"
                 )
                 meta["readonly_sandbox"] = True
             elif sandbox == "require":
@@ -1224,16 +1241,21 @@ def _stage_attempts(
 
         if guard_snap is not None:
             meta["readonly_pending"] = True
-        res = yield from _run_attempt(
-            cfg,
-            stage,
-            inv,
-            cwd,
-            env,
-            cancel_event,
-            resuming_id=active_resume_id,
-            label=f"{stage.name}/{stage.provider}/{sid or '-'}",
-        )
+        try:
+            res = yield from _run_attempt(
+                cfg,
+                stage,
+                inv,
+                cwd,
+                env,
+                cancel_event,
+                resuming_id=active_resume_id,
+                label=f"{stage.name}/{stage.provider}/{sid or '-'}",
+            )
+        finally:
+            if ro_home is not None:
+                for note in ro_home.close():
+                    log.warning("stage=%s slot=%s read-only sandbox: %s", stage.name, sid or "-", note)
         any_output = any_output or res.emitted_content or res.emitted_reasoning
         record = {
             "attempt": attempt_no,
@@ -1474,10 +1496,11 @@ def enforce_forbidden_paths(cwd: Path, forbidden_prefixes: list[str]) -> list[st
 
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            git_cmd("status", "--porcelain=v1", "-z", "-uall"),
             cwd=str(cwd),
             capture_output=True,
             check=False,
+            env=git_env(),
         )
     except FileNotFoundError:
         return []
@@ -1511,16 +1534,18 @@ def enforce_forbidden_paths(cwd: Path, forbidden_prefixes: list[str]) -> list[st
             if not (new_match or old_match):
                 continue
             subprocess.run(
-                ["git", "reset", "-q", "HEAD", "--", path_a, path_b],
+                git_cmd("reset", "-q", "HEAD", "--", path_a, path_b),
                 cwd=str(cwd),
                 capture_output=True,
                 check=False,
+                env=git_env(),
             )
             subprocess.run(
-                ["git", "checkout", "--", path_b],
+                git_cmd("checkout", "--", path_b),
                 cwd=str(cwd),
                 capture_output=True,
                 check=False,
+                env=git_env(),
             )
             if path_a != path_b:
                 _safe_unlink(cwd, path_a)
@@ -1537,24 +1562,27 @@ def enforce_forbidden_paths(cwd: Path, forbidden_prefixes: list[str]) -> list[st
             _safe_unlink(cwd, path_a)
         elif status[0] == "A":
             subprocess.run(
-                ["git", "reset", "-q", "HEAD", "--", path_a],
+                git_cmd("reset", "-q", "HEAD", "--", path_a),
                 cwd=str(cwd),
                 capture_output=True,
                 check=False,
+                env=git_env(),
             )
             _safe_unlink(cwd, path_a)
         else:
             subprocess.run(
-                ["git", "reset", "-q", "HEAD", "--", path_a],
+                git_cmd("reset", "-q", "HEAD", "--", path_a),
                 cwd=str(cwd),
                 capture_output=True,
                 check=False,
+                env=git_env(),
             )
             subprocess.run(
-                ["git", "checkout", "--", path_a],
+                git_cmd("checkout", "--", path_a),
                 cwd=str(cwd),
                 capture_output=True,
                 check=False,
+                env=git_env(),
             )
 
         if path_a not in seen:

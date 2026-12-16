@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .gitsafe import git_cmd, git_env
+
 BRANCH_PREFIX = "hermes/"
 REVIEW_MARKER = "HARNESS_REVIEW:"
 LAND_PROTOCOL_VERSION = 1
@@ -45,20 +47,19 @@ def run_git(
     input_text: str | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run ``git <args>`` in ``cwd`` without prompting; never raises for git failures."""
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    if extra_env:
-        env.update(extra_env)
+    """Run ``git <args>`` in ``cwd`` without prompting; never raises for git failures.
+
+    Hooks, fsmonitor and any global config an agent could write are off (see ``gitsafe``).
+    """
     try:
         return subprocess.run(
-            ["git", *args],
+            git_cmd(*args),
             cwd=str(cwd),
             input=input_text,
             capture_output=True,
             text=True,
             check=False,
-            env=env,
+            env=git_env(extra_env),
         )
     except (FileNotFoundError, NotADirectoryError) as exc:
         return subprocess.CompletedProcess(["git", *args], 127, "", str(exc))
@@ -287,10 +288,11 @@ def snapshot_diff(worktree: Path, old_sha: str, new_sha: str) -> bytes:
         return b""
     try:
         proc = subprocess.run(
-            ["git", "diff", "--binary", "--no-renames", old_sha, new_sha],
+            git_cmd("diff", "--binary", "--no-renames", old_sha, new_sha),
             cwd=str(worktree),
             capture_output=True,
             check=False,
+            env=git_env(),
         )
     except (FileNotFoundError, NotADirectoryError):
         return b""
@@ -409,10 +411,11 @@ def state_fingerprint(cwd: Path) -> dict[str, str] | None:
     head = rev_parse(cwd, "HEAD")
     try:
         proc = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            git_cmd("status", "--porcelain=v1", "-z", "-uall"),
             cwd=str(cwd),
             capture_output=True,
             check=False,
+            env=git_env(),
         )
     except (FileNotFoundError, NotADirectoryError):
         return None

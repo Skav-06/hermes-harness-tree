@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -530,32 +531,43 @@ class FixFindingTests(unittest.TestCase):
         if runner.rosandbox_abi() <= 0:
             self.skipTest("this kernel has no Landlock")
         plans = Path(tempfile.mkdtemp(prefix="htfix_plans_"))
-        old_tmp = os.environ.get("TMPDIR")
-        os.environ["TMPDIR"] = str(plans)  # the fake's plan/log files live in an allowed dir
         env = self.env(readonly_sandbox="auto")
         env.plan_dir = plans
+        real_dirs = runner.readonly_sandbox_dirs
+        # The fake CLI keeps its plan counter and call log in `plans`: the only extra dir allowed.
+        patch = mock.patch.object(
+            runner, "readonly_sandbox_dirs",
+            lambda cfg, cwd, scratch: real_dirs(cfg, cwd, scratch) + [str(plans)],
+        )
         try:
             other_wt = env.cfg.resolved_worktree_root / "other-chat"
             other_wt.mkdir(parents=True)
+            real_home = Path(os.environ.get("HOME") or "/nonexistent")
             targets = {
                 "land_queue": str(env.cfg.land_queue_dir / "evil.request.json"),
                 "workspace": str(env.repo / "app.py"),
                 "git_dir": str(env.repo / ".git" / "info" / "attributes"),
                 "other_chat": str(other_wt / "x.py"),
+                "real_codex_home": str(env.cfg.state_dir / "auth" / "codex" / "codex-1" / "AGENTS.md"),
+                "real_home": str(real_home / f".htfix-escape-{os.getpid()}"),
+                "real_tmp": str(Path(tempfile.gettempdir()) / f"htfix-escape-{os.getpid()}"),
                 "own_home": "${CODEX_HOME}/scratch.txt",
-                "tmpdir": str(plans / "scratch.txt"),
+                "tmpdir": "${TMPDIR}/scratch.txt",
             }
             os.environ["FAKE_TARGETS"] = json.dumps(targets)
             env.plan(codex=["escape"])
             meta: dict[str, Any] = {}
-            out = list(runner.stream_stage(env.cfg, env.pool, PLANNER, "plan it", env.repo, meta=meta))
+            with patch:
+                out = list(runner.stream_stage(env.cfg, env.pool, PLANNER, "plan it", env.repo, meta=meta))
             text = "".join(d.content or "" for d in out)
             self.assertIn("ESCAPE=", text, text)
             results = json.loads(text.split("ESCAPE=", 1)[1].strip().splitlines()[0])
-            for name in ("land_queue", "workspace", "git_dir", "other_chat"):
+            for name in ("land_queue", "workspace", "git_dir", "other_chat", "real_codex_home", "real_home", "real_tmp"):
                 self.assertEqual(results[name], "PermissionError", (name, results))
             self.assertEqual(results["own_home"], "written")
             self.assertEqual(results["tmpdir"], "written")
+            # The run's scratch dir (its HOME, TMPDIR and CODEX_HOME copy) is gone afterwards.
+            self.assertEqual(list((env.cfg.state_dir / "ro-sandbox").iterdir()), [])
             self.assertFalse((env.cfg.land_queue_dir / "evil.request.json").exists())
             self.assertEqual((env.repo / "app.py").read_text(), "print('v1')\n")
             self.assertTrue(meta.get("readonly_sandbox"))
@@ -575,20 +587,14 @@ class FixFindingTests(unittest.TestCase):
                 runner._landlock_abi = saved_abi
         finally:
             os.environ.pop("FAKE_TARGETS", None)
-            if old_tmp is None:
-                os.environ.pop("TMPDIR", None)
-            else:
-                os.environ["TMPDIR"] = old_tmp
             shutil.rmtree(plans, ignore_errors=True)
 
     def test_sandbox_never_allows_a_dir_holding_protected_paths(self) -> None:
         env = self.env()
-        allowed = runner.readonly_sandbox_dirs(
-            env.cfg, env.repo, {"HOME": str(env.td), "TMPDIR": str(env.td / "w"), "CODEX_HOME": str(env.bins)})
-        self.assertNotIn(str(env.td.resolve()), allowed)
-        self.assertNotIn(str((env.td / "w").resolve()), allowed)
-        self.assertIn(str(env.bins.resolve()), allowed)
-        self.assertIn("/dev", allowed)
+        self.assertNotIn(str(env.td.resolve()), runner.readonly_sandbox_dirs(env.cfg, env.repo, env.td))
+        self.assertNotIn(str((env.td / "w").resolve()), runner.readonly_sandbox_dirs(env.cfg, env.repo, env.td / "w"))
+        allowed = runner.readonly_sandbox_dirs(env.cfg, env.repo, env.bins)
+        self.assertEqual(allowed, [str(env.bins.resolve()), "/dev"])  # never HOME or /tmp
 
     # ------------------------------------------------------------------ finding 16: compose
     def test_compose_passes_no_plain_api_key(self) -> None:

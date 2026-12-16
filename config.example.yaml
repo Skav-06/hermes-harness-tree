@@ -101,7 +101,9 @@ max_concurrent_cli: 0
 codex_native_sandbox: false
 
 # Read-only stages (gate / plan) run under a kernel (Landlock) write block: they can write only
-# their CLI's own home / config dir and temp dirs, never the workspace, any worktree, the shared
+# a per-run scratch dir (<state_dir>/ro-sandbox/, deleted afterwards) with their HOME, TMPDIR and
+# a copy of their CLI's state dir (only a valid refreshed login and session transcripts are
+# copied back), never the real home, CODEX_HOME, /tmp, the workspace, any worktree, the shared
 # .git, the land queue or this config. "auto": codex stages (their own sandbox is bypassed),
 # skipped with a log line when the kernel has no Landlock; "on": every read-only stage, and the
 # stage fails without Landlock; "off".

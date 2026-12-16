@@ -721,11 +721,12 @@ def _ensure_git_exclude(cwd: Path, pattern: str = ".harness_tree/") -> None:
     exclude_path: Path | None = None
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--git-path", "info/exclude"],
+            landing.git_cmd("rev-parse", "--git-path", "info/exclude"),
             cwd=str(cwd),
             capture_output=True,
             text=True,
             check=False,
+            env=landing.git_env(),
         )
         if proc.returncode == 0 and proc.stdout.strip():
             raw = proc.stdout.strip()
@@ -797,31 +798,34 @@ def _git_change_snapshot(cwd: Path, since: str = "") -> str:
     parts: list[str] = _git_range_snapshot(cwd, since) if since else []
     try:
         diff_stat = subprocess.run(
-            ["git", "diff", "--stat"],
+            landing.git_cmd("diff", "--stat"),
             cwd=str(cwd),
             capture_output=True,
             text=True,
             check=False,
+            env=landing.git_env(),
         )
         if diff_stat.returncode == 0 and diff_stat.stdout.strip():
             parts.append("git diff --stat:\n" + diff_stat.stdout.strip())
 
         staged_stat = subprocess.run(
-            ["git", "diff", "--cached", "--stat"],
+            landing.git_cmd("diff", "--cached", "--stat"),
             cwd=str(cwd),
             capture_output=True,
             text=True,
             check=False,
+            env=landing.git_env(),
         )
         if staged_stat.returncode == 0 and staged_stat.stdout.strip():
             parts.append("git diff --cached --stat:\n" + staged_stat.stdout.strip())
 
         status_proc = subprocess.run(
-            ["git", "status", "--short"],
+            landing.git_cmd("status", "--short"),
             cwd=str(cwd),
             capture_output=True,
             text=True,
             check=False,
+            env=landing.git_env(),
         )
         if status_proc.returncode == 0 and status_proc.stdout.strip():
             parts.append("git status --short:\n" + status_proc.stdout.strip())
@@ -838,11 +842,9 @@ def _stderr_tail(proc: subprocess.CompletedProcess[bytes]) -> str:
 
 
 def _apply_patch_bytes(cwd: Path, patch: bytes, *, three_way: bool) -> subprocess.CompletedProcess[bytes]:
-    args = ["git", "apply", "--whitespace=nowarn"]
-    if three_way:
-        args.insert(2, "--3way")
+    args = landing.git_cmd("apply", "--whitespace=nowarn", *(["--3way"] if three_way else []))
     try:
-        return subprocess.run(args, cwd=str(cwd), input=patch, capture_output=True, check=False)
+        return subprocess.run(args, cwd=str(cwd), input=patch, capture_output=True, check=False, env=landing.git_env())
     except (FileNotFoundError, NotADirectoryError) as exc:
         return subprocess.CompletedProcess(args, 127, b"", str(exc).encode("utf-8"))
 
@@ -851,10 +853,11 @@ def _branch_file_patch(temp_wt: Path, since: list[str], path: str) -> bytes:
     """One file's part of a branch patch (binary-safe, no rename detection)."""
     try:
         proc = subprocess.run(
-            ["git", "diff", "--cached", "--binary", "--no-renames", *since, "--", f":(literal){path}"],
+            landing.git_cmd("diff", "--cached", "--binary", "--no-renames", *since, "--", f":(literal){path}"),
             cwd=str(temp_wt),
             capture_output=True,
             check=False,
+            env=landing.git_env(),
         )
     except (FileNotFoundError, NotADirectoryError):
         return b""
@@ -2788,10 +2791,11 @@ class HarnessOrchestrator:
                     )
                     changed_files = [name for name in names_proc.stdout.split("\0") if name]
                     diff_proc = subprocess.run(
-                        ["git", "diff", "--cached", "--binary", "--no-renames", *since],
+                        landing.git_cmd("diff", "--cached", "--binary", "--no-renames", *since),
                         cwd=str(temp_wt),
                         capture_output=True,
                         check=False,
+                        env=landing.git_env(),
                     )
                     patch_bytes = diff_proc.stdout or b""
                     if branch_cancelled or _cancelled():
