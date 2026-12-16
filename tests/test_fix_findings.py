@@ -37,6 +37,22 @@ from harness_tree.turns import TurnManager  # noqa: E402
 
 EXTRA_MODES = '''elif MODE == "pass":
     ok("Looks good.\\nHARNESS_REVIEW: PASS")
+elif MODE == "review_fail":
+    ok("Not yet.\\nHARNESS_REVIEW: FAIL — naming of C is off")
+elif MODE == "edit_c":
+    Path("feature_c.py").write_text("c = 1\\n", encoding="utf-8")
+    ok("did C")
+elif MODE == "edit_d":
+    Path("feature_d.py").write_text("d = 1\\n", encoding="utf-8")
+    ok("did D")
+elif MODE == "orphan_crash":
+    git("checkout", "-q", "--orphan", f"x{CALL_NO}")
+    Path("junk.py").write_text("junk = 1\\n", encoding="utf-8")
+    git("add", "-A")
+    git("-c", "user.name=a", "-c", "user.email=a@a", "commit", "-qm", "junk")
+    session()
+    print("panic", file=sys.stderr, flush=True)
+    sys.exit(101)
 elif MODE == "edit_a":
     Path("feature_a.py").write_text("a = 1\\n", encoding="utf-8")
     ok("did A")
@@ -297,6 +313,165 @@ class FixFindingTests(unittest.TestCase):
         self.assertNotIn("fails on the base", content2)
         self.assertIn("Harness test gate failed", content2)
         self.assertEqual([r["verdict"] for r in env2.requests()], ["FAIL"])
+
+    # ------------------------------------------------------------------ review 2, findings 0/5: base waiver
+    # A gate shaped like tools/testing/lockdown_guard.py on v3.3 today: one check (G9) already
+    # fails on the base, every failure exits 1, and the output holds clock times, durations and
+    # the checkout's own path, partly in lines cut at a fixed width.
+    GUARD = """
+import os, sys, time
+root = os.getcwd()
+print("ok   G1 the lockdown is on for a hosted workspace in a brand")
+print(time.strftime("%H:%M:%S"), "lockdown: blocked Read in a chat (path):", root + "/server/secrets/postgres.json")
+line = "04:00:11 lockdown: blocked reply in a chat (command): slot render -- cp " + root
+print((line + "/tools/testing/tmp_test/lockdown_guard/server/brands/acme/people/mallory/jobs/PS1/plan.json")[:WIDTH])
+print("ran in %.3fs" % (time.perf_counter() % 1))
+print("FAIL G9 and they still cover what's shut around them ['testing/tmp_test/lockdown_guard/drive/My Drive/Backups/b.zip']")
+extra = [name for name in ("feature_a.py",) if os.path.exists(name)]
+for name in extra:
+    print("FAIL G4 a held chat may not open", name)
+print("%d of 414" % (413 - len(extra)))
+sys.exit(1)
+"""
+
+    def test_same_failure_as_the_base_is_waived_and_a_new_one_is_not(self) -> None:
+        env = self.env(test_fix_rounds=0)
+        chat = "20261216_041200_a1b2c3"  # a Hermes session id
+        # The long line is cut at a fixed width, 40 characters past the chat worktree's path.
+        width = len("04:00:11 lockdown: blocked reply in a chat (command): slot render -- cp ")
+        width += len(str((env.cfg.resolved_worktree_root / chat).resolve())) + 40
+        guard = env.td / "guard.py"
+        guard.write_text(self.GUARD.replace("WIDTH", str(width)), encoding="utf-8")
+        env.cfg.test_commands = [f"python3 {guard}"]
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, c1 = run(orch, chat, [{"role": "user", "content": "add feature b"}], chat_role="task")
+        self.assertIn("not counted against this change", c1)
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], c1)
+        self.assertEqual(orch._baseline_results, {}, "a failing base result is never reused")
+        self.assertIn("FAIL G9", orch.sessions.get(chat).get("test_waivers", ""))
+
+        # The next Reviewer of the chat is told; one more violation is counted.
+        p2 = env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, c2 = run(orch, chat, follow_up("add feature b", c1, "now add feature a"), chat_role="task")
+        prompts = [" ".join(r["argv"]) for r in env.calls(p2, "claude")]
+        self.assertTrue(any("FAIL G9" in p and "base as well" in p for p in prompts), "the Reviewer is told")
+        self.assertNotIn("not counted against this change", c2)
+        self.assertIn("Harness test gate failed", c2)
+        self.assertEqual(env.requests()[-1]["verdict"], "FAIL", c2)
+        self.assertIn("not the failure the base", orch.sessions.get(chat).get("land_blockers", ""))
+
+    def test_failure_without_comparable_output_on_a_failing_base_is_counted(self) -> None:
+        cases = {
+            # Only a summary with counts: "2 files, 2 problems" is not the base's "1 files, 1 problems".
+            "summary": "python3 -c \"import os,sys; files=sorted(f for f in os.listdir('.') if f.endswith('.py')); "
+                       "bad=[f for f in files if f in ('app.py','feature_a.py')]; "
+                       "print(len(files), 'files,', len(bad), 'problems'); sys.exit(1 if bad else 0)\"",
+            # Prints nothing: nothing shows the change failed the same way.
+            "silent": "test ! -f app.py && test ! -f feature_a.py",
+        }
+        for name, cmd in cases.items():
+            with self.subTest(name):
+                env = self.env(test_commands=[cmd], test_fix_rounds=0)
+                orch = env.orch()
+                chat = f"20261216_0412{len(name):02d}_c0ffee"
+                env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+                _, content = run(orch, chat, [{"role": "user", "content": "add feature a"}], chat_role="task")
+                self.assertNotIn("not counted against this change", content)
+                self.assertIn("Harness test gate failed", content)
+                self.assertEqual([r["verdict"] for r in env.requests()], ["FAIL"], content)
+
+    def test_flaky_base_failure_is_not_reused(self) -> None:
+        env = self.env(test_fix_rounds=0)
+        flag = env.td / "box-broken"
+        flag.write_text("x", encoding="utf-8")
+        env.cfg.test_env = {"HT_FLAG": str(flag)}
+        env.cfg.test_commands = ['if [ -e "$HT_FLAG" ] || [ -e feature_a.py ]; then echo "FAIL: checks failed"; exit 1; fi']
+        orch = env.orch()
+        chat = "20261216_041300_feed01"
+        env.plan(codex=["ok"], agy=["edit_b"], claude=["pass"])
+        _, c1 = run(orch, chat, [{"role": "user", "content": "add feature b"}], chat_role="task")
+        self.assertIn("not counted against this change", c1)  # the box was broken for the base too
+        self.assertEqual(env.requests()[-1]["verdict"], "PASS", c1)
+
+        flag.unlink()  # the box is fixed: now only this chat's change fails the check
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, c2 = run(orch, chat, follow_up("add feature b", c1, "now add feature a"), chat_role="task")
+        self.assertNotIn("not counted against this change", c2)
+        self.assertEqual(env.requests()[-1]["verdict"], "FAIL", c2)
+
+    # ------------------------------------------------------------------ review 2, finding 1: FAIL review
+    def test_fail_review_does_not_clear_carried_land_blockers(self) -> None:
+        env = self.env({"t": [PLANNER, FANOUT, REV]})
+        orch = env.orch()
+        env.plan(codex=["ok", "crash"], agy=["edit_a"], claude=["quota"])
+        _, c1 = run(orch, "chatB", [{"role": "user", "content": "build A and B"}], chat_role="task")
+        env.unbench()
+        env.plan(codex=["ok"], agy=["ok"], claude=["pass"])
+        _, c2 = run(orch, "chatB", follow_up("build A and B", c1, "continue"), chat_role="task")
+        self.assertIn("parallel branch", orch.sessions.get("chatB").get("land_blockers", ""), c2)
+
+        # A full Executor → Reviewer pass whose Reviewer says FAIL resolves nothing...
+        env.plan(codex=["ok", "ok"], agy=["edit_c"], claude=["review_fail"])
+        _, c3 = run(orch, "chatB", follow_up("build A and B", c2, "also add C"), chat_role="task")
+        self.assertEqual(env.requests()[-1]["verdict"], "FAIL", c3)
+        self.assertIn("parallel branch", orch.sessions.get("chatB").get("land_blockers", ""))
+
+        # ...so the next Reviewer is still told about the missing branch.
+        p4 = env.plan(codex=["ok", "ok"], agy=["edit_d"], claude=["pass"])
+        run(orch, "chatB", follow_up("build A and B", c3, "fix the complaint, add D"), chat_role="task")
+        prompts = [" ".join(r["argv"]) for r in env.calls(p4, "claude")]
+        self.assertTrue(any("parallel branch" in p for p in prompts), "the open problem was dropped")
+
+    # ------------------------------------------------------------------ review 2, finding 2: new task
+    def test_unfinished_turn_blockers_survive_a_new_task(self) -> None:
+        for status in ("reviewed", "failed"):
+            with self.subTest(status):
+                env = self.env({"t": [PLANNER, FANOUT, REV]})
+                orch = env.orch()
+                chat = f"chat-{status}"
+                real = orch._commit_and_land
+                if status == "reviewed":
+                    # The commit step is cut right after the Reviewer (hard kill, git error...).
+                    orch._commit_and_land = lambda *a, **k: iter(())
+                    env.plan(codex=["ok", "crash"], agy=["edit_a"], claude=["pass"])
+                else:
+                    env.plan(codex=["ok", "crash"], agy=["edit_a"], claude=["quota"])
+                _, c1 = run(orch, chat, [{"role": "user", "content": "build A and B"}], chat_role="task")
+                rec = orch.turn_states.load(chat)
+                self.assertEqual(rec.get("status"), status, c1)
+                self.assertTrue(any("parallel branch" in b for b in rec.get("land_blockers", [])))
+                orch._commit_and_land = real
+                env.unbench()
+
+                # The user sends a new task instead of `continue`: A's edits are committed with it.
+                p2 = env.plan(codex=["ok", "ok"], agy=["edit_c"], claude=["review_fail"])
+                _, c2 = run(orch, chat, follow_up("build A and B", c1, "also add C"), chat_role="task")
+                prompts = [" ".join(r["argv"]) for r in env.calls(p2, "claude")]
+                self.assertTrue(any("parallel branch" in p for p in prompts), "the Reviewer is told")
+                committed = _git(env.worktree(orch, chat), "show", "--name-only", "--format=", "HEAD")
+                self.assertIn("feature_a.py", committed)
+                self.assertEqual(env.requests()[-1]["verdict"], "FAIL", c2)
+                self.assertIn("parallel branch", orch.sessions.get(chat).get("land_blockers", ""))
+
+    # ------------------------------------------------------------------ review 2, finding 3: undone stage
+    def test_undone_stage_leaves_no_foreign_history_blocker(self) -> None:
+        env = self.env()
+        orch = env.orch()
+        env.plan(codex=["ok"], agy=["orphan_crash"], claude=["pass"])
+        _, c1 = run(orch, "chatO", [{"role": "user", "content": "task one"}], chat_role="task")
+        rec = orch.turn_states.load("chatO")
+        self.assertEqual(rec.get("status"), "failed", c1)
+        wt = env.worktree(orch, "chatO")
+        self.assertFalse((wt / "junk.py").exists(), "the failed stage's files are undone")
+        self.assertEqual(rec.get("land_blockers"), [])
+
+        env.unbench()
+        env.plan(codex=["ok"], agy=["edit_a"], claude=["pass"])
+        _, c2 = run(orch, "chatO", follow_up("task one", c1, "continue"), chat_role="task")
+        self.assertNotIn("Verdict forced to FAIL", c2)
+        self.assertEqual([r["verdict"] for r in env.requests()], ["PASS"], c2)
+        self.assertEqual(orch.sessions.get("chatO").get("land_blockers", ""), "")
 
     # ------------------------------------------------------------------ finding 5: orphans
     def test_detached_daemon_of_a_cli_is_killed(self) -> None:

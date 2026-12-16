@@ -158,8 +158,9 @@ forbidden_prefixes:
 # Verification commands. The Reviewer is told to run them, and the harness itself runs every
 # one in the chat's worktree after a PASS review (shell, cwd = worktree, test_env added to the
 # environment, test_timeout_s each). Failures go back to the Reviewer up to test_fix_rounds
-# times; still failing = verdict FAIL (never lands). Use commands that work inside the runtime
-# image as written (e.g. the right interpreter and its dependencies).
+# times; still failing = verdict FAIL (never lands). A failure the chat's fork point has too is
+# waived only when the change adds no failure line to its output. Use commands that work inside
+# the runtime image as written (e.g. the right interpreter and its dependencies).
 test_commands:
   - "pytest -q"
 test_timeout_s: 1200

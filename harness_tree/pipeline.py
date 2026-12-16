@@ -44,6 +44,7 @@ _LAND_POLL_INTERVAL_S = 0.5
 _LAND_KEEPALIVE_S = 15.0
 _COMMIT_SUBJECT_MAX = 72
 _TEST_OUTPUT_TAIL = 3000
+_TEST_OUTPUT_KEEP = 512_000  # bytes of a test command's output kept for the base comparison
 _NO_MAIN_GATE = (
     "✗ This chat is the main chat (answers only), but no read-only gate model is set up: "
     "add a gate stage to the pipeline or set `main_gate_model` in the harness config."
@@ -691,7 +692,8 @@ def _stage_writes(stage: StageConfig) -> bool:
 
 
 def _load_blockers(raw: Any) -> list[str]:
-    """Landing blockers stored on a chat's session record (a JSON list in a string field)."""
+    """Texts stored on a chat's session record as a JSON list in a string field (landing
+    blockers, test waiver notes)."""
     if isinstance(raw, list):
         items = raw
     else:
@@ -700,6 +702,109 @@ def _load_blockers(raw: Any) -> list[str]:
         except ValueError:
             return []
     return [str(item) for item in items if str(item).strip()] if isinstance(items, list) else []
+
+
+# Parts of a test command's output that change from one run to the next without meaning
+# anything (clock times, durations, commit ids, addresses, temp names, progress): they are
+# masked before the change's output is compared with the base's.
+_TEST_OUTPUT_NOISE = (
+    (re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"), "<time>"),
+    (re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"), "<time>"),
+    (re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:ns|us|µs|ms|s|secs?|seconds?|mins?|minutes?|h|hours?)\b"), "<duration>"),
+    (re.compile(r"\b0x[0-9a-fA-F]+\b"), "0x<addr>"),
+    (re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*[0-9])[0-9a-f]{7,64}\b"), "<sha>"),
+    (re.compile(r"\btmp[A-Za-z0-9_]{6,}"), "tmp<name>"),
+    (re.compile(r"\bpytest-\d+\b"), "pytest-<n>"),
+    (re.compile(r"\[\s*\d{1,3}%\]"), "[<pct>]"),
+    (re.compile(r"\bpid[ =:]*\d+", re.IGNORECASE), "pid <n>"),
+)
+# A line that reports a check as passed ("ok G1 ...", "PASS C16 ...", "test_x PASSED",
+# "test_x ... ok") is never a failure line, whatever the check's name says.
+_TEST_PASS_LINE = re.compile(
+    r"^\[?\s*(?:ok|pass|passed|success|✓|✔)(?![\w-])|\bPASSED\b(?:\s*\[<pct>\])?$|\.\.\.\s*ok$",
+    re.IGNORECASE,
+)
+_TEST_ROOT_CUT_MIN = 8  # shortest piece of a checkout path, cut off at a line's end, that is masked
+
+
+def _test_root_variants(roots: list[str]) -> list[str]:
+    """The checkout paths as a test may print them: as given, resolved, and with every
+    character other than a letter or digit turned into ``-`` (per-project folder names)."""
+    variants: set[str] = set()
+    for root in roots:
+        if not root:
+            continue
+        forms = {root}
+        try:
+            forms.add(str(Path(root).resolve()))
+        except OSError:
+            pass
+        for form in list(forms):
+            forms.add(re.sub(r"[^A-Za-z0-9]", "-", form))
+        variants.update(form for form in forms if len(form) > 1)
+    return sorted(variants, key=len, reverse=True)
+
+
+def _test_failure_lines(text: str, roots: list[str]) -> list[str]:
+    """The lines of a test command's output that may report a failure, normalized.
+
+    The checkout's own path becomes ``<root>`` (also when a line was cut off inside it) and
+    run-to-run noise is masked; blank lines and lines that report a passed check are
+    dropped. Every other line counts (a summary such as "608 files, 2 problems" included),
+    so nothing else a check prints is ignored."""
+    variants = _test_root_variants(roots)
+    lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        for root in variants:
+            line = line.replace(root, "<root>")
+        for root in variants:
+            # A tool that cuts long lines at a fixed width may stop in the middle of the path.
+            cut = line.rfind(root[:_TEST_ROOT_CUT_MIN])
+            if cut >= 0 and root.startswith(line[cut:]):
+                line = line[:cut] + "<root>"
+        for pattern, repl in _TEST_OUTPUT_NOISE:
+            line = pattern.sub(repl, line)
+        line = " ".join(line.split())
+        if not line or _TEST_PASS_LINE.search(line):
+            continue
+        lines.append(line)
+    return lines
+
+
+def _lines_not_in(lines: list[str], base_lines: list[str]) -> list[str]:
+    """The ``lines`` that ``base_lines`` does not have, each occurrence counted: a line the
+    change's output has twice and the base's once is new once."""
+    budget: dict[str, int] = {}
+    for line in base_lines:
+        budget[line] = budget.get(line, 0) + 1
+    new: list[str] = []
+    for line in lines:
+        if budget.get(line, 0) > 0:
+            budget[line] -= 1
+        else:
+            new.append(line)
+    return new
+
+
+def _same_length_dir(parent: Path, like: Path) -> Path:
+    """A new empty directory in ``parent`` whose path is exactly as long as ``like``'s when
+    that fits (otherwise any new directory there).
+
+    The base's test run happens in it: some checks cut long lines at a fixed width, and with
+    both checkouts' paths the same length the base's output and the change's are cut at the
+    same place, so the two stay comparable once the paths are masked."""
+    want = len(str(like)) - len(str(parent)) - 1
+    if want >= 1:
+        for _ in range(20):
+            name = (uuid.uuid4().hex * (want // 32 + 1))[:want]
+            path = parent / name
+            try:
+                path.mkdir()
+            except FileExistsError:
+                continue
+            return path
+    return Path(tempfile.mkdtemp(prefix="base-", dir=str(parent)))
 
 
 def _commit_subject(user_request: str) -> str:
@@ -1251,6 +1356,7 @@ def _build_reviewer_prompt(
     image_root: Path | str = "/workspace/v3",
     test_feedback: str = "",
     known_problems: list[str] | None = None,
+    test_notes: list[str] | None = None,
 ) -> str:
     lines = [
         "You are Stage 3 (Reviewer & Tester) of a 3-stage software engineering pipeline.",
@@ -1302,6 +1408,15 @@ def _build_reviewer_prompt(
         )
         for cmd in test_commands:
             lines.append(f"- `{cmd}`")
+    if test_notes:
+        lines.append("")
+        lines.append(
+            "Test failures the harness found on this chat's base as well (it re-ran them on the commit "
+            "this chat forked from). They are not counted against this change while it adds nothing new "
+            "to their output; any new failure line, or a changed count in a summary, fails the turn:"
+        )
+        for note in test_notes[:8]:
+            lines.append(f"- {_short(note, 600)}")
     if test_feedback.strip():
         lines.extend(["", test_feedback.strip()])
 
@@ -2104,8 +2219,9 @@ class HarnessOrchestrator:
         fork_sha = record.get("fork_sha", "") or turn.fork_sha
         blockers = self._landing_blockers(turn, unmerged, fork_sha)
         # Problems an earlier commit of this chat was blocked by stay in force until a full
-        # Executor → Reviewer pass ran again (the Reviewer was told about them).
-        full_pass = turn.exec_ran and bool(turn.review_line)
+        # Executor → Reviewer pass ran again and the Reviewer, told about them, passed it.
+        # A FAIL verdict resolves nothing: they stay for the next turn.
+        full_pass = turn.exec_ran and turn.review_line == f"{landing.REVIEW_MARKER} PASS"
         carried = [] if full_pass else [
             b for b in _load_blockers(record.get("land_blockers")) if b not in turn.land_blockers
         ]
@@ -3079,19 +3195,25 @@ class HarnessOrchestrator:
 
     def _restore_partial(
         self, cwd: Path, snap: str, label: str, slug: str, turn: _ChatTurn | None = None
-    ) -> Iterator[StreamDelta]:
+    ) -> Generator[StreamDelta, None, bool]:
         """Put the chat worktree back to ``snap``; edits made since are saved as a patch first.
 
         A branch switch the stopped agent left behind is undone first, so the restore never
-        moves another branch's ref and the chat's next commit is not refused.
+        moves another branch's ref and the chat's next commit is not refused. Returns True
+        when the files are back to ``snap`` (or already were).
         """
         if not snap:
-            return
+            return False
         # The files go back to the snapshot right after, so a foreign checkout blocks nothing.
         yield from self._heal_branch(turn, cwd, label, block=False)
         now = self._snapshot(cwd)
-        if not now or now == snap or landing.snapshot_tree(cwd, now) == landing.snapshot_tree(cwd, snap):
-            return
+        if not now:
+            return False
+        if now == snap:
+            return True
+        now_tree = landing.snapshot_tree(cwd, now)
+        if now_tree == landing.snapshot_tree(cwd, snap):
+            return bool(now_tree)
         patch = landing.snapshot_diff(cwd, snap, now)
         saved = landing.save_harness_patch(cwd, "failed", f"{slug}-{label}", patch)
         ok, err = landing.restore_worktree_state(cwd, snap)
@@ -3105,6 +3227,42 @@ class HarnessOrchestrator:
             )
         else:
             yield StreamDelta(reasoning=f"\n⚠ Could not undo the unfinished edits of {label}: {err}\n")
+        return ok
+
+    def _forget_undone_stage(
+        self, turn: _ChatTurn | None, mark: int, undone: bool, cwd: Path, start_head: str
+    ) -> None:
+        """Drop the landing blockers a stage's write guard added (past ``mark``) once that
+        stage's edits were undone: what they warn about (another branch's files, commits the
+        agent made) is gone with them. They stay when the undo failed or the branch itself
+        no longer points where the stage started (history the agent rewrote is not undone)."""
+        if turn is None or not undone or len(turn.land_blockers) <= mark:
+            return
+        if start_head and landing.rev_parse(cwd, "HEAD") != start_head:
+            return
+        dropped = turn.land_blockers[mark:]
+        del turn.land_blockers[mark:]
+        self._log(f"chat={turn.slug} dropped {len(dropped)} landing problem(s) of an undone stage: {_short('; '.join(dropped), 300)}")
+
+    def _note_test_waivers(self, turn: _ChatTurn | None, waived: list[dict[str, Any]]) -> None:
+        """Keep the test failures the gate just waived on the chat's record, so every later
+        Reviewer of the chat is told about them (a gate run without waivers clears them)."""
+        if turn is None or not turn.in_worktree:
+            return
+        notes = [
+            f"`{item['cmd']}` fails on the base {str(item.get('base_sha') or '')[:7]} with exit code "
+            f"{item.get('rc')}, and this chat's change failed it the same way (not counted). Failure lines: "
+            + " | ".join(str(line) for line in item.get("lines") or [])
+            for item in waived
+        ]
+        stored = json.dumps(notes) if notes else ""
+        if self.sessions.get(turn.session_id).get("test_waivers", "") != stored:
+            self.sessions.update(turn.session_id, test_waivers=stored)
+
+    def _test_waiver_notes(self, turn: _ChatTurn | None) -> list[str]:
+        if turn is None or not turn.in_worktree:
+            return []
+        return _load_blockers(self.sessions.get(turn.session_id).get("test_waivers"))
 
     def _known_problems(self, turn: _ChatTurn | None) -> list[str]:
         """Landing blockers of this turn and of the chat's earlier, still unlanded commits."""
@@ -3115,6 +3273,29 @@ class HarnessOrchestrator:
             if blocker not in out:
                 out.append(blocker)
         return out
+
+    def _adopt_unfinished_turn(self, turn: _ChatTurn | None, prev: dict[str, Any]) -> None:
+        """A new task starts while the chat's last tree turn is unfinished (failed, stopped,
+        interrupted, or reviewed but never committed): its edits are still in the worktree and
+        are committed with this turn, so its landing problems must outlive its record.
+
+        Its blockers join the chat's pending ones, exactly as if it had been committed: the
+        Reviewer is told about them and only a full Executor → Reviewer pass that the Reviewer
+        passes clears them. Its parallel merge conflicts are checked again at this turn's commit.
+        """
+        if turn is None or not prev or str(prev.get("status") or "") not in _RESUMABLE:
+            return
+        blockers = _load_blockers(prev.get("land_blockers"))
+        if blockers:
+            pending = _load_blockers(self.sessions.get(turn.session_id).get("land_blockers"))
+            merged = pending + [b for b in blockers if b not in pending]
+            if len(merged) != len(pending):
+                self.sessions.update(turn.session_id, land_blockers=json.dumps(merged))
+                self._log(f"chat={turn.slug} kept {len(merged) - len(pending)} landing problem(s) of its unfinished turn")
+        conflicts = prev.get("merge_conflicts")
+        if isinstance(conflicts, dict):
+            for path, digest in conflicts.items():
+                turn.merge_conflicts.setdefault(str(path), str(digest))
 
     @staticmethod
     def _restore_turn_state(turn: _ChatTurn, record: dict[str, Any]) -> None:
@@ -3513,14 +3694,20 @@ class HarnessOrchestrator:
         cwd: Path,
         cancel_event: threading.Event | None,
         baseline_sha: str = "",
+        waived: list[dict[str, Any]] | None = None,
     ) -> Generator[StreamDelta, None, list[dict[str, Any]]]:
         """Run every configured test command in ``cwd``; returns the failures (empty = all passed).
 
         With ``baseline_sha`` (the commit the chat forked from), a command that fails is run
-        once more on a clean checkout of that commit: when it fails there too, with the same
-        exit code, the failure is pre-existing (a broken base, or a tool the box cannot run,
-        such as a test that needs a missing package). It is reported but does not count against
-        this change, so it never blocks every turn's landing or triggers a pointless fix round.
+        once more on a clean checkout of that commit. Its failure is waived only when this
+        change cannot have added to it (a broken base, or a tool the box cannot run, such as
+        a test that needs a missing package): the base fails with the same exit code, and
+        every failure line of the change's output is in the base's output too, once paths,
+        times and other run-to-run noise are masked. A waived failure is reported, added to
+        ``waived`` (the Reviewer is told about it) and not counted, so a broken base does not
+        block every turn's landing or trigger a pointless fix round. Anything else counts: a
+        failure that prints nothing to compare, a new line, a summary whose counts differ
+        from the base's. Such a failure carries the base's result as context for the fix round.
         """
         failures: list[dict[str, Any]] = []
         env = dict(os.environ)
@@ -3539,14 +3726,43 @@ class HarnessOrchestrator:
                 if _stopping(cancel_event):
                     failures.append({"cmd": cmd, "rc": None, "tail": "cancelled", "cancelled": True})
                     return failures
-                if base is not None and base.get("rc") == item.get("rc"):
-                    note = (
-                        f"⚠ Harness test `{cmd}` fails on the base {baseline_sha[:7]} too (rc={item['rc']}): "
-                        "pre-existing or environment problem, not counted against this change"
+                if base is not None and base.get("rc"):  # the base fails too (0 = passed there)
+                    roots = [str(cwd), str(base.get("root") or "")]
+                    lines = _test_failure_lines(str(item.get("output") or ""), roots)
+                    new_lines = _lines_not_in(lines, _test_failure_lines(str(base.get("output") or ""), roots))
+                    comparable = not item.get("clipped") and not base.get("clipped")
+                    if base.get("rc") == item.get("rc") and comparable and lines and not new_lines:
+                        note = (
+                            f"⚠ Harness test `{cmd}` fails on the base {baseline_sha[:7]} too, with the same "
+                            f"failure output (rc={item['rc']}): pre-existing, not counted against this change "
+                            "(the Reviewer is told)"
+                        )
+                        self._log(f"{note}: {_short(str(base.get('tail') or ''), 300)}")
+                        yield StreamDelta(reasoning=f"\n{note}\n", content=f"\n\n{note}\n")
+                        if waived is not None:
+                            waived.append({
+                                "cmd": cmd,
+                                "rc": item.get("rc"),
+                                "base_sha": baseline_sha,
+                                "lines": lines[:20],
+                            })
+                        continue
+                    item.update(
+                        base_sha=baseline_sha,
+                        base_rc=base.get("rc"),
+                        new_lines=new_lines if comparable else [],
                     )
-                    self._log(f"{note}: {_short(str(base.get('tail') or ''), 300)}")
-                    yield StreamDelta(reasoning=f"\n{note}\n", content=f"\n\n{note}\n")
-                    continue
+                    if base.get("rc") != item.get("rc"):
+                        why = f"with another exit code (rc={base.get('rc')})"
+                    elif not comparable:
+                        why = "but the output is too long to compare"
+                    elif not new_lines:
+                        why = "but it prints no failure lines to compare"
+                    else:
+                        why = f"but this change adds {len(new_lines)} failure line(s) to it"
+                    yield StreamDelta(
+                        reasoning=f"\n✗ `{cmd}` also fails on the base {baseline_sha[:7]}, {why}: counted\n"
+                    )
             failures.append(item)
         return failures
 
@@ -3579,13 +3795,15 @@ class HarnessOrchestrator:
                 yield StreamDelta(reasoning=f"\n✗ {cmd}: could not start ({exc})\n")
             return {"cmd": cmd, "rc": None, "tail": str(exc)}
         buf = bytearray()
+        clipped: list[bool] = []
 
         def _reader(stream: Any = proc.stdout, out: bytearray = buf) -> None:
             try:
                 for chunk in iter(lambda: stream.read(4096), b""):
                     out.extend(chunk)
-                    if len(out) > 256_000:
-                        del out[: len(out) - 128_000]
+                    if len(out) > _TEST_OUTPUT_KEEP:
+                        del out[: len(out) - _TEST_OUTPUT_KEEP // 2]
+                        clipped.append(True)
             except (OSError, ValueError):
                 pass
 
@@ -3620,7 +3838,8 @@ class HarnessOrchestrator:
         procs.kill_marked(marker, grace_s=0.5)
         reader.join(timeout=5)
         secs = time.monotonic() - started
-        tail = bytes(buf).decode("utf-8", errors="replace")[-_TEST_OUTPUT_TAIL:]
+        output = bytes(buf).decode("utf-8", errors="replace")
+        tail = output[-_TEST_OUTPUT_TAIL:]
         if cancelled:
             return {"cmd": cmd, "rc": None, "tail": "cancelled", "cancelled": True}
         if timed_out:
@@ -3630,7 +3849,10 @@ class HarnessOrchestrator:
         rc = proc.returncode
         if not quiet:
             yield StreamDelta(reasoning=f"\n{'✓' if rc == 0 else '✗'} {cmd} (rc={rc}, {secs:.0f} s)\n")
-        return {"cmd": cmd, "rc": rc, "tail": tail} if rc != 0 else None
+        if rc == 0:
+            return None
+        # The whole output (unless it was too long to keep) is compared with the base's.
+        return {"cmd": cmd, "rc": rc, "tail": tail, "output": output, "clipped": bool(clipped)}
 
     def _baseline_test(
         self,
@@ -3642,7 +3864,12 @@ class HarnessOrchestrator:
         cancel_event: threading.Event | None,
     ) -> Generator[StreamDelta, None, dict[str, Any] | None]:
         """``cmd`` on a clean temporary checkout of ``base_sha``: its result (``{"rc": 0}`` when it
-        passed there), or ``None`` when the base could not be checked out. Cached per commit."""
+        passed there, else its failure record with ``root``, the checkout's path), or ``None``
+        when the base could not be checked out.
+
+        Only a pass is cached per commit. A failure is never reused: a one-off failure there
+        (a flaky run, a full disk, a missing tool) must not excuse later failures of the chat.
+        """
         key = (base_sha, cmd)
         cached = self._baseline_results.get(key)
         if cached is not None:
@@ -3657,7 +3884,7 @@ class HarnessOrchestrator:
                         shutil.rmtree(old, ignore_errors=True)
                 except OSError:
                     pass
-            tmp = Path(tempfile.mkdtemp(prefix="base-", dir=str(root)))
+            tmp = _same_length_dir(root, cwd)
         except OSError:
             return None
         try:
@@ -3669,10 +3896,11 @@ class HarnessOrchestrator:
                 self._log(f"baseline checkout of {base_sha[:7]} failed: {_short(add.stderr, 200)}")
                 return None
             item = yield from self._run_one_test(cmd, tmp, env, timeout, cancel_event, quiet=True)
-            result = item if item is not None else {"cmd": cmd, "rc": 0, "tail": ""}
-            if not result.get("cancelled"):
+            if item is None:
+                result: dict[str, Any] = {"cmd": cmd, "rc": 0, "tail": ""}
                 self._baseline_results[key] = result
-            return result
+                return result
+            return {**item, "root": str(tmp)}
         except (OSError, subprocess.SubprocessError) as exc:
             self._log(f"baseline check of `{cmd}` failed: {exc}")
             return None
@@ -3694,12 +3922,14 @@ class HarnessOrchestrator:
     @staticmethod
     def _test_failure_summary(failures: list[dict[str, Any]]) -> str:
         return "; ".join(
-            f"`{item['cmd']}` " + (f"rc={item['rc']}" if item.get("rc") is not None else "did not finish")
+            f"`{item['cmd']}` "
+            + (f"rc={item['rc']}" if item.get("rc") is not None else "did not finish")
+            + (f", not the failure the base {str(item['base_sha'])[:7]} has" if item.get("base_rc") else "")
             for item in failures
         )
 
     @staticmethod
-    def _test_feedback(failures: list[dict[str, Any]]) -> str:
+    def _test_feedback(failures: list[dict[str, Any]], waived: list[dict[str, Any]] | None = None) -> str:
         lines = [
             "HARNESS TEST GATE FAILED. The harness ran the configured test commands after your review and "
             "these failed. Fix the cause (or, if a failure is unrelated to this change and was already "
@@ -3711,6 +3941,25 @@ class HarnessOrchestrator:
             tail = str(item.get("tail") or "").strip()
             if tail:
                 lines.append("```\n" + tail[-1500:] + "\n```")
+            if item.get("base_rc"):
+                base = str(item.get("base_sha") or "")[:7]
+                new_lines = [str(line) for line in item.get("new_lines") or []]
+                if new_lines:
+                    lines.append(
+                        f"  It fails on the base {base} too (exit code {item['base_rc']}), but these failure "
+                        "lines are new in this change's output (paths, times and ids masked); they are what counts:"
+                    )
+                    lines.append("```\n" + "\n".join(new_lines[:40])[:1500] + "\n```")
+                else:
+                    lines.append(
+                        f"  It fails on the base {base} too (exit code {item['base_rc']}), but the two runs "
+                        "could not be shown to fail the same way, so it counts."
+                    )
+        for item in waived or []:
+            lines.append(
+                f"- Not counted: `{item['cmd']}` (exit code {item.get('rc')}) fails exactly the same way on the "
+                f"base {str(item.get('base_sha') or '')[:7]}; it was already failing before this change."
+            )
         return "\n".join(lines)
 
     # ------------------------------------------------------------ turn records
@@ -4088,6 +4337,10 @@ class HarnessOrchestrator:
 
                 # ---------------------------------------------------------- tree stages
                 if record is None:
+                    if not resume:
+                        # This run's record replaces the chat's last one: an unfinished turn's
+                        # landing problems move to the chat's record first.
+                        self._adopt_unfinished_turn(turn, self.turn_states.load(session_id))
                     record = dict(resume) if resume else {}
                     record.update(
                         run_id=opts.run_id,
@@ -4216,6 +4469,7 @@ class HarnessOrchestrator:
                             image_root=_cwd,
                             test_feedback=feedback,
                             known_problems=self._known_problems(turn),
+                            test_notes=self._test_waiver_notes(turn),
                         )
                     elif cand.mode == "gate":
                         prompt = _build_gate_prompt(_up, image_root=_cwd)
@@ -4279,16 +4533,21 @@ class HarnessOrchestrator:
                     )
 
                 reverted_now: list[str] = []
+                # Blockers the write guard adds past this point belong to this stage: an undo of
+                # the stage's edits takes them back (`_forget_undone_stage`).
+                guard_mark = len(turn.land_blockers) if turn is not None else 0
                 if writes:
                     reverted_now = yield from self._guard_stage_writes(stage, cwd, pre_head, own, turn)
 
                 if result.get("cancelled") or _stopping(cancel_event):
                     if own and cur_snap:
-                        yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                        undone = yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                        self._forget_undone_stage(turn, guard_mark, undone, cwd, pre_head)
                     return
                 if not result.get("succeeded"):
                     if own and cur_snap:
-                        yield from self._restore_partial(cwd, cur_snap, f"failed {stage.name}", turn.slug if turn else "chat", turn)
+                        undone = yield from self._restore_partial(cwd, cur_snap, f"failed {stage.name}", turn.slug if turn else "chat", turn)
+                        self._forget_undone_stage(turn, guard_mark, undone, cwd, pre_head)
                     error = _short(str(result.get("error") or "failed"), 400).rstrip(". ")
                     _save(status=TURN_FAILED, error=error, next_idx=idx, stage_idx=idx, stage_name=stage.name)
                     where = f"Stage {stage_num}/{total_stages} · {stage.name}"
@@ -4360,17 +4619,29 @@ class HarnessOrchestrator:
                         rounds_left = max(0, int(self.cfg.test_fix_rounds or 0))
                         while verdict == "PASS":
                             test_snap = self._snapshot(cwd) if own else ""
+                            waived: list[dict[str, Any]] = []
                             failures = yield from self._run_test_commands(
-                                cwd, cancel_event, baseline_sha=self._test_baseline(turn, cwd)
+                                cwd, cancel_event, baseline_sha=self._test_baseline(turn, cwd), waived=waived
                             )
                             if own and test_snap:
                                 landing.restore_worktree_state(cwd, test_snap)  # drop files the tests wrote
                             if _stopping(cancel_event):
                                 if own and cur_snap:
-                                    yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                                    undone = yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                                    self._forget_undone_stage(turn, guard_mark, undone, cwd, pre_head)
                                 return
+                            self._note_test_waivers(turn, waived)
                             if not failures:
-                                yield StreamDelta(content="\n\n✓ Harness test gate passed: " + ", ".join(f"`{c}`" for c in self.cfg.test_commands) + "\n")
+                                if waived:
+                                    yield StreamDelta(
+                                        content=(
+                                            "\n\n✓ Harness test gate: no new failures ("
+                                            + ", ".join(f"`{w['cmd']}`" for w in waived)
+                                            + " fails exactly as on the base, not counted)\n"
+                                        )
+                                    )
+                                else:
+                                    yield StreamDelta(content="\n\n✓ Harness test gate passed: " + ", ".join(f"`{c}`" for c in self.cfg.test_commands) + "\n")
                                 break
                             summary = self._test_failure_summary(failures)
                             if rounds_left <= 0:
@@ -4382,7 +4653,7 @@ class HarnessOrchestrator:
                             yield StreamDelta(
                                 content=f"\n\n⚠ Harness test gate failed ({summary}) → sending the failures back to the Reviewer...\n\n"
                             )
-                            feedback = self._test_feedback(failures)
+                            feedback = self._test_feedback(failures, waived)
                             pre_fix_head = landing.rev_parse(cwd, "HEAD") if is_git else ""
                             # The Reviewer-approved state: a fix round that does not finish is
                             # undone back to it (kept as a patch), never committed half-done.
@@ -4404,16 +4675,19 @@ class HarnessOrchestrator:
                                 pre_snap=fix_snap,
                                 turn=turn,
                             )
+                            fix_mark = len(turn.land_blockers) if turn is not None else 0
                             yield from self._guard_stage_writes(stage, cwd, pre_fix_head, own, turn)
                             if fix.get("cancelled") or _stopping(cancel_event):
                                 if own and cur_snap:
-                                    yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                                    undone = yield from self._restore_partial(cwd, cur_snap, f"stopped {stage.name}", turn.slug if turn else "chat", turn)
+                                    self._forget_undone_stage(turn, guard_mark, undone, cwd, pre_head)
                                 return
                             if not fix.get("succeeded"):
                                 if own and fix_snap:
-                                    yield from self._restore_partial(
+                                    undone = yield from self._restore_partial(
                                         cwd, fix_snap, f"failed {stage.name} test-fix round", turn.slug if turn else "chat", turn
                                     )
+                                    self._forget_undone_stage(turn, fix_mark, undone, cwd, pre_fix_head)
                                 if turn is not None:
                                     turn.land_blockers.append(f"harness test gate failed: {_short(summary, 200)}")
                                 yield StreamDelta(
@@ -4498,6 +4772,10 @@ class HarnessOrchestrator:
                 writes = _stage_writes(stage)
                 if writes and not (yield from self._ensure_turn_worktree(turn, cancel_event)):
                     return
+                if writes:
+                    # Whatever an unfinished tree turn left in the worktree is committed with this
+                    # turn's edits: its landing problems must not be lost.
+                    self._adopt_unfinished_turn(turn, self.turn_states.load(session_id))
                 own = writes and self._own_worktree(turn, turn.cwd)
                 start_snap = self._snapshot(turn.cwd) if own else ""
                 pre_head = landing.rev_parse(turn.cwd, "HEAD") if writes and (turn.cwd / ".git").exists() else ""
