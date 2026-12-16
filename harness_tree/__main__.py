@@ -122,9 +122,16 @@ def _cmd_serve(args: argparse.Namespace, cfg: HarnessConfig) -> int:
     bound_host, bound_port = server.server_address[:2]
     model_ids = [m["id"] for m in server.orchestrator.list_models()]
 
+    isolation = (
+        f"per-chat worktrees in {cfg.resolved_worktree_root}, land_mode={cfg.land_mode}"
+        if cfg.worktree_isolation
+        else "off (all chats share the workspace)"
+    )
     print(
         f"Hermes Harness Tree listening on http://{bound_host}:{bound_port}\n"
         f"  workspace : {cfg.workspace_dir}\n"
+        f"  isolation : {isolation}\n"
+        f"  fan-out   : {cfg.exec_fanout} (max {cfg.exec_fanout_max} parallel Executors)\n"
         f"  state_dir : {cfg.state_dir}\n"
         f"  auth      : {'enabled (Bearer)' if cfg.api_key else 'disabled'}\n"
         f"  models    : {', '.join(model_ids)}",

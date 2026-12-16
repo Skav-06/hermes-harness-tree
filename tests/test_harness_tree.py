@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -18,7 +19,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from harness_tree.accounts import AccountPool  # noqa: E402
-from harness_tree.config import HarnessConfig, StageConfig, load_config  # noqa: E402
+from harness_tree import landing  # noqa: E402
+from harness_tree.config import HarnessConfig, StageConfig, _parse_land_mode, load_config  # noqa: E402
 from harness_tree.formatting import MarkdownStreamSanitizer, sanitize_markdown_text  # noqa: E402
 from harness_tree.projectors import (  # noqa: E402
     AgyStreamProjector,
@@ -1066,6 +1068,1769 @@ with tempfile.TemporaryDirectory(prefix="htree_e2e_") as td:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------- 7. Per-chat worktree isolation + host land queue
+
+from harness_tree.pipeline import (  # noqa: E402
+    HarnessOrchestrator,
+    SessionStore,
+    _build_reviewer_prompt,
+    _chat_slug,
+)
+
+
+def _g(cwd: Path, *args: str, input_text: str | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    full_env = dict(os.environ)
+    full_env["GIT_TERMINAL_PROMPT"] = "0"
+    if env:
+        full_env.update(env)
+    try:
+        return subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", *args],
+            cwd=str(cwd),
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=full_env,
+        )
+    except (FileNotFoundError, NotADirectoryError) as exc:  # missing worktree -> failed check, not a crash
+        return subprocess.CompletedProcess(["git", *args], 127, "", str(exc))
+
+
+_LANDER_ID = {
+    "GIT_AUTHOR_NAME": "Fake Lander",
+    "GIT_AUTHOR_EMAIL": "lander@example.com",
+    "GIT_COMMITTER_NAME": "Fake Lander",
+    "GIT_COMMITTER_EMAIL": "lander@example.com",
+}
+
+
+class _FakeLander:
+    """Host lander stand-in: answers <slug>.request.json per the landing contract using real git."""
+
+    def __init__(self, queue_dir: Path, repo: Path, tmp_root: Path, delay: float = 0.0) -> None:
+        self.queue_dir = queue_dir
+        self.repo = repo
+        self.tmp_root = tmp_root
+        self.delay = delay  # seconds to "work" on each request before answering
+        self.seen: list[dict] = []
+        self.modes: list[int] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> "_FakeLander":
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=10)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            for req_path in sorted(self.queue_dir.glob("*.request.json")) if self.queue_dir.is_dir() else []:
+                req = landing.read_json(req_path)
+                if req is None:
+                    continue
+                self.seen.append(req)
+                self.modes.append(stat.S_IMODE(req_path.stat().st_mode))
+                if self.delay:
+                    time.sleep(self.delay)
+                result = self._process(req)
+                landing.write_json_atomic(self.queue_dir / f"{req['session']}.result.json", result)
+                current = landing.read_json(req_path)
+                if current is not None and current.get("head_sha") == req.get("head_sha"):
+                    req_path.unlink()
+            time.sleep(0.05)
+
+    def _push_branch(self, req: dict) -> str:
+        ref = f"refs/heads/hermes/{req['session']}"
+        _g(self.repo, "push", "--force", "origin", f"{req['head_sha']}:{ref}")
+        return ref
+
+    def _process(self, req: dict) -> dict:
+        out = {
+            "version": 1,
+            "session": req["session"],
+            "head_sha": req["head_sha"],
+            "status": "error",
+            "landed_sha": "",
+            "pushed_ref": "",
+            "message": "",
+            "finished": landing.iso_utc_now(),
+        }
+        base = req["base"]
+        if req["mode"] != "auto" or req["verdict"] != "PASS":
+            out.update(status="branch_pushed", pushed_ref=self._push_branch(req), message="branch only")
+            return out
+        _g(self.repo, "fetch", "origin", base)
+        tmp = self.tmp_root / f"{req['session']}-{os.urandom(3).hex()}"
+        _g(self.repo, "worktree", "add", "--detach", str(tmp), f"origin/{base}")
+        try:
+            diff = _g(self.repo, "diff", "--binary", req["fork_sha"], req["head_sha"]).stdout
+            applied = _g(tmp, "apply", "--3way", "--index", "--whitespace=nowarn", input_text=diff)
+            if applied.returncode != 0:
+                out.update(status="conflict", pushed_ref=self._push_branch(req), message=applied.stderr.strip())
+                return out
+            msg = _g(self.repo, "log", "-1", "--format=%B", req["head_sha"]).stdout
+            _g(tmp, "commit", "--quiet", "--file=-", input_text=msg, env=_LANDER_ID)
+            pushed = _g(tmp, "push", "origin", f"HEAD:refs/heads/{base}")
+            if pushed.returncode != 0:
+                out.update(status="conflict", pushed_ref=self._push_branch(req), message=pushed.stderr.strip())
+                return out
+            landed = _g(tmp, "rev-parse", "HEAD").stdout.strip()
+            if not _g(self.repo, "status", "--porcelain").stdout.strip():
+                _g(self.repo, "merge", "--ff-only", "--quiet", f"origin/{base}")
+            out.update(status="landed", landed_sha=landed, pushed_ref=f"refs/heads/{base}", message="ok")
+            return out
+        finally:
+            _g(self.repo, "worktree", "remove", "--force", str(tmp))
+
+
+def _iso_turn(orch: HarnessOrchestrator, model: str, session: str, text: str) -> tuple[str, str, list[str]]:
+    reasoning: list[str] = []
+    content: list[str] = []
+    errors: list[str] = []
+    for delta in orch.run_stream(model, [{"role": "user", "content": text}], session_id=session):
+        if delta.reasoning:
+            reasoning.append(delta.reasoning)
+        if delta.content:
+            content.append(delta.content)
+        if delta.is_error:
+            errors.append(delta.error_text)
+    return "".join(reasoning), "".join(content), errors
+
+
+# 7a. Pure helpers: verdict parsing, chat slugs, reviewer prompt rule
+check(
+    "parse_review_verdict: PASS only on a clean final marker; FAIL reason kept; missing/ambiguous = FAIL",
+    landing.parse_review_verdict("done\nHARNESS_REVIEW: PASS") == ("PASS", "HARNESS_REVIEW: PASS")
+    and landing.parse_review_verdict("**HARNESS_REVIEW: PASS**\n") == ("PASS", "HARNESS_REVIEW: PASS")
+    and landing.parse_review_verdict("HARNESS_REVIEW: FAIL — tests red") == ("FAIL", "HARNESS_REVIEW: FAIL — tests red")
+    and landing.parse_review_verdict("HARNESS_REVIEW: PASS\nHARNESS_REVIEW: FAIL — late fail")[0] == "FAIL"
+    and landing.parse_review_verdict("HARNESS_REVIEW: FAIL — x\n`HARNESS_REVIEW: PASS`")[0] == "PASS"
+    and landing.parse_review_verdict("All good, ship it.")[0] == "FAIL"
+    and landing.parse_review_verdict("HARNESS_REVIEW: PASS but 2 tests skipped")[0] == "FAIL",
+    str(landing.parse_review_verdict("All good, ship it.")),
+)
+
+long_a = "20261215_101010_" + "a" * 60 + "_one"
+long_b = "20261215_101010_" + "a" * 60 + "_two"
+check(
+    "_chat_slug keeps short ids, caps long/odd ids at 48 chars with a collision-proof hash",
+    _chat_slug("20261215_101010_abc123") == "20261215_101010_abc123"
+    and len(_chat_slug(long_a)) <= 48
+    and _chat_slug(long_a) != _chat_slug(long_b)
+    and _chat_slug("a b") != _chat_slug("a_b")
+    and ".." not in _chat_slug("x..y")
+    and not _chat_slug("w.lock").endswith(".lock"),
+    f"{_chat_slug(long_a)} {_chat_slug(long_b)} {_chat_slug('x..y')}",
+)
+
+rev_prompt = _build_reviewer_prompt("Add X", None, "", "", "(none)", [], [], [], harness_commits=True)
+check(
+    "Reviewer prompt requires the final HARNESS_REVIEW verdict line and forbids agent git commits",
+    "`HARNESS_REVIEW: PASS`" in rev_prompt
+    and "`HARNESS_REVIEW: FAIL — <short reason>`" in rev_prompt
+    and "Do NOT run git commit" in rev_prompt
+    and rev_prompt.rstrip().endswith("a missing verdict line counts as FAIL."),
+    rev_prompt[-400:],
+)
+
+# 7b. Config keys: parsing, env override, defaults for old configs
+with tempfile.TemporaryDirectory(prefix="htree_cfg_") as td:
+    td_p = Path(td)
+    cfg_json = td_p / "cfg.json"
+    cfg_json.write_text(json.dumps({
+        "workspace_dir": "/workspace/v3",
+        "worktree_isolation": True,
+        "worktree_root": "/workspace/.hermes-worktrees",
+        "base_branch": "v3.3",
+        "land_mode": "auto",
+        "land_wait_s": 90,
+        "git_author_name": "Bot",
+        "git_author_email": "bot@example.com",
+    }), encoding="utf-8")
+    new_cfg = load_config(cfg_json)
+    public = new_cfg.to_public_dict()
+    check(
+        "new landing config keys parse from file and appear in to_public_dict",
+        new_cfg.worktree_isolation is True
+        and new_cfg.worktree_root == Path("/workspace/.hermes-worktrees")
+        and new_cfg.base_branch == "v3.3"
+        and new_cfg.land_mode == "auto"
+        and new_cfg.land_wait_s == 90.0
+        and new_cfg.git_author_name == "Bot"
+        and new_cfg.git_author_email == "bot@example.com"
+        and public["land_mode"] == "auto"
+        and public["worktree_root"] == "/workspace/.hermes-worktrees"
+        and public["base_branch"] == "v3.3",
+        str(public)[:300],
+    )
+
+    derived_cfg = HarnessConfig(workspace_dir=Path("/workspace/v3"))
+    old_json = td_p / "old.json"
+    old_json.write_text(json.dumps({
+        "host": "127.0.0.1",
+        "port": 8320,
+        "workspace_dir": "/workspace/v3",
+        "state_dir": "/srv/harness-auth",
+        "worktree_isolation": False,
+        "test_commands": ["pytest -q"],
+    }), encoding="utf-8")
+    old_cfg = load_config(old_json)
+    example_cfg = load_config(ROOT / "config.example.yaml")
+    check(
+        "old configs load with backward-compatible landing defaults (off, 240 s, derived /workspace/.hermes-worktrees)",
+        example_cfg.land_mode == "off"
+        and example_cfg.worktree_isolation is False
+        and old_cfg.worktree_isolation is False
+        and old_cfg.land_mode == "off"
+        and old_cfg.worktree_root is None
+        and old_cfg.base_branch == ""
+        and old_cfg.land_wait_s == 240.0
+        and old_cfg.git_author_name == "Hermes Javy Dev"
+        and old_cfg.git_author_email == "hermes-javy-dev@users.noreply.github.com"
+        and derived_cfg.resolved_worktree_root == Path("/workspace/.hermes-worktrees")
+        and derived_cfg.land_queue_dir == Path("/srv/harness-auth/land-queue"),
+        f"{old_cfg.land_mode} {old_cfg.worktree_root} {derived_cfg.resolved_worktree_root}",
+    )
+
+    bad_json = td_p / "bad.json"
+    bad_json.write_text(json.dumps({"land_mode": "yolo"}), encoding="utf-8")
+    try:
+        load_config(bad_json)
+        bad_raised = False
+    except ValueError:
+        bad_raised = True
+    yaml_cfg_path = td_p / "cfg.yaml"
+    yaml_cfg_path.write_text("land_mode: off\nworktree_root:\nland_wait_s: 15\n", encoding="utf-8")
+    try:
+        yaml_cfg = load_config(yaml_cfg_path)
+        yaml_ok = yaml_cfg.land_mode == "off" and yaml_cfg.worktree_root is None and yaml_cfg.land_wait_s == 15.0
+    except RuntimeError:  # no YAML parser installed: nothing to check
+        yaml_ok = True
+    # PyYAML (YAML 1.1) loads unquoted `off` as False; ruamel (YAML 1.2) as "off".
+    yaml_ok = yaml_ok and _parse_land_mode(False) == "off" and _parse_land_mode(" Branch ") == "branch"
+    os.environ["HARNESS_TREE_LAND_MODE"] = "branch"
+    try:
+        env_mode = load_config(cfg_json).land_mode
+    finally:
+        os.environ.pop("HARNESS_TREE_LAND_MODE", None)
+    check(
+        "land_mode validates values, accepts unquoted YAML off, and HARNESS_TREE_LAND_MODE overrides the file",
+        bad_raised and yaml_ok and env_mode == "branch",
+        f"bad_raised={bad_raised} yaml_ok={yaml_ok} env_mode={env_mode}",
+    )
+
+# 7c. End-to-end isolation with a real bare origin, clone, fake CLIs and a fake host lander
+with tempfile.TemporaryDirectory(prefix="htree_iso_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    (seed / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+    main_head_before = _g(main_repo, "rev-parse", "HEAD").stdout.strip()
+
+    iso_bins = td_p / "bin"
+    iso_bins.mkdir()
+    exec_log = td_p / "exec_log.jsonl"
+    (iso_bins / "codex").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'iso-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Plan: implement it.'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (iso_bins / "agy").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, re, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "def emit(text, cid):\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': text}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid}}), flush=True)\n"
+        "if '--mode' in sys.argv:\n"
+        "    emit('Gate answer: app.py prints v1.' if 'Q_ONLY' in prompt else '[FORWARD_TO_TREE]', 'iso-gate')\n"
+        "    sys.exit(0)\n"
+        "start = time.time()\n"
+        "m = re.search(r'FEATURE=(\\w+)', prompt)\n"
+        "bm = re.search(r\"parallel branch '([^']+)'\", prompt)\n"
+        "if m and bm:\n"
+        "    m = re.search(r'(.+)', m.group(1) + '_' + bm.group(1).replace(' ', '_').lower())\n"
+        "if 'SLOW' in prompt:\n"
+        "    time.sleep(1.0)\n"
+        "if m and 'NOCHANGE' not in prompt:\n"
+        "    Path(m.group(1) + '.txt').write_text(m.group(1) + '\\n', encoding='utf-8')\n"
+        "    if 'AGENT_COMMIT' in prompt:\n"
+        "        ident = ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', '-c', 'commit.gpgsign=false']\n"
+        "        subprocess.run(['git', 'add', '-A'], check=True)\n"
+        "        subprocess.run(['git', *ident, 'commit', '-q', '-m', 'agent wip'], check=True)\n"
+        f"with open({str(exec_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'cwd': os.getcwd(), 'feature': m.group(1) if m else '', 'start': start, 'end': time.time()}) + '\\n')\n"
+        "emit('Executed.', 'iso-exec')\n",
+        encoding="utf-8",
+    )
+    (iso_bins / "claude").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "rule = 'RULE_OK' if '`HARNESS_REVIEW: PASS`' in prompt else 'RULE_MISSING'\n"
+        "out = f'Reviewed in {os.getcwd()} {rule}.'\n"
+        "if 'NO_MARKER' not in prompt:\n"
+        "    out += '\\nHARNESS_REVIEW: FAIL — tests red' if 'REVIEW_FAIL' in prompt else '\\nHARNESS_REVIEW: PASS'\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'iso-rev'}), flush=True)\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'iso-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for fake in iso_bins.iterdir():
+        fake.chmod(0o755)
+
+    iso_planner = StageConfig(name="Planner", provider="codex", model="gpt-6.3-astra", effort="xhigh", mode="plan", sandbox="read-only")
+    iso_exec = StageConfig(name="Executor", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write")
+    iso_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
+    iso_gate = StageConfig(name="Gate", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate", sandbox="read-only")
+    iso_cfg = HarnessConfig(
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="branch",
+        land_wait_s=30.0,
+        cli_commands={"codex": str(iso_bins / "codex"), "agy": str(iso_bins / "agy"), "claude": str(iso_bins / "claude")},
+        pipelines={
+            "iso-tree": [iso_planner, iso_exec, iso_review],
+            "iso-gated": [iso_gate, iso_planner, iso_exec, iso_review],
+            "iso-parallel": [
+                iso_planner,
+                StageConfig(
+                    name="Parallel Executors",
+                    provider="agy",
+                    model="gemini-4-neon-xhigh",
+                    mode="exec",
+                    branches=[
+                        StageConfig(name="UI", provider="agy", model="gemini-4-neon-xhigh", mode="exec", sandbox="workspace-write"),
+                        StageConfig(name="Feature", provider="agy", model="gemini-4-neon-xhigh", mode="exec", sandbox="workspace-write"),
+                    ],
+                ),
+                iso_review,
+            ],
+        },
+        single_models={"iso-solo": iso_exec},
+    )
+    iso_pool = AccountPool(iso_cfg.state_dir / "accounts.json", auth_root=iso_cfg.state_dir / "auth")
+    orch = HarnessOrchestrator(iso_cfg, iso_pool, SessionStore(iso_cfg.sessions_state_path))
+    wt_root = dev / ".hermes-worktrees"
+    queue_dir = iso_cfg.state_dir / "land-queue"
+    lander = _FakeLander(queue_dir, main_repo, td_p / "land-tmp").start()
+
+    def _origin_sha(ref: str) -> str:
+        return _g(origin, "rev-parse", "--verify", "--quiet", ref).stdout.strip()
+
+    def _req_for(slug: str) -> dict:
+        for req in reversed(lander.seen):
+            if req.get("session") == slug:
+                return req
+        return {}
+
+    try:
+        # Two chats at once (land_mode=branch): separate worktrees/branches, main checkout untouched.
+        fork0 = _g(main_repo, "rev-parse", "origin/v3.3").stdout.strip()
+        par_out: dict[str, tuple[str, str, list[str]]] = {}
+
+        def _par(session: str, feature: str) -> None:
+            par_out[session] = _iso_turn(orch, "iso-tree", session, f"FEATURE={feature} SLOW")
+
+        par_threads = [
+            threading.Thread(target=_par, args=("chat-alpha", "alpha")),
+            threading.Thread(target=_par, args=("chat-beta", "beta")),
+        ]
+        for t in par_threads:
+            t.start()
+        for t in par_threads:
+            t.join(timeout=60)
+
+        log_rows = [json.loads(line) for line in exec_log.read_text(encoding="utf-8").splitlines()]
+        cwd_by_feature = {row["feature"]: row["cwd"] for row in log_rows}
+        overlap = max(r["start"] for r in log_rows) < min(r["end"] for r in log_rows)
+        alpha_wt, beta_wt = wt_root / "chat-alpha", wt_root / "chat-beta"
+        check(
+            "two chats run their Executors in parallel, each in its own worktree on hermes/<slug>",
+            len(log_rows) == 2
+            and overlap
+            and Path(cwd_by_feature.get("alpha", "")).resolve() == alpha_wt.resolve()
+            and Path(cwd_by_feature.get("beta", "")).resolve() == beta_wt.resolve()
+            and _g(alpha_wt, "symbolic-ref", "--short", "HEAD").stdout.strip() == "hermes/chat-alpha"
+            and _g(beta_wt, "symbolic-ref", "--short", "HEAD").stdout.strip() == "hermes/chat-beta"
+            and (alpha_wt / "alpha.txt").is_file()
+            and not (alpha_wt / "beta.txt").exists()
+            and (beta_wt / "beta.txt").is_file()
+            and not (beta_wt / "alpha.txt").exists(),
+            f"rows={log_rows} out={ {k: v[2] for k, v in par_out.items()} }",
+        )
+        check(
+            "isolated chats never touch the main checkout (HEAD unchanged, clean, no feature files)",
+            _g(main_repo, "rev-parse", "HEAD").stdout.strip() == main_head_before
+            and _g(main_repo, "status", "--porcelain").stdout.strip() == ""
+            and not (main_repo / "alpha.txt").exists()
+            and not (main_repo / "beta.txt").exists()
+            and not (main_repo / ".harness_tree").exists(),
+            _g(main_repo, "status", "--porcelain").stdout,
+        )
+
+        alpha_req = _req_for("chat-alpha")
+        alpha_head = _g(alpha_wt, "rev-parse", "HEAD").stdout.strip()
+        created_ok = bool(alpha_req) and len(alpha_req.get("created", "")) == 20 and alpha_req["created"].endswith("Z")
+        check(
+            "land request matches the contract (fields, fork/head SHAs, PASS verdict, mode, title, 0644)",
+            bool(alpha_req)
+            and set(alpha_req) == {"version", "session", "worktree", "branch", "base", "fork_sha", "head_sha", "verdict", "mode", "title", "created"}
+            and alpha_req["version"] == 1
+            and alpha_req["session"] == "chat-alpha"
+            and Path(alpha_req["worktree"]).resolve() == alpha_wt.resolve()
+            and alpha_req["branch"] == "hermes/chat-alpha"
+            and alpha_req["base"] == "v3.3"
+            and alpha_req["fork_sha"] == fork0
+            and alpha_req["head_sha"] == alpha_head
+            and alpha_req["verdict"] == "PASS"
+            and alpha_req["mode"] == "branch"
+            and alpha_req["title"] == "hermes: FEATURE=alpha SLOW"
+            and created_ok
+            and all(mode == 0o644 for mode in lander.modes),
+            f"req={alpha_req} modes={[oct(m) for m in lander.modes]}",
+        )
+
+        alpha_log = _g(alpha_wt, "log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%s%n%b").stdout
+        alpha_files = _g(alpha_wt, "show", "--name-only", "--format=", "HEAD").stdout.split()
+        check(
+            "turn commit uses the configured author/committer, subject and body, and never includes .harness_tree/",
+            "Hermes Javy Dev <hermes-javy-dev@users.noreply.github.com>\nHermes Javy Dev <hermes-javy-dev@users.noreply.github.com>\nhermes: FEATURE=alpha SLOW" in alpha_log
+            and "Chat: chat-alpha" in alpha_log
+            and "Pipeline: iso-tree" in alpha_log
+            and "Review: HARNESS_REVIEW: PASS" in alpha_log
+            and alpha_files == ["alpha.txt"]
+            and (alpha_wt / ".harness_tree" / "plans").is_dir()
+            and _g(alpha_wt, "status", "--porcelain").stdout.strip() == "",
+            f"log={alpha_log!r} files={alpha_files}",
+        )
+        alpha_content = par_out.get("chat-alpha", ("", "", []))[1]
+        check(
+            "land_mode=branch streams the branch outcome; origin gets hermes/<slug>, base untouched; queue cleaned",
+            "↳ Pushed branch hermes/chat-alpha (land_mode=branch, not landed)" in alpha_content
+            and "↳ Pushed branch hermes/chat-beta (land_mode=branch, not landed)" in par_out.get("chat-beta", ("", "", []))[1]
+            and "RULE_OK" in alpha_content
+            and _origin_sha("refs/heads/hermes/chat-alpha") == alpha_head
+            and _origin_sha("refs/heads/v3.3") == fork0
+            and not list(queue_dir.glob("chat-alpha.*"))
+            and orch.sessions.get("chat-alpha").get("last_land_status") == "branch_pushed",
+            f"content={alpha_content[-300:]!r}",
+        )
+
+        # PASS + auto: commit -> request -> lander squashes onto v3.3 -> "✓ Landed".
+        iso_cfg.land_mode = "auto"
+        g_reason, g_content, g_err = _iso_turn(orch, "iso-tree", "chat-gamma", "FEATURE=gamma\nmore detail on a second line")
+        gamma_wt = wt_root / "chat-gamma"
+        landed_sha = _origin_sha("refs/heads/v3.3")
+        gamma_rec = orch.sessions.get("chat-gamma")
+        check(
+            "PASS + land_mode=auto commits, queues the request, and streams '✓ Landed on v3.3 as <sha>'",
+            not g_err
+            and f"✓ Landed on v3.3 as {landed_sha[:7]}" in g_content
+            and _g(origin, "show", "v3.3:gamma.txt").stdout == "gamma\n"
+            and _g(origin, "log", "-1", "--format=%s", "v3.3").stdout.strip() == "hermes: FEATURE=gamma"
+            and gamma_rec.get("last_land_status") == "landed"
+            and gamma_rec.get("landed_sha") == landed_sha
+            and _req_for("chat-gamma").get("verdict") == "PASS"
+            and _req_for("chat-gamma").get("mode") == "auto",
+            f"content={g_content[-200:]!r} err={g_err} rec={gamma_rec}",
+        )
+        check(
+            "after landing, the lander fast-forwards the clean main checkout (2-min sync stays unblocked)",
+            _g(main_repo, "rev-parse", "HEAD").stdout.strip() == landed_sha
+            and (main_repo / "gamma.txt").is_file()
+            and _g(main_repo, "status", "--porcelain").stdout.strip() == "",
+            _g(main_repo, "status", "--porcelain").stdout,
+        )
+
+        # Next turn in the same chat: clean + landed -> reset to newest origin/v3.3, fork_sha recorded.
+        d_reason, d_content, d_err = _iso_turn(orch, "iso-tree", "chat-gamma", "FEATURE=delta")
+        delta_req = _req_for("chat-gamma")
+        delta_diff = _g(main_repo, "diff", "--name-only", delta_req.get("fork_sha", ""), delta_req.get("head_sha", "")).stdout.split()
+        check(
+            "next turn after a landing resets the chat worktree to origin/v3.3 and forks the new diff from it",
+            not d_err
+            and "refreshed to origin/v3.3" in d_reason
+            and delta_req.get("fork_sha") == landed_sha
+            and delta_diff == ["delta.txt"]
+            and "✓ Landed on v3.3" in d_content
+            and _g(origin, "show", "v3.3:delta.txt").stdout == "delta\n"
+            and _g(origin, "show", "v3.3:gamma.txt").stdout == "gamma\n"
+            and _g(origin, "rev-list", "--count", f"{landed_sha}..v3.3").stdout.strip() == "1",
+            f"reason={d_reason[-300:]!r} req={delta_req} diff={delta_diff}",
+        )
+
+        # Missing reviewer marker -> FAIL -> branch push only.
+        base_before_eps = _origin_sha("refs/heads/v3.3")
+        e_reason, e_content, e_err = _iso_turn(orch, "iso-tree", "chat-eps", "FEATURE=eps NO_MARKER")
+        eps_body = _g(wt_root / "chat-eps", "log", "-1", "--format=%b").stdout
+        check(
+            "missing HARNESS_REVIEW marker counts as FAIL: request verdict FAIL, branch pushed, base untouched",
+            _req_for("chat-eps").get("verdict") == "FAIL"
+            and "↳ Pushed branch hermes/chat-eps (review FAIL, not landed)" in e_content
+            and "HARNESS_REVIEW: FAIL — reviewer printed no HARNESS_REVIEW: verdict line" in eps_body
+            and _origin_sha("refs/heads/v3.3") == base_before_eps
+            and bool(_origin_sha("refs/heads/hermes/chat-eps"))
+            and orch.sessions.get("chat-eps").get("last_land_status") == "branch_pushed",
+            f"content={e_content[-200:]!r} body={eps_body!r}",
+        )
+
+        # Explicit FAIL keeps the reviewer's reason in the commit body.
+        _iso_turn(orch, "iso-tree", "chat-fail", "FEATURE=phi REVIEW_FAIL")
+        fail_body = _g(wt_root / "chat-fail", "log", "-1", "--format=%b").stdout
+        check(
+            "explicit 'HARNESS_REVIEW: FAIL — reason' is recorded in the commit body and not landed",
+            "Review: HARNESS_REVIEW: FAIL — tests red" in fail_body
+            and _req_for("chat-fail").get("verdict") == "FAIL"
+            and not _g(origin, "show", "v3.3:phi.txt").stdout,
+            fail_body,
+        )
+
+        # No changes -> no commit, no request.
+        seen_before = len(lander.seen)
+        n_reason, n_content, n_err = _iso_turn(orch, "iso-tree", "chat-noop", "FEATURE=noop NOCHANGE")
+        noop_wt = wt_root / "chat-noop"
+        noop_rec = orch.sessions.get("chat-noop")
+        check(
+            "turn without file changes creates no commit and no land request (silent)",
+            not n_err
+            and len(lander.seen) == seen_before
+            and _g(noop_wt, "rev-parse", "HEAD").stdout.strip() == noop_rec.get("fork_sha")
+            and noop_rec.get("head_sha", "") == ""
+            and "Landed" not in n_content
+            and "Pushed" not in n_content
+            and "Committed" not in n_content,
+            f"content={n_content!r} rec={noop_rec}",
+        )
+
+        # Read-only gate answer -> no worktree, no commit, main untouched.
+        main_head_qa = _g(main_repo, "rev-parse", "HEAD").stdout.strip()
+        q_reason, q_content, q_err = _iso_turn(orch, "iso-gated", "chat-qa", "Q_ONLY what does app.py print?")
+        check(
+            "read-only gate Q&A turn creates no worktree, branch, commit or land request",
+            "Gate answer" in q_content
+            and not (wt_root / "chat-qa").exists()
+            and not _g(main_repo, "rev-parse", "--verify", "--quiet", "refs/heads/hermes/chat-qa").stdout.strip()
+            and not _req_for("chat-qa")
+            and _g(main_repo, "rev-parse", "HEAD").stdout.strip() == main_head_qa
+            and _g(main_repo, "status", "--porcelain").stdout.strip() == "",
+            f"content={q_content!r} err={q_err}",
+        )
+
+        # Single-model writer turn: committed but never auto-landed (no reviewer).
+        s_reason, s_content, s_err = _iso_turn(orch, "iso-solo", "chat-solo", "FEATURE=solo")
+        check(
+            "single-model writing turn commits in its worktree and only pushes a branch (no Reviewer = FAIL)",
+            _req_for("chat-solo").get("verdict") == "FAIL"
+            and "↳ Pushed branch hermes/chat-solo (review FAIL, not landed)" in s_content
+            and "no Reviewer stage ran this turn" in _g(wt_root / "chat-solo", "log", "-1", "--format=%b").stdout
+            and not (main_repo / "solo.txt").exists(),
+            f"content={s_content!r} err={s_err}",
+        )
+
+        # Agent made its own commit mid-turn -> folded into one harness commit and landed.
+        z_reason, z_content, z_err = _iso_turn(orch, "iso-tree", "chat-zeta", "FEATURE=zeta AGENT_COMMIT")
+        zeta_req = _req_for("chat-zeta")
+        check(
+            "commits an agent made itself are folded into the single harness commit before landing",
+            _g(main_repo, "rev-list", "--count", f"{zeta_req.get('fork_sha')}..{zeta_req.get('head_sha')}").stdout.strip() == "1"
+            and _g(main_repo, "log", "-1", "--format=%an|%s", zeta_req.get("head_sha", "")).stdout.strip() == "Hermes Javy Dev|hermes: FEATURE=zeta AGENT_COMMIT"
+            and "✓ Landed on v3.3" in z_content
+            and _g(origin, "show", "v3.3:zeta.txt").stdout == "zeta\n",
+            f"req={zeta_req} content={z_content[-200:]!r}",
+        )
+
+        # One task fanned out to two parallel Executor branches inside the chat's worktree.
+        exec_log.write_text("", encoding="utf-8")
+        p_reason, p_content, p_err = _iso_turn(orch, "iso-parallel", "chat-par", "FEATURE=par SLOW")
+        par_rows = [json.loads(line) for line in exec_log.read_text(encoding="utf-8").splitlines()]
+        par_req = _req_for("chat-par")
+        par_files = sorted(_g(main_repo, "diff", "--name-only", par_req.get("fork_sha", ""), par_req.get("head_sha", "")).stdout.split())
+        check(
+            "parallel Executor branches inside one chat run concurrently and land as one squashed commit",
+            not p_err
+            and len(par_rows) == 2
+            and max(r["start"] for r in par_rows) < min(r["end"] for r in par_rows)
+            and all(Path(r["cwd"]).resolve() != (wt_root / "chat-par").resolve() for r in par_rows)
+            and par_files == ["par_feature.txt", "par_ui.txt"]
+            and "✓ Landed on v3.3" in p_content
+            and _g(origin, "show", "v3.3:par_ui.txt").stdout == "par_ui\n"
+            and not (main_repo / ".harness_tree").exists(),
+            f"rows={par_rows} files={par_files} err={p_err} content={p_content[-200:]!r}",
+        )
+
+        # Lander down -> timeout message; answer picked up at the next turn.
+        lander.close()
+        iso_cfg.land_wait_s = 1.0
+        l_reason, l_content, l_err = _iso_turn(orch, "iso-tree", "chat-late", "FEATURE=late")
+        late_req_file = queue_dir / "chat-late.request.json"
+        check(
+            "lander silence streams '… Landing queued (lander did not answer in N s)' and keeps the request",
+            "… Landing queued (lander did not answer in 1 s)" in l_content
+            and late_req_file.is_file()
+            and orch.sessions.get("chat-late").get("last_land_status") == "queued",
+            f"content={l_content!r}",
+        )
+        lander = _FakeLander(queue_dir, main_repo, td_p / "land-tmp").start()
+        late_res_file = queue_dir / "chat-late.result.json"
+        for _ in range(200):
+            if late_res_file.is_file():
+                break
+            time.sleep(0.05)
+        r_reason, r_content, r_err = _iso_turn(orch, "iso-gated", "chat-late", "Q_ONLY did it land?")
+        late_wt = wt_root / "chat-late"
+        check(
+            "a late lander answer is reconciled on the next turn (landed -> worktree refreshed to origin/v3.3)",
+            "Previous turn: ✓ Landed on v3.3" in r_reason
+            and orch.sessions.get("chat-late").get("last_land_status") == "landed"
+            and not late_res_file.exists()
+            and _g(late_wt, "rev-parse", "HEAD").stdout.strip() == _g(main_repo, "rev-parse", "origin/v3.3").stdout.strip()
+            and (late_wt / "late.txt").is_file(),
+            f"reason={r_reason[-300:]!r}",
+        )
+        iso_cfg.land_wait_s = 30.0
+
+        # Cleanup: landed + clean + >14 days idle is removed; dirty or unlanded work is never deleted.
+        old_ts = str(int(time.time()) - 15 * 24 * 3600)
+        if late_wt.is_dir():
+            (late_wt / "scratch_notes.txt").write_text("unsaved work\n", encoding="utf-8")
+        for sid in ("chat-gamma", "chat-eps", "chat-late"):
+            orch.sessions.update(sid, updated_at=old_ts)
+        c_reason, c_content, c_err = _iso_turn(orch, "iso-tree", "chat-new", "FEATURE=fresh")
+        check(
+            "new chat worktree triggers cleanup of landed+clean worktrees idle >14 days only",
+            "Removed landed chat worktrees idle >14 days: chat-gamma" in c_reason
+            and not gamma_wt.exists()
+            and not _g(main_repo, "rev-parse", "--verify", "--quiet", "refs/heads/hermes/chat-gamma").stdout.strip()
+            and orch.sessions.get("chat-gamma").get("worktree") == ""
+            and (wt_root / "chat-eps").is_dir()
+            and (late_wt / "scratch_notes.txt").is_file()
+            and (wt_root / "chat-new").is_dir()
+            and "✓ Landed on v3.3" in c_content,
+            f"reason={c_reason[-400:]!r}",
+        )
+
+        # Through the real HTTP server: concurrent chats, explicit worktree_root, land_mode=off.
+        http_cfg = HarnessConfig(
+            host="127.0.0.1",
+            port=0,
+            workspace_dir=main_repo,
+            state_dir=td_p / "state-http",
+            worktree_isolation=True,
+            worktree_root=td_p / "wt-http",
+            land_mode="off",
+            cli_commands=dict(iso_cfg.cli_commands),
+            pipelines={"iso-tree": [iso_planner, iso_exec, iso_review]},
+        )
+        http_srv = create_server(http_cfg, pool=AccountPool(http_cfg.state_dir / "accounts.json", auth_root=http_cfg.state_dir / "auth"))
+        http_th = threading.Thread(target=http_srv.serve_forever, daemon=True)
+        http_th.start()
+        http_out: dict[str, str] = {}
+
+        def _http_chat(session: str, feature: str) -> None:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{http_srv.server_address[1]}/v1/chat/completions",
+                data=json.dumps({
+                    "model": "iso-tree",
+                    "stream": False,
+                    "harness_session_id": session,
+                    "messages": [{"role": "user", "content": f"FEATURE={feature} SLOW"}],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            resp = json.loads(urllib.request.urlopen(req, timeout=60).read())
+            http_out[session] = resp["choices"][0]["message"]["content"]
+
+        try:
+            http_threads = [
+                threading.Thread(target=_http_chat, args=("http-a", "httpa")),
+                threading.Thread(target=_http_chat, args=("http-b", "httpb")),
+            ]
+            for t in http_threads:
+                t.start()
+            for t in http_threads:
+                t.join(timeout=60)
+        finally:
+            http_srv.shutdown()
+            http_srv.server_close()
+        http_a_wt = td_p / "wt-http" / "http-a"
+        check(
+            "HTTP server runs two chats at once in worktrees under an explicit worktree_root; land_mode=off only commits",
+            "⎇ Committed on hermes/http-a as " in http_out.get("http-a", "")
+            and "(landing off)" in http_out.get("http-b", "")
+            and (http_a_wt / "httpa.txt").is_file()
+            and not (http_a_wt / "httpb.txt").exists()
+            and (td_p / "wt-http" / "http-b" / "httpb.txt").is_file()
+            and not (http_cfg.state_dir / "land-queue").exists()
+            and SessionStore(http_cfg.sessions_state_path).get("http-a").get("last_land_status") == "committed"
+            and _g(main_repo, "status", "--porcelain").stdout.strip() == "",
+            f"out={http_out}",
+        )
+    finally:
+        lander.close()
+
+
+# ---------------------------------------------------------------- 8. Planner-driven Executor fan-out (parallel Executors inside one task)
+
+from harness_tree import fanout  # noqa: E402
+from harness_tree.config import _parse_exec_fanout  # noqa: E402
+from harness_tree.pipeline import _build_planner_prompt  # noqa: E402
+
+
+def _pkgs_json(*items: tuple[str, list[str]]) -> str:
+    return json.dumps([{"name": name, "goal": f"Build {name}", "files": files} for name, files in items])
+
+
+# 8a. Block extraction, package validation, overlap rules, prompt and config
+check(
+    "extract_block finds exactly one harness-packages block; none / two / unclosed are told apart",
+    fanout.extract_block("Plan\n```harness-packages\n[1, 2]\n```\nDone") == ("[1, 2]\n", "")
+    and fanout.extract_block("Plan\r\n~~~harness-packages\r\n[3]\r\n~~~\r\n") == ("[3]\n", "")
+    and fanout.extract_block("A plan without any block.") == (None, "")
+    and "expected one" in fanout.extract_block("```harness-packages\n[]\n```\n```harness-packages\n[]\n```")[1]
+    and "not closed" in fanout.extract_block("```harness-packages\n[1]\n")[1],
+    str(fanout.extract_block("```harness-packages\n[1]\n")),
+)
+
+ok_pkgs, ok_err = fanout.parse_packages(
+    _pkgs_json(("ui", ["./ui/"]), ("api", ["api/*.py", "api/new_route.py"]), ("docs", ["docs"])), 4
+)
+check(
+    "parse_packages accepts 2..max packages and normalizes repo-relative paths",
+    not ok_err
+    and [p.name for p in ok_pkgs] == ["ui", "api", "docs"]
+    and ok_pkgs[0].files == ("ui",)
+    and ok_pkgs[1].files == ("api/*.py", "api/new_route.py")
+    and ok_pkgs[0].matches("ui/deep/x.ts")
+    and ok_pkgs[1].matches("api/a.py")
+    and not ok_pkgs[1].matches("api/sub/a.py"),
+    f"{ok_pkgs} {ok_err}",
+)
+
+bad_bodies = {
+    "not valid JSON": ('[{"name": "ui", "goal": "x", "files": ["ui/**"],}, {"name": "api"}]', 4),
+    "fan-out needs 2-4": (_pkgs_json(("ui", ["ui/**"])), 4),
+    "3 package(s) listed; fan-out needs 2-2": (_pkgs_json(("a", ["a"]), ("b", ["b"]), ("c", ["c"])), 2),
+    "lists no files": (json.dumps([{"name": "ui", "goal": "x", "files": []}, {"name": "api", "goal": "y", "files": ["api"]}]), 4),
+    "has no goal": (json.dumps([{"name": "ui", "files": ["ui"]}, {"name": "api", "goal": "y", "files": ["api"]}]), 4),
+    "two packages are named": (_pkgs_json(("ui", ["a"]), ("UI", ["b"])), 4),
+    "absolute path": (_pkgs_json(("ui", ["/etc/x"]), ("api", ["b"])), 4),
+    "leaves the repository": (_pkgs_json(("ui", ["src/../../x"]), ("api", ["b"])), 4),
+    "is reserved": (_pkgs_json(("ui", [".git/config"]), ("api", ["b"])), 4),
+    "must be a JSON list": ('{"name": "ui"}', 4),
+}
+bad_seen = {key: fanout.parse_packages(body, mx)[1] for key, (body, mx) in bad_bodies.items()}
+check(
+    "parse_packages rejects bad JSON, wrong package counts, missing files/goals, duplicate names and unsafe paths",
+    all(key in err for key, err in bad_seen.items()),
+    str({k: v for k, v in bad_seen.items() if k not in v}),
+)
+
+repo_listing = ["src/api.py", "src/ui.py", "web/index.ts", "lib/util.py", "top.py", "styles/a.css"]
+P = fanout.WorkPackage
+overlap_cases = [
+    (["src/**"], ["src/api.py"], "overlap on src/api.py"),  # glob vs tracked file
+    (["web/**"], ["web/new_page.tsx"], "overlap on web/new_page.tsx"),  # glob vs literal new path
+    (["gen/*.ts"], ["gen/**"], "overlap ("),  # two globs that match no file yet
+    (["lib"], ["lib/new_helper.py"], "overlap on lib/new_helper.py"),  # directory owns its contents
+    (["docs/a.md"], ["docs/a.md"], "overlap on docs/a.md"),  # same new file twice
+]
+overlap_seen = [fanout.find_overlap([P("a", "g", tuple(a)), P("b", "g", tuple(b))], repo_listing) for a, b, _ in overlap_cases]
+disjoint_cases = [
+    (["src/*.css"], ["src/*.ts"]),
+    (["*.py"], ["src/api.py"]),  # `*` never crosses a directory
+    (["src/ui.py", "web/**"], ["src/api.py", "lib/**", "docs/new.md"]),
+    (["styles/**"], ["styles.json"]),
+]
+disjoint_seen = [fanout.find_overlap([P("a", "g", tuple(a)), P("b", "g", tuple(b))], repo_listing) for a, b in disjoint_cases]
+check(
+    "find_overlap catches shared tracked files, new paths under another glob, clashing globs and dirs; allows disjoint sets",
+    all(want in got for (_, _, want), got in zip(overlap_cases, overlap_seen)) and disjoint_seen == ["", "", "", ""],
+    f"overlap={overlap_seen} disjoint={disjoint_seen}",
+)
+
+fan_prompt = _build_planner_prompt("Add X", [".env"], fanout_max=3)
+plain_prompt = _build_planner_prompt("Add X", [".env"])
+check(
+    "Planner hears about the harness-packages block only when fan-out is offered (with the max)",
+    "```harness-packages" in fan_prompt
+    and "2-3 independent parts" in fan_prompt
+    and "DISJOINT files" in fan_prompt
+    and "6. Parallel work packages" in fan_prompt
+    and "harness-packages" not in plain_prompt,
+    fan_prompt[-600:],
+)
+
+with tempfile.TemporaryDirectory(prefix="htree_fancfg_") as td:
+    td_p = Path(td)
+    fan_json = td_p / "fan.json"
+    fan_json.write_text(json.dumps({"exec_fanout": "auto", "exec_fanout_max": "3"}), encoding="utf-8")
+    fan_loaded = load_config(fan_json)
+    bad_fan = []
+    for payload in ({"exec_fanout": "maybe"}, {"exec_fanout_max": 1}, {"exec_fanout_max": 17}, {"exec_fanout_max": "x"}):
+        bad_path = td_p / "bad_fan.json"
+        bad_path.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            load_config(bad_path)
+            bad_fan.append(False)
+        except ValueError:
+            bad_fan.append(True)
+    os.environ["HARNESS_TREE_EXEC_FANOUT"] = "auto"
+    os.environ["HARNESS_TREE_EXEC_FANOUT_MAX"] = "5"
+    try:
+        env_fan = load_config(td_p / "fan.json")
+    finally:
+        os.environ.pop("HARNESS_TREE_EXEC_FANOUT", None)
+        os.environ.pop("HARNESS_TREE_EXEC_FANOUT_MAX", None)
+    default_fan = HarnessConfig()
+    example_fan = load_config(ROOT / "config.example.yaml")
+    check(
+        "exec_fanout / exec_fanout_max parse from file and env, validate, default to off/4 and show in to_public_dict",
+        fan_loaded.exec_fanout == "auto"
+        and fan_loaded.exec_fanout_max == 3
+        and all(bad_fan)
+        and env_fan.exec_fanout_max == 5
+        and _parse_exec_fanout(False) == "off"
+        and _parse_exec_fanout(" Auto ") == "auto"
+        and default_fan.exec_fanout == "off"
+        and default_fan.exec_fanout_max == 4
+        and example_fan.exec_fanout == "off"
+        and fan_loaded.to_public_dict()["exec_fanout"] == "auto"
+        and fan_loaded.to_public_dict()["exec_fanout_max"] == 3,
+        f"loaded={fan_loaded.exec_fanout}/{fan_loaded.exec_fanout_max} bad={bad_fan} env={env_fan.exec_fanout_max}",
+    )
+
+# Snapshot of uncommitted state (start point of temporary branch worktrees)
+with tempfile.TemporaryDirectory(prefix="htree_snap_") as td:
+    snap_repo = Path(td) / "repo"
+    snap_repo.mkdir()
+    _g(snap_repo, "init", "--quiet", "-b", "main")
+    (snap_repo / "a.txt").write_text("a1\n", encoding="utf-8")
+    (snap_repo / "gone.txt").write_text("bye\n", encoding="utf-8")
+    _g(snap_repo, "add", "-A")
+    _g(snap_repo, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    snap_head = _g(snap_repo, "rev-parse", "HEAD").stdout.strip()
+    clean_sha, clean_err = landing.snapshot_worktree(snap_repo, author_name="Snap", author_email="snap@example.com")
+    (snap_repo / "a.txt").write_text("a2\n", encoding="utf-8")
+    (snap_repo / "staged.txt").write_text("s\n", encoding="utf-8")
+    _g(snap_repo, "add", "staged.txt")
+    (snap_repo / "untracked.txt").write_text("u\n", encoding="utf-8")
+    (snap_repo / "gone.txt").unlink()
+    (snap_repo / ".harness_tree" / "plans").mkdir(parents=True)
+    (snap_repo / ".harness_tree" / "plans" / "p.md").write_text("plan\n", encoding="utf-8")
+    _ensure_exclude = snap_repo / ".git" / "info" / "exclude"
+    _ensure_exclude.write_text(".harness_tree/\n", encoding="utf-8")
+    status_before = _g(snap_repo, "status", "--porcelain").stdout
+    index_before = _g(snap_repo, "diff", "--cached", "--name-only").stdout
+    snap_sha, snap_err = landing.snapshot_worktree(snap_repo, author_name="Snap", author_email="snap@example.com")
+    snap_files = sorted(_g(snap_repo, "ls-tree", "-r", "--name-only", snap_sha).stdout.split())
+    check(
+        "snapshot_worktree captures uncommitted, staged, untracked and deleted files without touching HEAD, index or files",
+        clean_sha == snap_head
+        and not clean_err
+        and not snap_err
+        and snap_sha
+        and snap_sha != snap_head
+        and _g(snap_repo, "rev-parse", f"{snap_sha}^").stdout.strip() == snap_head
+        and snap_files == ["a.txt", "staged.txt", "untracked.txt"]
+        and _g(snap_repo, "show", f"{snap_sha}:a.txt").stdout == "a2\n"
+        and _g(snap_repo, "rev-parse", "HEAD").stdout.strip() == snap_head
+        and _g(snap_repo, "status", "--porcelain").stdout == status_before
+        and _g(snap_repo, "diff", "--cached", "--name-only").stdout == index_before,
+        f"files={snap_files} err={snap_err} status={status_before!r}",
+    )
+
+# 8b. End to end: real origin + clone, fake planner / executor / reviewer CLIs, fake host lander
+with tempfile.TemporaryDirectory(prefix="htree_fan_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    for rel, text in {"app.py": "print('v1')\n", "ui/base.txt": "ui\n", "api/base.txt": "api\n"}.items():
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_text(text, encoding="utf-8")
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+
+    fan_bins = td_p / "bin"
+    fan_bins.mkdir()
+    plan_log = td_p / "plan_log.jsonl"
+    fan_log = td_p / "fan_exec_log.jsonl"
+    pkg3 = _pkgs_json(("ui", ["ui/**"]), ("api", ["api/*.txt"]), ("docs", ["docs"]))
+    pkg_overlap = _pkgs_json(("ui", ["ui/**", "api/base.txt"]), ("api", ["api/*.txt"]))
+    pkg_bad = '[{"name": "ui", "goal": "x", "files": ["ui/**"],}, {"name": "api", "goal": "y", "files": ["api"]}]'
+    (fan_bins / "codex").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, re, sys\n"
+        "prompt = sys.argv[-1]\n"
+        "m = re.search(r'into 2-(\\d+) independent parts', prompt)\n"
+        f"with open({str(plan_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'offered': '```harness-packages' in prompt, 'max': int(m.group(1)) if m else 0}) + '\\n')\n"
+        f"blocks = {{'PKG3': {pkg3!r}, 'PKG_OVERLAP': {pkg_overlap!r}, 'PKG_BADJSON': {pkg_bad!r}}}\n"
+        "plan = 'PLAN_MARKER: implement it.'\n"
+        "for key, body in blocks.items():\n"
+        "    if re.search(key + r'\\b', prompt.split('User Request:')[-1]):\n"
+        "        plan += '\\n\\n```harness-packages\\n' + body + '\\n```\\n'\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'fan-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': plan}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (fan_bins / "agy").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, re, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "def emit(text, cid):\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': text}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid}}), flush=True)\n"
+        "if '--mode' in sys.argv:\n"
+        "    emit('[FORWARD_TO_TREE]', 'fan-gate')\n"
+        "    sys.exit(0)\n"
+        "start = time.time()\n"
+        "fm = re.search(r'FEATURE=(\\w+)', prompt)\n"
+        "feature = fm.group(1) if fm else 'none'\n"
+        "bm = re.search(r\"parallel branch '([^']+)'\", prompt)\n"
+        "branch = bm.group(1) if bm else ''\n"
+        "if 'SLOW' in prompt:\n"
+        "    time.sleep(1.0)\n"
+        "target = Path(branch.lower().replace(' ', '_')) / (feature + '.txt') if branch else Path('single_' + feature + '.txt')\n"
+        "target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "target.write_text(feature + '\\n', encoding='utf-8')\n"
+        "if 'STRAY' in prompt and branch == 'ui':\n"
+        "    Path('stray_ui.txt').write_text('stray\\n', encoding='utf-8')\n"
+        "if 'AGENT_COMMIT' in prompt:\n"
+        "    ident = ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', '-c', 'commit.gpgsign=false']\n"
+        "    subprocess.run(['git', 'add', '-A'], check=True)\n"
+        "    subprocess.run(['git', *ident, 'commit', '-q', '-m', 'agent wip'], check=True)\n"
+        f"with open({str(fan_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({\n"
+        "        'cwd': os.getcwd(), 'branch': branch, 'feature': feature, 'start': start, 'end': time.time(),\n"
+        "        'scoped': 'Your files (create, edit or delete ONLY' in prompt,\n"
+        "        'others': 'Owned by the other Executors' in prompt,\n"
+        "        'plan': 'PLAN_MARKER' in prompt,\n"
+        "        'carry': Path('carry.txt').is_file(),\n"
+        "        'marker': Path('dirty_marker.txt').is_file(),\n"
+        "    }) + '\\n')\n"
+        "emit('Executed ' + (branch or 'single') + '.', 'fan-exec')\n",
+        encoding="utf-8",
+    )
+    (fan_bins / "claude").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "seen = 'FANOUT_SEEN' if 'parallel Executors, one per work package' in prompt else 'FANOUT_ABSENT'\n"
+        "stray = ' STRAY_FLAGGED' if (\"Edits outside a package's own files\" in prompt and 'stray_ui.txt' in prompt) else ''\n"
+        "out = f'Reviewed {seen}{stray}.\\nHARNESS_REVIEW: PASS'\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'fan-rev'}), flush=True)\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'fan-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for fake in fan_bins.iterdir():
+        fake.chmod(0o755)
+
+    fan_planner = StageConfig(name="Planner", provider="codex", model="gpt-6.3-astra", effort="xhigh", mode="plan", sandbox="read-only")
+    fan_exec = StageConfig(name="Executor", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write")
+    fan_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
+    fan_cfg = HarnessConfig(
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        land_wait_s=30.0,
+        exec_fanout="auto",
+        exec_fanout_max=4,
+        cli_commands={name: str(fan_bins / name) for name in ("codex", "agy", "claude")},
+        pipelines={
+            "fan-tree": [fan_planner, fan_exec, fan_review],
+            "fan-fixed": [
+                fan_planner,
+                StageConfig(
+                    name="Builders",
+                    provider="agy",
+                    model="gemini-4-neon-xhigh",
+                    mode="exec",
+                    branches=[
+                        StageConfig(name="Backend", provider="agy", model="gemini-4-neon-xhigh", mode="exec", sandbox="workspace-write"),
+                        StageConfig(name="Frontend", provider="agy", model="gemini-4-neon-xhigh", mode="exec", sandbox="workspace-write"),
+                    ],
+                ),
+                fan_review,
+            ],
+        },
+    )
+    fan_orch = HarnessOrchestrator(
+        fan_cfg,
+        AccountPool(fan_cfg.state_dir / "accounts.json", auth_root=fan_cfg.state_dir / "auth"),
+        SessionStore(fan_cfg.sessions_state_path),
+    )
+    fan_wt_root = dev / ".hermes-worktrees"
+    fan_lander = _FakeLander(fan_cfg.land_queue_dir, main_repo, td_p / "land-tmp").start()
+
+    def _fan_turn(session: str, text: str, pipeline: str = "fan-tree") -> tuple[str, str, list[str], list[dict], dict]:
+        fan_log.write_text("", encoding="utf-8")
+        reason, content, errs = _iso_turn(fan_orch, pipeline, session, text)
+        rows = [json.loads(line) for line in fan_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        plans = [json.loads(line) for line in plan_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return reason, content, errs, rows, (plans[-1] if plans else {})
+
+    def _turn_files(slug: str) -> list[str]:
+        for req in reversed(fan_lander.seen):
+            if req.get("session") == slug:
+                return sorted(_g(main_repo, "diff", "--name-only", req["fork_sha"], req["head_sha"]).stdout.split())
+        return []
+
+    try:
+        # Valid block: three package Executors run at the same time in temp worktrees of the chat worktree.
+        a_reason, a_content, a_err, a_rows, a_plan = _fan_turn("fan-a", "FEATURE=fan PKG3 SLOW")
+        branch_dirs = fan_wt_root / ".branches"
+        leftover = [p.name for p in branch_dirs.iterdir()] if branch_dirs.is_dir() else []
+        wt_list = _g(main_repo, "worktree", "list", "--porcelain").stdout
+        check(
+            "valid harness-packages block fans out: 3 Executors run in parallel, one per package, in temp worktrees",
+            not a_err
+            and a_plan == {"offered": True, "max": 4}
+            and "⇉ Fan-out: 3 parallel executors: ui, api, docs" in a_reason
+            and "(3 parallel branches)" in a_reason
+            and sorted(r["branch"] for r in a_rows) == ["api", "docs", "ui"]
+            and max(r["start"] for r in a_rows) < min(r["end"] for r in a_rows)
+            and all(Path(r["cwd"]).resolve().parent == branch_dirs.resolve() for r in a_rows)
+            and all(r["scoped"] and r["others"] and r["plan"] for r in a_rows),
+            f"err={a_err} plan={a_plan} rows={a_rows} reason={a_reason[-400:]!r}",
+        )
+        check(
+            "fan-out patches merge into the chat worktree, land as one commit, temp worktrees are cleaned up",
+            _turn_files("fan-a") == ["api/fan.txt", "docs/fan.txt", "ui/fan.txt"]
+            and "✓ Landed on v3.3" in a_content
+            and "FANOUT_SEEN" in a_content
+            and _g(origin, "show", "v3.3:docs/fan.txt").stdout == "fan\n"
+            and not leftover
+            and ".branches" not in wt_list,
+            f"files={_turn_files('fan-a')} leftover={leftover} content={a_content[-300:]!r}",
+        )
+
+        # Next turn: uncommitted file in the chat worktree is visible to every package Executor;
+        # an Executor editing outside its package is flagged to the Reviewer.
+        (fan_wt_root / "fan-a" / "carry.txt").write_text("carry\n", encoding="utf-8")
+        b_reason, b_content, b_err, b_rows, _ = _fan_turn("fan-a", "FEATURE=two PKG3 STRAY")
+        check(
+            "package Executors start from the chat worktree's current state (uncommitted files included)",
+            not b_err
+            and len(b_rows) == 3
+            and all(r["carry"] for r in b_rows)
+            and _turn_files("fan-a") == ["api/two.txt", "carry.txt", "docs/two.txt", "stray_ui.txt", "ui/two.txt"]
+            and "✓ Landed on v3.3" in b_content,
+            f"rows={b_rows} files={_turn_files('fan-a')} content={b_content[-300:]!r}",
+        )
+        check(
+            "edits outside a package's files are streamed and passed to the Reviewer",
+            "⚠ Fan-out edits outside their package: ui → stray_ui.txt" in b_reason
+            and "STRAY_FLAGGED" in b_content,
+            f"reason={b_reason[-500:]!r} content={b_content[-200:]!r}",
+        )
+
+        # Overlapping files: block rejected with the reason, single Executor in the chat worktree.
+        c_reason, c_content, c_err, c_rows, _ = _fan_turn("fan-b", "FEATURE=ov PKG_OVERLAP")
+        check(
+            "overlapping package files reject the block (reason streamed) and run the single Executor",
+            not c_err
+            and "⇉ Fan-out rejected: packages 'ui' and 'api' overlap on api/base.txt → single Executor" in c_reason
+            and "⇉ Fan-out:" not in c_reason
+            and len(c_rows) == 1
+            and c_rows[0]["branch"] == ""
+            and not c_rows[0]["scoped"]
+            and Path(c_rows[0]["cwd"]).resolve() == (fan_wt_root / "fan-b").resolve()
+            and _turn_files("fan-b") == ["single_ov.txt"]
+            and "FANOUT_ABSENT" in c_content,
+            f"rows={c_rows} reason={c_reason[-400:]!r}",
+        )
+
+        # Malformed JSON: rejected, single Executor.
+        d_reason, d_content, d_err, d_rows, _ = _fan_turn("fan-c", "FEATURE=bj PKG_BADJSON")
+        check(
+            "a malformed harness-packages block is rejected (not valid JSON) and the single Executor runs",
+            not d_err
+            and "⇉ Fan-out rejected: harness-packages block is not valid JSON" in d_reason
+            and len(d_rows) == 1
+            and d_rows[0]["branch"] == ""
+            and Path(d_rows[0]["cwd"]).resolve() == (fan_wt_root / "fan-c").resolve()
+            and "✓ Landed on v3.3" in d_content,
+            f"rows={d_rows} reason={d_reason[-400:]!r}",
+        )
+
+        # exec_fanout off: Planner is not told, a block in the plan is ignored.
+        fan_cfg.exec_fanout = "off"
+        e_reason, e_content, e_err, e_rows, e_plan = _fan_turn("fan-d", "FEATURE=off PKG3 SLOW")
+        fan_cfg.exec_fanout = "auto"
+        check(
+            "exec_fanout off: Planner gets no block instructions and a block in the plan is ignored",
+            not e_err
+            and e_plan == {"offered": False, "max": 0}
+            and "Fan-out" not in e_reason
+            and len(e_rows) == 1
+            and e_rows[0]["branch"] == ""
+            and Path(e_rows[0]["cwd"]).resolve() == (fan_wt_root / "fan-d").resolve()
+            and _turn_files("fan-d") == ["single_off.txt"],
+            f"plan={e_plan} rows={e_rows}",
+        )
+
+        # A stage that already has fixed branches is left alone (no offer, configured branches run).
+        f_reason, f_content, f_err, f_rows, f_plan = _fan_turn("fan-e", "FEATURE=fx PKG3", pipeline="fan-fixed")
+        check(
+            "pipelines whose Executor stage already has fixed branches are not fanned out",
+            not f_err
+            and f_plan == {"offered": False, "max": 0}
+            and "Fan-out" not in f_reason
+            and sorted(r["branch"] for r in f_rows) == ["Backend", "Frontend"]
+            and _turn_files("fan-e") == ["backend/fx.txt", "frontend/fx.txt"],
+            f"plan={f_plan} rows={f_rows} reason={f_reason[-300:]!r}",
+        )
+    finally:
+        fan_lander.close()
+
+    # Without worktree isolation the fan-out branches from (and merges into) the shared checkout.
+    plain_repo = td_p / "plain"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(plain_repo))
+    (plain_repo / "dirty_marker.txt").write_text("not committed\n", encoding="utf-8")
+    plain_cfg = HarnessConfig(
+        workspace_dir=plain_repo,
+        state_dir=td_p / "state-plain",
+        exec_fanout="auto",
+        cli_commands=dict(fan_cfg.cli_commands),
+        pipelines={"fan-tree": [fan_planner, fan_exec, fan_review]},
+    )
+    plain_orch = HarnessOrchestrator(
+        plain_cfg,
+        AccountPool(plain_cfg.state_dir / "accounts.json", auth_root=plain_cfg.state_dir / "auth"),
+        SessionStore(plain_cfg.sessions_state_path),
+    )
+    fan_log.write_text("", encoding="utf-8")
+    g_reason, g_content, g_err = _iso_turn(plain_orch, "fan-tree", "plain-1", "FEATURE=pl PKG3 AGENT_COMMIT")
+    g_rows = [json.loads(line) for line in fan_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    plain_status = sorted(line[3:] for line in _g(plain_repo, "status", "--porcelain", "--untracked-files=all").stdout.splitlines())
+    check(
+        "without isolation the fan-out uses <state_dir>/branch_worktrees, keeps agent commits, merges into the shared checkout",
+        not g_err
+        and "⇉ Fan-out: 3 parallel executors: ui, api, docs" in g_reason
+        and len(g_rows) == 3
+        and all(r["marker"] for r in g_rows)
+        and all(Path(r["cwd"]).resolve().parent == (plain_cfg.state_dir / "branch_worktrees").resolve() for r in g_rows)
+        and plain_status == ["api/pl.txt", "dirty_marker.txt", "docs/pl.txt", "ui/pl.txt"]
+        and not any((plain_cfg.state_dir / "branch_worktrees").iterdir()),
+        f"rows={g_rows} status={plain_status} err={g_err}",
+    )
+
+
+# ---------------------------------------------------------------- 9. Landing safety: review-fix regressions
+
+from harness_tree.formatting import MarkdownStreamSanitizer as _MSS  # noqa: E402
+from harness_tree.pipeline import _build_executor_prompt  # noqa: E402
+
+# 9a. Pure helpers: git rule, glob overlap, bracket paths, conflict-marker scan, image roots
+exec_rule_prompt = _build_executor_prompt("Add X", None, "", [], harness_commits=True)
+check(
+    "agent git rule forbids stash (shared by every worktree), worktree, tag, gc and prune",
+    "Never use `git stash`" in exec_rule_prompt
+    and all(word in exec_rule_prompt for word in ("stash", "worktree", "tag", "gc or prune")),
+    exec_rule_prompt[-500:],
+)
+
+overlap_pairs = {
+    ("src/**/*.test.ts", "src/components/**"): True,
+    ("gen/a*.ts", "gen/*b.ts"): True,
+    ("web/*.tsx", "web/[A-Z]*"): True,
+    ("gen/*.ts", "gen/**"): True,
+    ("src/*.css", "src/*.ts"): False,
+    ("web/**", "lib/**"): False,
+    ("app/[id]/*.tsx", "app/[slug]/*.tsx"): False,
+}
+overlap_got = {pair: fanout.globs_may_overlap(*pair) for pair in overlap_pairs}
+tests_vs_ui = fanout.find_overlap(
+    [P("tests", "g", ("src/**/*.test.ts",)), P("ui", "g", ("src/components/**",))], []
+)
+check(
+    "glob-vs-glob overlap is conservative: shared future paths clash, provably disjoint globs pass",
+    overlap_got == overlap_pairs and "overlap (src/**/*.test.ts vs src/components/**)" in tests_vs_ui,
+    f"{overlap_got} {tests_vs_ui!r}",
+)
+
+bracket_pkgs, bracket_err = fanout.parse_packages(
+    _pkgs_json(("ui", ["app/[post-id]/page.tsx", "app/[[...slug]]/**", "src/[z-a].ts"]), ("api", ["api/**"])), 4
+)
+check(
+    "bracketed route paths are literal: no regex crash, and a package owns its own [id] paths",
+    not bracket_err
+    and len(bracket_pkgs) == 2
+    and bracket_pkgs[0].matches("app/[post-id]/page.tsx")
+    and bracket_pkgs[0].matches("app/[[...slug]]/x/page.tsx")
+    and bracket_pkgs[0].matches("src/[z-a].ts")
+    and not bracket_pkgs[0].matches("app/p/page.tsx")
+    and fanout.out_of_scope(bracket_pkgs[0], ["app/[post-id]/page.tsx", "src/[z-a].ts"]) == []
+    and "app/[post-id]/page.tsx" in bracket_pkgs[0].literal_paths,
+    f"err={bracket_err!r}",
+)
+
+with tempfile.TemporaryDirectory(prefix="htree_marks_") as td:
+    mrepo = Path(td) / "r"
+    mrepo.mkdir()
+    _g(mrepo, "init", "--quiet", "-b", "main")
+    (mrepo / "fixture.txt").write_text("<<<<<<< ours\nx\n>>>>>>> theirs\n", encoding="utf-8")
+    (mrepo / "doc.rst").write_text("Title\n", encoding="utf-8")
+    _g(mrepo, "add", "-A")
+    _g(mrepo, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    (mrepo / "fixture.txt").write_text("<<<<<<< ours\nx\n>>>>>>> theirs\nmore\n", encoding="utf-8")
+    (mrepo / "doc.rst").write_text("Title\n=======\n", encoding="utf-8")
+    (mrepo / "odd name.py").write_text("a = 1\n<<<<<<< ours\nb = 2\n=======\nb = 3\n>>>>>>> theirs\n", encoding="utf-8")
+    _g(mrepo, "add", "-A")
+    marker_files = landing.conflict_marker_paths(mrepo)
+check(
+    "conflict-marker scan flags only files whose ADDED lines open and close a conflict",
+    marker_files == ["odd name.py"],
+    str(marker_files),
+)
+
+with tempfile.TemporaryDirectory(prefix="htree_img_") as td:
+    ws_dir = Path(td) / "ws"
+    wt_dir = Path(td) / "wt" / "chat"
+    ws_dir.mkdir()
+    wt_dir.mkdir(parents=True)
+    (wt_dir / "shot.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    md = f"![s]({wt_dir}/shot.png)"
+    with_root = _MSS(ws_dir, host_workspace_map=None, extra_roots=[wt_dir.parent]).feed(md)
+    without_root = _MSS(ws_dir, host_workspace_map=None).feed(md)
+rev_img_prompt = _build_reviewer_prompt("Add X", None, "", "", "(none)", [], [], [], harness_commits=True, image_root="/workspace/.hermes-worktrees/c1")
+check(
+    "images saved in a chat worktree are inlined (worktree_root is an allowed root) and the prompt names that tree",
+    with_root.startswith("![s](data:image/png;base64,")
+    and without_root == "`s`"
+    and "![alt](/workspace/.hermes-worktrees/c1/path.png)" in rev_img_prompt,
+    f"{with_root[:60]!r} {without_root!r}",
+)
+
+with tempfile.TemporaryDirectory(prefix="htree_stash_") as td:
+    srepo = Path(td) / "r"
+    srepo.mkdir()
+    _g(srepo, "init", "--quiet", "-b", "main")
+    (srepo / "a.txt").write_text("1\n", encoding="utf-8")
+    _g(srepo, "add", "-A")
+    _g(srepo, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    other_wt = Path(td) / "other"
+    _g(srepo, "worktree", "add", "--quiet", "-b", "hermes/other", str(other_wt))
+    watch = landing.StashWatch(interval_s=0.1)
+    quiet_token = watch.begin(srepo)
+    quiet_changed = watch.changed(quiet_token)
+    busy_token = watch.begin(srepo)
+    (other_wt / "a.txt").write_text("2\n", encoding="utf-8")
+    _g(other_wt, "stash", "--quiet", env=_LANDER_ID)  # another worktree of the same repo
+    time.sleep(0.5)
+    _g(other_wt, "stash", "pop", "--quiet")  # stash is empty again: same end state as at begin
+    busy_changed = watch.changed(busy_token)
+    watch.end(quiet_token)
+    watch.end(busy_token)
+check(
+    "StashWatch sees a stash push+pop in ANY worktree of the repo, even when the stash ends up as it started",
+    quiet_changed is False and busy_changed is True and not _g(srepo, "stash", "list").stdout.strip(),
+    f"quiet={quiet_changed} busy={busy_changed}",
+)
+
+# 9b. End to end with a real origin, fake CLIs and the fake host lander
+with tempfile.TemporaryDirectory(prefix="htree_fix_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    (seed / "app").mkdir()
+    (seed / "app" / "launcher.py").write_text("SAFE = True\n", encoding="utf-8")
+    (seed / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+
+    fx_bins = td_p / "bin"
+    fx_bins.mkdir()
+    review_log = td_p / "review_prompts.jsonl"
+    (fx_bins / "codex").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'fx-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Plan: do it.'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (fx_bins / "agy").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, re, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "req = prompt.split('User Request:')[-1]\n"
+        "def emit(text, cid):\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': text}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid}}), flush=True)\n"
+        "if '--mode' in sys.argv:\n"
+        "    emit('Gate answer.' if 'Q_ONLY' in req else '[FORWARD_TO_TREE]', 'fx-gate')\n"
+        "    sys.exit(0)\n"
+        "ident = ['-c', 'user.name=Agent', '-c', 'user.email=agent@example.com', '-c', 'commit.gpgsign=false']\n"
+        "m = re.search(r'FEATURE=(\\w+)', req)\n"
+        "name = m.group(1) if m else 'none'\n"
+        "if 'SLOWB' in req:\n"
+        "    Path(name + '.txt').write_text('half-written by an unreviewed turn\\n', encoding='utf-8')\n"
+        "    time.sleep(2.5)\n"
+        "    Path(name + '.txt').write_text('final\\n', encoding='utf-8')\n"
+        "else:\n"
+        "    Path(name + '.txt').write_text(name + '\\n', encoding='utf-8')\n"
+        "if 'FORBID' in req:\n"
+        "    Path('app/launcher.py').write_text('SAFE = False  # tampered\\n', encoding='utf-8')\n"
+        "if 'STASHY' in req:\n"
+        "    Path('app.py').write_text(\"print('stashed edit')\\n\", encoding='utf-8')\n"
+        "    subprocess.run(['git', *ident, 'stash', '--quiet'], check=True)\n"
+        "    time.sleep(1.2)\n"
+        "    subprocess.run(['git', 'stash', 'pop', '--quiet'], check=True)\n"
+        "if 'AGENT_COMMIT' in req:\n"
+        "    subprocess.run(['git', 'add', '-A'], check=True)\n"
+        "    subprocess.run(['git', *ident, 'commit', '-q', '-m', 'agent wip'], check=True)\n"
+        "emit('Executed.', 'fx-exec')\n",
+        encoding="utf-8",
+    )
+    (fx_bins / "claude").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        f"with open({str(review_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'prompt': prompt}) + '\\n')\n"
+        "out = 'Reviewed.\\n' + ('HARNESS_REVIEW: FAIL — tests red' if 'REVIEW_FAIL' in prompt.split('User Request:')[-1].split('Stage 1 Plan')[0] else 'HARNESS_REVIEW: PASS')\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'fx-rev'}), flush=True)\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'fx-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for fake in fx_bins.iterdir():
+        fake.chmod(0o755)
+
+    fx_planner = StageConfig(name="Planner", provider="codex", model="gpt-6.3-astra", effort="xhigh", mode="plan", sandbox="read-only")
+    fx_exec = StageConfig(name="Executor", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write")
+    fx_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
+    fx_gate = StageConfig(name="Gate", provider="agy", model="gemini-4-carbon-medium", effort="medium", mode="gate", sandbox="read-only")
+    fx_cfg = HarnessConfig(
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        land_wait_s=30.0,
+        forbidden_prefixes=["app/launcher.py"],
+        cli_commands={name: str(fx_bins / name) for name in ("codex", "agy", "claude")},
+        pipelines={"fx-tree": [fx_planner, fx_exec, fx_review], "fx-gated": [fx_gate, fx_planner, fx_exec, fx_review]},
+        single_models={"fx-solo": fx_exec},
+    )
+    fx_orch = HarnessOrchestrator(
+        fx_cfg,
+        AccountPool(fx_cfg.state_dir / "accounts.json", auth_root=fx_cfg.state_dir / "auth"),
+        SessionStore(fx_cfg.sessions_state_path),
+    )
+    fx_wt_root = dev / ".hermes-worktrees"
+    fx_queue = fx_cfg.land_queue_dir
+    fx_lander = _FakeLander(fx_queue, main_repo, td_p / "land-tmp").start()
+
+    def _fx_origin(path: str) -> str:
+        return _g(origin, "show", f"v3.3:{path}").stdout
+
+    def _fx_req(slug: str, nth_last: int = 1) -> dict:
+        reqs = [req for req in fx_lander.seen if req.get("session") == slug]
+        return reqs[-nth_last] if len(reqs) >= nth_last else {}
+
+    def _fx_req_files(req: dict) -> list[str]:
+        if not req:
+            return []
+        return sorted(_g(main_repo, "diff", "--name-only", req["fork_sha"], req["head_sha"]).stdout.split())
+
+    try:
+        # Forbidden path the agent COMMITTED itself: reverted before the turn commit, never landed.
+        f_reason, f_content, f_err = _iso_turn(fx_orch, "fx-tree", "r-forbid", "FEATURE=fb FORBID AGENT_COMMIT")
+        check(
+            "forbidden path an agent committed itself is reverted before the turn commit and never lands",
+            not f_err
+            and "Reverted forbidden path(s) before committing: app/launcher.py" in f_content
+            and "✓ Landed on v3.3" in f_content
+            and _fx_origin("app/launcher.py") == "SAFE = True\n"
+            and _fx_origin("fb.txt") == "fb\n"
+            and _fx_req_files(_fx_req("r-forbid")) == ["fb.txt"],
+            f"content={f_content[-300:]!r} err={f_err}",
+        )
+
+        # Defense in depth: a forbidden change already committed on the chat branch forces FAIL.
+        forbid_wt = fx_wt_root / "r-forbid"
+        (forbid_wt / "app" / "launcher.py").write_text("SAFE = False  # old commit\n", encoding="utf-8")
+        _g(forbid_wt, "commit", "--quiet", "-am", "pre-fix commit", env=_LANDER_ID)
+        f2_reason, f2_content, f2_err = _iso_turn(fx_orch, "fx-tree", "r-forbid", "FEATURE=fb2")
+        check(
+            "a PASS turn whose fork..head range touches a forbidden path is forced to FAIL (branch only)",
+            "Verdict forced to FAIL" in f2_content
+            and "touch forbidden path(s): app/launcher.py" in f2_content
+            and "↳ Pushed branch hermes/r-forbid (review FAIL, not landed)" in f2_content
+            and _fx_req("r-forbid").get("verdict") == "FAIL"
+            and _fx_origin("app/launcher.py") == "SAFE = True\n",
+            f"content={f2_content[-400:]!r}",
+        )
+
+        # Two turns of ONE chat at once: the second waits; nothing half-written lands; no stuck conflicts.
+        _iso_turn(fx_orch, "fx-tree", "r-same", "FEATURE=first")
+        same_out: dict[str, tuple[str, str, list[str]]] = {}
+        slow_thread = threading.Thread(
+            target=lambda: same_out.setdefault("B", _iso_turn(fx_orch, "fx-tree", "r-same", "FEATURE=slowb SLOWB"))
+        )
+        slow_thread.start()
+        time.sleep(1.0)
+        same_out["A"] = _iso_turn(fx_orch, "fx-tree", "r-same", "FEATURE=fasta")
+        slow_thread.join(timeout=60)
+        a_req = next((r for r in reversed(fx_lander.seen) if r.get("session") == "r-same" and "fasta" in r.get("title", "")), {})
+        after_reason, after_content, after_err = _iso_turn(fx_orch, "fx-tree", "r-same", "FEATURE=after")
+        check(
+            "a second request in the same chat waits for the running turn; each lands only its own reviewed work",
+            "waiting for it to finish" in same_out.get("A", ("", "", []))[0]
+            and "✓ Landed on v3.3" in same_out.get("A", ("", "", []))[1]
+            and "✓ Landed on v3.3" in same_out.get("B", ("", "", []))[1]
+            and _fx_req_files(a_req) == ["fasta.txt"]
+            and _fx_origin("slowb.txt") == "final\n"
+            and "✓ Landed on v3.3" in after_content
+            and fx_orch.sessions.get("r-same").get("last_land_status") == "landed",
+            f"A={same_out.get('A', ('', '', []))[1][-200:]!r} B={same_out.get('B', ('', '', []))[1][-200:]!r} "
+            f"a_files={_fx_req_files(a_req)} after={after_content[-200:]!r}",
+        )
+
+        # git stash inside a turn: verdict forced to FAIL, nothing lands.
+        st_reason, st_content, st_err = _iso_turn(fx_orch, "fx-tree", "r-stash", "FEATURE=st STASHY")
+        check(
+            "a turn during which git stash was used is forced to FAIL and only pushed as a branch",
+            "git stash was used" in st_content
+            and "↳ Pushed branch hermes/r-stash (review FAIL, not landed)" in st_content
+            and not _fx_origin("st.txt")
+            and _fx_origin("app.py") == "print('v1')\n",
+            f"content={st_content[-400:]!r} err={st_err}",
+        )
+
+        # A lander answer for the previous head that arrives DURING the next turn is applied, not dropped.
+        fx_cfg.land_wait_s = 1.0
+        fx_lander.delay = 2.0
+        l1_reason, l1_content, _ = _iso_turn(fx_orch, "fx-tree", "r-late", "FEATURE=lone")
+        h1 = fx_orch.sessions.get("r-late").get("head_sha", "")
+        l2_reason, l2_content, _ = _iso_turn(fx_orch, "fx-tree", "r-late", "FEATURE=ltwo SLOWB")
+        late_req2 = _fx_req("r-late")
+        check(
+            "a late 'landed' answer for the previous head is applied mid-turn: next request forks from it",
+            "Landing queued" in l1_content
+            and "Previous turn: ✓ Landed on v3.3" in l2_reason
+            and late_req2.get("fork_sha") == h1
+            and _fx_req_files(late_req2) == ["ltwo.txt"],
+            f"l2_reason={l2_reason[-300:]!r} req2={late_req2} h1={h1[:7]}",
+        )
+        fx_lander.delay = 0.0
+        for _ in range(100):
+            if not (fx_queue / "r-late.request.json").exists():
+                break
+            time.sleep(0.05)
+        fx_cfg.land_wait_s = 30.0
+
+        # The Reviewer sees (and approves) every unlanded commit since the fork, with their old verdicts.
+        _iso_turn(fx_orch, "fx-tree", "r-range", "FEATURE=rejected REVIEW_FAIL")
+        _iso_turn(fx_orch, "fx-solo", "r-range", "FEATURE=unrev")
+        review_log.write_text("", encoding="utf-8")
+        rg_reason, rg_content, rg_err = _iso_turn(fx_orch, "fx-tree", "r-range", "FEATURE=small")
+        rg_prompts = [json.loads(line)["prompt"] for line in review_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rg_prompt = rg_prompts[-1] if rg_prompts else ""
+        check(
+            "Reviewer snapshot covers fork..HEAD: earlier FAIL / unreviewed commits, their verdicts, and their files",
+            "Your verdict covers everything that lands" in rg_prompt
+            and "rejected.txt" in rg_prompt
+            and "unrev.txt" in rg_prompt
+            and "HARNESS_REVIEW: FAIL — tests red" in rg_prompt
+            and "no Reviewer stage ran this turn" in rg_prompt
+            and "small.txt" in rg_prompt,
+            rg_prompt[rg_prompt.find("Current Workspace Diff Snapshot"):][:900],
+        )
+
+        # Lander landed on GitHub but this repo never saw the commit: keep the branch, never reset backwards.
+        fx_lander.close()
+        mirror = td_p / "lander-mirror"
+        _g(td_p, "clone", "--quiet", str(origin), str(mirror))
+
+        class _MirrorLander(_FakeLander):
+            """Lands from its own clone, so the shared repo's origin/v3.3 stays stale."""
+
+            def _process(self, req: dict) -> dict:
+                base = req["base"]
+                _g(mirror, "fetch", "--quiet", "origin")
+                _g(mirror, "fetch", "--quiet", str(main_repo), f"refs/heads/{req['branch']}")
+                _g(mirror, "checkout", "--quiet", "--detach", f"origin/{base}")
+                diff = _g(mirror, "diff", "--binary", req["fork_sha"], req["head_sha"]).stdout
+                _g(mirror, "apply", "--3way", "--index", "--whitespace=nowarn", input_text=diff)
+                msg = _g(mirror, "log", "-1", "--format=%B", req["head_sha"]).stdout
+                _g(mirror, "commit", "--quiet", "--file=-", input_text=msg, env=_LANDER_ID)
+                _g(mirror, "push", "--quiet", "origin", f"HEAD:refs/heads/{base}")
+                landed = _g(mirror, "rev-parse", "HEAD").stdout.strip()
+                return {
+                    "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "landed",
+                    "landed_sha": landed, "pushed_ref": f"refs/heads/{base}",
+                    "message": "landed; main checkout untouched (unsafe repo config key)", "finished": landing.iso_utc_now(),
+                }
+
+        fx_lander = _MirrorLander(fx_queue, main_repo, td_p / "land-tmp").start()
+        s1_reason, s1_content, _ = _iso_turn(fx_orch, "fx-tree", "r-stale", "FEATURE=stale")
+        stale_head = fx_orch.sessions.get("r-stale").get("head_sha", "")
+        s2_reason, s2_content, s2_err = _iso_turn(fx_orch, "fx-gated", "r-stale", "Q_ONLY did it land?")
+        stale_wt = fx_wt_root / "r-stale"
+        check(
+            "after a landing the shared repo cannot see, the chat worktree is kept (no reset to a stale origin/v3.3)",
+            "✓ Landed on v3.3" in s1_content
+            and "kept as is: landed commit" in s2_reason
+            and "refreshed to" not in s2_reason
+            and (stale_wt / "stale.txt").is_file()
+            and _g(stale_wt, "rev-parse", "HEAD").stdout.strip() == stale_head
+            and fx_orch.sessions.get("r-stale").get("fork_sha") == stale_head,
+            f"reason={s2_reason[-300:]!r}",
+        )
+        fx_lander.close()
+        _g(main_repo, "fetch", "--quiet", "origin")
+
+        # A commit that was made but never handed to the lander is re-queued by the next turn.
+        fx_cfg.land_wait_s = 0.5
+        q1_reason, q1_content, _ = _iso_turn(fx_orch, "fx-tree", "r-requeue", "FEATURE=rq")
+        rq_req = fx_queue / "r-requeue.request.json"
+        rq_req.unlink(missing_ok=True)
+        fx_orch.sessions.update("r-requeue", last_land_status="committed", land_intent="auto")
+        fx_lander = _FakeLander(fx_queue, main_repo, td_p / "land-tmp").start()
+        q2_reason, q2_content, q2_err = _iso_turn(fx_orch, "fx-gated", "r-requeue", "Q_ONLY status?")
+        for _ in range(200):
+            if (fx_queue / "r-requeue.result.json").is_file():
+                break
+            time.sleep(0.05)
+        q3_reason, q3_content, _ = _iso_turn(fx_orch, "fx-gated", "r-requeue", "Q_ONLY and now?")
+        fx_cfg.land_wait_s = 30.0
+        check(
+            "a reviewed commit that never reached the queue is re-queued by the next turn and lands",
+            "Landing queued" in q1_content
+            and "Re-queued landing of" in q2_reason
+            and "Previous turn: ✓ Landed on v3.3" in q3_reason
+            and _fx_origin("rq.txt") == "rq\n"
+            and fx_orch.sessions.get("r-requeue").get("last_land_status") == "landed",
+            f"q2={q2_reason[-300:]!r} q3={q3_reason[-300:]!r}",
+        )
+
+        # sessions.json lost the chat: its existing worktree is adopted, not "already exists" forever.
+        fx_cfg.land_mode = "branch"
+        _iso_turn(fx_orch, "fx-tree", "r-adopt", "FEATURE=adone")
+        fx_orch.sessions.update("r-adopt", worktree="", branch="", fork_sha="", head_sha="", last_land_status="")
+        ad_reason, ad_content, ad_err = _iso_turn(fx_orch, "fx-tree", "r-adopt", "FEATURE=adtwo")
+        fx_cfg.land_mode = "auto"
+        adopt_wt = fx_wt_root / "r-adopt"
+        check(
+            "an existing chat worktree without a session record is re-adopted on the next writing turn",
+            not ad_err
+            and "Adopted existing worktree" in ad_reason
+            and (adopt_wt / "adtwo.txt").is_file()
+            and _g(adopt_wt, "log", "-1", "--format=%s").stdout.strip() == "hermes: FEATURE=adtwo"
+            and Path(fx_orch.sessions.get("r-adopt").get("worktree", "")).resolve() == adopt_wt.resolve(),
+            f"reason={ad_reason[-300:]!r} err={ad_err}",
+        )
+    finally:
+        fx_lander.close()
+
+# 9c. Fan-out merge-back: no package is ever dropped, conflicts never auto-land, cancel merges nothing
+with tempfile.TemporaryDirectory(prefix="htree_fanfix_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    for rel, text in {"app.py": "print('v1')\n", "ui/base.txt": "ui\n", "api/base.txt": "api\n"}.items():
+        (seed / rel).parent.mkdir(parents=True, exist_ok=True)
+        (seed / rel).write_text(text, encoding="utf-8")
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+
+    ff_bins = td_p / "bin"
+    ff_bins.mkdir()
+    ff_pkgs = _pkgs_json(("ui", ["ui/**"]), ("api", ["api/*.txt"]))
+    ff_bracket = _pkgs_json(("ui", ["ui/[post-id]/**", "ui/*.txt"]), ("api", ["api/*.txt"]))
+    (ff_bins / "codex").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "prompt = sys.argv[-1]\n"
+        f"block = {ff_bracket!r} if 'BRACKET' in prompt.split('User Request:')[-1] else {ff_pkgs!r}\n"
+        "plan = 'Plan.\\n\\n```harness-packages\\n' + block + '\\n```\\n'\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'ff-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': plan}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (ff_bins / "agy").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, re, sys, time\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "req = prompt.split('Original User Request:')[-1].split('Stage 1 Plan')[0]\n"
+        "feature = re.search(r'FEATURE=(\\w+)', req).group(1)\n"
+        "branch = re.search(r\"parallel branch '([^']+)'\", prompt).group(1)\n"
+        "target = Path(branch) / (feature + '.txt')\n"
+        "if 'BRACKET' in req and branch == 'ui':\n"
+        "    target = Path('ui') / '[post-id]' / (feature + '.txt')\n"
+        "target.parent.mkdir(parents=True, exist_ok=True)\n"
+        "target.write_text(feature + '\\n', encoding='utf-8')\n"
+        "if 'SHARED_APPEND' in req:\n"
+        "    with open('app.py', 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(branch + '-line\\n')\n"
+        "if 'HANG' in req:\n"
+        "    time.sleep(3.0)\n"
+        "print(json.dumps({'event': 'init', 'init': {'conversation_id': 'ff'}}), flush=True)\n"
+        "print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'done ' + branch}}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 'ff'}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (ff_bins / "claude").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "out = 'Reviewed.\\nHARNESS_REVIEW: PASS'\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'ff-rev'}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'ff-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for fake in ff_bins.iterdir():
+        fake.chmod(0o755)
+
+    ff_cfg = HarnessConfig(
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        land_wait_s=30.0,
+        exec_fanout="auto",
+        cli_commands={name: str(ff_bins / name) for name in ("codex", "agy", "claude")},
+        pipelines={"ff": [
+            StageConfig(name="Planner", provider="codex", model="m", mode="plan", sandbox="read-only"),
+            StageConfig(name="Executor", provider="agy", model="m", mode="exec", sandbox="workspace-write"),
+            StageConfig(name="Reviewer", provider="claude", model="m", mode="review", sandbox="workspace-write"),
+        ]},
+    )
+    ff_orch = HarnessOrchestrator(
+        ff_cfg,
+        AccountPool(ff_cfg.state_dir / "accounts.json", auth_root=ff_cfg.state_dir / "auth"),
+        SessionStore(ff_cfg.sessions_state_path),
+    )
+    ff_wt_root = dev / ".hermes-worktrees"
+    ff_lander = _FakeLander(ff_cfg.land_queue_dir, main_repo, td_p / "land-tmp").start()
+
+    def _ff_files(slug: str) -> list[str]:
+        for req in reversed(ff_lander.seen):
+            if req.get("session") == slug:
+                return sorted(_g(main_repo, "diff", "--name-only", req["fork_sha"], req["head_sha"]).stdout.split())
+        return []
+
+    try:
+        # Both packages also append to app.py (outside their files): the 3-way merge conflicts.
+        m_reason, m_content, m_err = _iso_turn(ff_orch, "ff", "ff-mark", "FEATURE=mk SHARED_APPEND")
+        mark_head = ff_orch.sessions.get("ff-mark").get("head_sha", "")
+        check(
+            "fan-out conflict markers are reported by file, keep every package's files, and force FAIL (never land)",
+            not m_err
+            and "conflict markers in app.py" in m_reason
+            and "Verdict forced to FAIL" in m_content
+            and "↳ Pushed branch hermes/ff-mark (review FAIL, not landed)" in m_content
+            and _ff_files("ff-mark") == ["api/mk.txt", "app.py", "ui/mk.txt"]
+            and "<<<<<<<" not in _g(origin, "show", "v3.3:app.py").stdout
+            and "conflict markers left in app.py" in _g(main_repo, "log", "-1", "--format=%b", mark_head).stdout,
+            f"reason={m_reason[-500:]!r} content={m_content[-300:]!r} files={_ff_files('ff-mark')}",
+        )
+
+        # Leftover uncommitted edit in the touched file (e.g. after a cancelled turn): no package is dropped.
+        _iso_turn(ff_orch, "ff", "ff-drop", "FEATURE=done")
+        drop_wt = ff_wt_root / "ff-drop"
+        with open(drop_wt / "app.py", "a", encoding="utf-8") as fh:
+            fh.write("leftover uncommitted line\n")
+        d_reason, d_content, d_err = _iso_turn(ff_orch, "ff", "ff-drop", "FEATURE=dtwo SHARED_APPEND")
+        saved_patches = sorted((drop_wt / ".harness_tree" / "fanout").rglob("*.patch"))
+        check(
+            "a dirty shared file never drops a whole package: every package file is merged, the patch is saved",
+            not d_err
+            and _ff_files("ff-drop") == ["api/dtwo.txt", "app.py", "ui/dtwo.txt"]
+            and "Verdict forced to FAIL" in d_content
+            and bool(saved_patches)
+            and (not (ff_wt_root / ".branches").exists() or not any((ff_wt_root / ".branches").iterdir())),
+            f"reason={d_reason[-500:]!r} files={_ff_files('ff-drop')} patches={saved_patches}",
+        )
+
+        # Bracketed route folders in package paths: no crash, no false "outside its package" flag.
+        b_reason, b_content, b_err = _iso_turn(ff_orch, "ff", "ff-brk", "FEATURE=br BRACKET")
+        check(
+            "packages with [id] route folders fan out normally and land (no regex crash, no stray flag)",
+            not b_err
+            and "⇉ Fan-out: 2 parallel executors: ui, api" in b_reason
+            and "outside their package" not in b_reason
+            and "✓ Landed on v3.3" in b_content
+            and _g(origin, "show", "v3.3:ui/[post-id]/br.txt").stdout == "br\n",
+            f"reason={b_reason[-400:]!r} err={b_err}",
+        )
+
+        # Cancel while package Executors run: their half-done edits are saved, never merged.
+        cancel = threading.Event()
+        timer = threading.Timer(1.2, cancel.set)
+        timer.start()
+        cx_errs: list[str] = []
+        for delta in ff_orch.run_stream("ff", [{"role": "user", "content": "FEATURE=cx HANG"}], session_id="ff-cancel", cancel_event=cancel):
+            if delta.is_error:
+                cx_errs.append(delta.error_text)
+        timer.cancel()
+        time.sleep(3.5)  # let the killed workers finish their cleanup
+        cx_wt = ff_wt_root / "ff-cancel"
+        cx_status = _g(cx_wt, "status", "--porcelain").stdout.strip()
+        cx_patches = sorted((cx_wt / ".harness_tree" / "fanout").rglob("*.patch"))
+        check(
+            "cancelled fan-out: killed Executors' partial edits are not merged (patches saved, worktree clean)",
+            cancel.is_set()
+            and cx_status == ""
+            and len(cx_patches) == 2
+            and not ff_orch.sessions.get("ff-cancel").get("head_sha"),
+            f"status={cx_status!r} patches={cx_patches} errs={cx_errs}",
+        )
+    finally:
+        ff_lander.close()
 
 
 # ---------------------------------------------------------------- Report

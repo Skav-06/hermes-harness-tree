@@ -104,6 +104,12 @@ def add_slot_compat(
     return pool.add_slot(**kwargs)
 
 
+def _make_sanitizer(cfg: HarnessConfig) -> MarkdownStreamSanitizer:
+    """Markdown sanitizer that also inlines images saved inside per-chat worktrees."""
+    extra = (cfg.resolved_worktree_root,) if cfg.worktree_isolation else ()
+    return MarkdownStreamSanitizer(cfg.workspace_dir, extra_roots=extra)
+
+
 class HarnessHTTPServer(ThreadingHTTPServer):
     """Multi-threaded HTTP server carrying harness config, account pool, and orchestrator."""
 
@@ -640,7 +646,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
 
             sent_role = False
             latest_usage: dict[str, int] | None = None
-            md_sanitizer = MarkdownStreamSanitizer(self.server.cfg.workspace_dir)
+            md_sanitizer = _make_sanitizer(self.server.cfg)
             stream_gen = self.server.orchestrator.run_stream(
                 model,
                 messages,
@@ -798,7 +804,7 @@ class HarnessRequestHandler(BaseHTTPRequestHandler):
                     pass
 
         full_reasoning = "".join(reasoning_parts)
-        md_sanitizer = MarkdownStreamSanitizer(self.server.cfg.workspace_dir)
+        md_sanitizer = _make_sanitizer(self.server.cfg)
         full_content = md_sanitizer.feed("".join(content_parts)) + md_sanitizer.flush()
 
         if errors and not full_content.strip():

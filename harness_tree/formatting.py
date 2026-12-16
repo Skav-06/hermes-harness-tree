@@ -64,12 +64,19 @@ class MarkdownStreamSanitizer:
         *,
         host_workspace_map: tuple[str, str] | None = ("/workspace", "/srv/javy-dev/dev"),
         max_inline_image_bytes: int = 4 * 1024 * 1024,
+        extra_roots: tuple[Path, ...] | list[Path] = (),
     ) -> None:
         self._workspace_dir = Path(workspace_dir)
         resolved_ws = self._workspace_dir.resolve()
         roots: list[Path] = [resolved_ws]
         if resolved_ws.name == "v3" and resolved_ws.parent != resolved_ws:
             roots.append(resolved_ws.parent)
+        # e.g. the per-chat worktree root, where isolated chats save their screenshots
+        for extra in extra_roots:
+            try:
+                roots.append(Path(extra).resolve())
+            except OSError:
+                continue
         self._allowed_roots: tuple[Path, ...] = tuple(roots)
         self._host_workspace_map = host_workspace_map
         self._max_inline_image_bytes = max(0, int(max_inline_image_bytes))

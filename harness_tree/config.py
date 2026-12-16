@@ -236,6 +236,18 @@ class HarnessConfig:
     workspace_dir: Path = field(default_factory=lambda: Path("/workspace"))
     state_dir: Path = field(default_factory=lambda: Path("/srv/harness-auth"))
     worktree_isolation: bool = False
+    # Per-chat worktrees live at <worktree_root>/<slug>; None = <workspace_dir parent>/.hermes-worktrees
+    # (= /workspace/.hermes-worktrees for workspace_dir /workspace/v3), always outside the main checkout.
+    worktree_root: Path | None = None
+    base_branch: str = ""  # "" = branch checked out in workspace_dir
+    land_mode: str = "off"  # "auto" | "branch" | "off"
+    land_wait_s: float = 240.0
+    git_author_name: str = "Hermes Javy Dev"
+    git_author_email: str = "hermes-javy-dev@users.noreply.github.com"
+    # Planner-driven Executor fan-out: "auto" lets the Planner split a task into 2..exec_fanout_max
+    # disjoint work packages that run as parallel Executors; "off" keeps one Executor.
+    exec_fanout: str = "off"
+    exec_fanout_max: int = 4
     stall_timeout_s: float = 300.0
     turn_timeout_s: float = 1800.0
     allow_reserve_accounts: bool = False
@@ -257,6 +269,16 @@ class HarnessConfig:
     def sessions_state_path(self) -> Path:
         return self.state_dir / "sessions.json"
 
+    @property
+    def resolved_worktree_root(self) -> Path:
+        if self.worktree_root is not None and str(self.worktree_root).strip():
+            return self.worktree_root
+        return self.workspace_dir.parent / ".hermes-worktrees"
+
+    @property
+    def land_queue_dir(self) -> Path:
+        return self.state_dir / "land-queue"
+
     def cli_command_for(self, provider: str) -> str:
         return self.cli_commands.get(provider, provider)
 
@@ -265,6 +287,14 @@ class HarnessConfig:
         return {
             "workspace_dir": str(self.workspace_dir),
             "worktree_isolation": self.worktree_isolation,
+            "worktree_root": str(self.resolved_worktree_root),
+            "base_branch": self.base_branch,
+            "land_mode": self.land_mode,
+            "land_wait_s": self.land_wait_s,
+            "git_author_name": self.git_author_name,
+            "git_author_email": self.git_author_email,
+            "exec_fanout": self.exec_fanout,
+            "exec_fanout_max": self.exec_fanout_max,
             "stall_timeout_s": self.stall_timeout_s,
             "turn_timeout_s": self.turn_timeout_s,
             "allow_reserve_accounts": self.allow_reserve_accounts,
@@ -293,6 +323,45 @@ def _parse_bool(value: Any) -> bool:
     if text in {"0", "false", "no", "off", ""}:
         return False
     raise ValueError(f"Cannot parse boolean value from {value!r}")
+
+
+def _parse_land_mode(value: Any) -> str:
+    # Unquoted YAML `off` / `no` load as boolean False.
+    if value is False:
+        return "off"
+    text = str(value).strip().lower()
+    if text in {"auto", "branch", "off"}:
+        return text
+    raise ValueError(f"'land_mode' must be 'auto', 'branch' or 'off', got {value!r}")
+
+
+def _parse_exec_fanout(value: Any) -> str:
+    # Unquoted YAML `off` / `on` load as booleans.
+    if value is False:
+        return "off"
+    if value is True:
+        return "auto"
+    text = str(value).strip().lower()
+    if text in {"auto", "on"}:
+        return "auto"
+    if text == "off":
+        return "off"
+    raise ValueError(f"'exec_fanout' must be 'auto' or 'off', got {value!r}")
+
+
+def _parse_exec_fanout_max(value: Any) -> int:
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"'exec_fanout_max' must be an integer, got {value!r}") from None
+    if not 2 <= number <= 16:
+        raise ValueError(f"'exec_fanout_max' must be between 2 and 16, got {number}")
+    return number
+
+
+def _parse_optional_path(value: Any) -> Path | None:
+    text = str(value).strip() if value is not None else ""
+    return Path(text).expanduser() if text else None
 
 
 def _parse_config_file(path: Path) -> dict[str, Any]:
@@ -360,6 +429,22 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.state_dir = Path(str(data["state_dir"])).expanduser()
     if "worktree_isolation" in data and data["worktree_isolation"] is not None:
         cfg.worktree_isolation = _parse_bool(data["worktree_isolation"])
+    if "worktree_root" in data:
+        cfg.worktree_root = _parse_optional_path(data["worktree_root"])
+    if "base_branch" in data and data["base_branch"] is not None:
+        cfg.base_branch = str(data["base_branch"]).strip()
+    if "land_mode" in data and data["land_mode"] is not None:
+        cfg.land_mode = _parse_land_mode(data["land_mode"])
+    if "land_wait_s" in data and data["land_wait_s"] is not None:
+        cfg.land_wait_s = max(0.0, float(data["land_wait_s"]))
+    if "git_author_name" in data and data["git_author_name"] is not None and str(data["git_author_name"]).strip():
+        cfg.git_author_name = str(data["git_author_name"]).strip()
+    if "git_author_email" in data and data["git_author_email"] is not None and str(data["git_author_email"]).strip():
+        cfg.git_author_email = str(data["git_author_email"]).strip()
+    if "exec_fanout" in data and data["exec_fanout"] is not None:
+        cfg.exec_fanout = _parse_exec_fanout(data["exec_fanout"])
+    if "exec_fanout_max" in data and data["exec_fanout_max"] is not None:
+        cfg.exec_fanout_max = _parse_exec_fanout_max(data["exec_fanout_max"])
     if "stall_timeout_s" in data and data["stall_timeout_s"] is not None:
         cfg.stall_timeout_s = float(data["stall_timeout_s"])
     if "turn_timeout_s" in data and data["turn_timeout_s"] is not None:
@@ -430,6 +515,18 @@ def _apply_env_overrides(cfg: HarnessConfig) -> None:
         cfg.allow_reserve_accounts = _parse_bool(allow_reserve)
     if (worktree := os.environ.get("HARNESS_TREE_WORKTREE_ISOLATION")) is not None and worktree.strip():
         cfg.worktree_isolation = _parse_bool(worktree)
+    if (wt_root := os.environ.get("HARNESS_TREE_WORKTREE_ROOT")) is not None and wt_root.strip():
+        cfg.worktree_root = _parse_optional_path(wt_root)
+    if (base_branch := os.environ.get("HARNESS_TREE_BASE_BRANCH")) is not None and base_branch.strip():
+        cfg.base_branch = base_branch.strip()
+    if (land_mode := os.environ.get("HARNESS_TREE_LAND_MODE")) is not None and land_mode.strip():
+        cfg.land_mode = _parse_land_mode(land_mode)
+    if (land_wait := os.environ.get("HARNESS_TREE_LAND_WAIT_S")) is not None and land_wait.strip():
+        cfg.land_wait_s = max(0.0, float(land_wait.strip()))
+    if (fanout := os.environ.get("HARNESS_TREE_EXEC_FANOUT")) is not None and fanout.strip():
+        cfg.exec_fanout = _parse_exec_fanout(fanout)
+    if (fanout_max := os.environ.get("HARNESS_TREE_EXEC_FANOUT_MAX")) is not None and fanout_max.strip():
+        cfg.exec_fanout_max = _parse_exec_fanout_max(fanout_max)
 
 
 def load_config(path: Path | str | None = None) -> HarnessConfig:
@@ -475,12 +572,21 @@ def save_config(cfg: HarnessConfig, path: Path | None = None) -> Path | None:
             "workspace_dir": str(cfg.workspace_dir),
             "state_dir": str(cfg.state_dir),
             "worktree_isolation": cfg.worktree_isolation,
+            "base_branch": cfg.base_branch,
+            "land_mode": cfg.land_mode,
+            "land_wait_s": cfg.land_wait_s,
+            "git_author_name": cfg.git_author_name,
+            "git_author_email": cfg.git_author_email,
+            "exec_fanout": cfg.exec_fanout,
+            "exec_fanout_max": cfg.exec_fanout_max,
             "stall_timeout_s": cfg.stall_timeout_s,
             "turn_timeout_s": cfg.turn_timeout_s,
             "allow_reserve_accounts": cfg.allow_reserve_accounts,
             "quota_cooldown_s": cfg.quota_cooldown_s,
             "cli_commands": dict(cfg.cli_commands),
         }
+        if cfg.worktree_root is not None:
+            doc["worktree_root"] = str(cfg.worktree_root)
 
     doc["forbidden_prefixes"] = list(cfg.forbidden_prefixes)
     doc["test_commands"] = list(cfg.test_commands)

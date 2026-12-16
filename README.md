@@ -36,7 +36,9 @@ Hermes Agent (host)
 - **Multi-account quota rollover**: Isolates each subscription slot in its own credential directory with priority ordering, automatic rate-limit benching/cooldown, optional per-slot HTTP/SOCKS5 proxies, reserve-only slots, and optional CLIProxy fallback (`cliproxy_url`).
 - **In-chat slot control**: Registers the `harness_accounts` tool in Hermes so you can inspect cooldowns or switch active slots (`GET /v1/accounts`, `POST /v1/accounts/switch`) directly from chat.
 - **Hardened container isolation**: Runs as unprivileged user `devbox` (`uid 1000`), drops all Linux capabilities (`cap_drop: [ALL]`), enforces `no-new-privileges:true`, binds strictly to `127.0.0.1:8320` by default, and never mounts host `~/.hermes` or `/`.
-- **Workspace guardrails**: Supports `forbidden_prefixes` to block automated edits to sensitive paths (e.g. `.env`, `secrets/`, `.git/hooks/`), automated `test_commands`, and optional per-turn `worktree_isolation`.
+- **Workspace guardrails**: Supports `forbidden_prefixes` to block automated edits to sensitive paths (e.g. `.env`, `secrets/`, `.git/hooks/`) and automated `test_commands`.
+- **Parallel Executors inside one task**: With `exec_fanout: auto` the Planner may split a task into 2..`exec_fanout_max` work packages with disjoint files; each package gets its own Executor, all running at once in temporary worktrees, and their patches are merged before the Reviewer (see [Executor fan-out](#executor-fan-out)).
+- **Parallel chats on their own branches**: With `worktree_isolation: true` every chat gets its own git worktree on `hermes/<slug>`, so several chats can build at once without touching each other or the main checkout. Finished turns are committed and, with `land_mode`, handed to a host-side lander through `<state_dir>/land-queue/` (see [Per-chat worktrees and landing](#per-chat-worktrees-and-landing)).
 
 ## Quickstart
 
@@ -178,7 +180,105 @@ When loaded with Hermes plugin tool registration, `harness_accounts` allows insp
 | `HARNESS_TREE_CLIPROXY_URL` | *(empty)* | Optional OpenAI-compatible fallback endpoint |
 | `HARNESS_TREE_CLIPROXY_API_KEY` | *(empty)* | Optional API key for `HARNESS_TREE_CLIPROXY_URL` |
 | `HARNESS_TREE_ALLOW_RESERVE` | `false` | Allow automatic failover into `reserve: true` slots |
-| `HARNESS_TREE_WORKTREE_ISOLATION` | `false` | Isolate each pipeline run inside a dedicated git worktree |
+| `HARNESS_TREE_WORKTREE_ISOLATION` | `false` | Give every chat its own git worktree on branch `hermes/<slug>` |
+| `HARNESS_TREE_WORKTREE_ROOT` | *(parent of workspace)*`/.hermes-worktrees` | Directory holding per-chat worktrees |
+| `HARNESS_TREE_BASE_BRANCH` | *(checked-out branch)* | Branch chats fork from and land on |
+| `HARNESS_TREE_LAND_MODE` | `off` | `auto`, `branch` or `off` (see below) |
+| `HARNESS_TREE_LAND_WAIT_S` | `240` | Seconds a turn waits for the lander's answer |
+| `HARNESS_TREE_EXEC_FANOUT` | `off` | `auto` lets the Planner fan the Executor out into parallel work packages |
+| `HARNESS_TREE_EXEC_FANOUT_MAX` | `4` | Most parallel Executors one fan-out may start (2-16) |
+
+## Per-chat worktrees and landing
+
+With `worktree_isolation: true` (and `workspace_dir` a git checkout):
+
+1. **One worktree per chat.** The first turn of a chat that needs to write creates
+   `<worktree_root>/<slug>` on a new branch `hermes/<slug>`, forked from `origin/<base_branch>`
+   (or `<base_branch>` when there is no remote-tracking ref). `<slug>` is the chat's session id,
+   made safe for paths and refs and capped at 48 characters. Read-only gate and Q&A turns run in the
+   main checkout and never create a worktree. The harness never writes to the main checkout.
+2. **Commit per turn.** After a turn that changed files (the pipeline reached its end, or a
+   writing single model finished), the harness stages everything except `.harness_tree/` and
+   commits it on `hermes/<slug>` as `git_author_name <git_author_email>` with the subject
+   `hermes: <first line of the request>`. Commits an agent made itself during the turn are folded
+   into that one commit, and `forbidden_prefixes` paths are reverted again after that fold, so an
+   agent cannot get a forbidden edit past the guard by committing it. Turns without changes commit
+   nothing. Only one turn of a chat writes at a time: a second request in the same chat waits
+   (with keepalives) until the running turn has committed.
+3. **Review verdict.** The Reviewer must end with `HARNESS_REVIEW: PASS` or
+   `HARNESS_REVIEW: FAIL — <reason>`. Its diff snapshot covers everything that would land: the
+   commits since the fork point (with the verdict each one got) plus uncommitted changes. A missing
+   line, a turn without a Reviewer stage, or files changed after the last Reviewer all count as FAIL.
+   The harness also forces FAIL, whatever the Reviewer said, when the commit would contain unresolved
+   merge conflicts or conflict markers, when `fork_sha..head` touches a forbidden path, when a
+   fan-out package patch could not be applied, or when `git stash` was used anywhere in the repo
+   during the turn (the stash is shared by every worktree, so a pop can pull in another chat's work).
+   Agents are told not to run git commands that change refs (including `stash`, `worktree`, `tag`).
+4. **Land request.** Unless `land_mode` is `off`, the harness writes
+   `<state_dir>/land-queue/<slug>.request.json` atomically (mode `0644`):
+
+   ```json
+   {"version": 1, "session": "<slug>", "worktree": "<worktree_root>/<slug>", "branch": "hermes/<slug>",
+    "base": "v3.3", "fork_sha": "<fork point>", "head_sha": "<turn commit>", "verdict": "PASS",
+    "mode": "auto", "title": "<commit subject>", "created": "2026-12-15T12:00:00Z"}
+   ```
+
+   A host-side lander (which holds the Git credentials; the container has none) squashes
+   `fork_sha..head_sha` onto `base` when `mode` is `auto` and `verdict` is `PASS`, otherwise pushes
+   `hermes/<slug>`, then answers with `<slug>.result.json`
+   (`status`: `landed` | `conflict` | `branch_pushed` | `error`, plus `head_sha`, `landed_sha`,
+   `pushed_ref`, `message`, `finished`). The turn waits up to `land_wait_s` and streams one line:
+   `✓ Landed on v3.3 as <sha>`, `⚠ Conflict with v3.3 → pushed branch hermes/<slug>`,
+   `↳ Pushed branch hermes/<slug> (review FAIL, not landed)`, or
+   `… Landing queued (lander did not answer in N s)`. A late answer is picked up on the chat's next turn,
+   also when it arrives while that turn is already running. A turn commit that never reached the
+   queue (cancel, restart) is re-queued by the chat's next turn.
+5. **Next turn.** If the last result was `landed` and the worktree is clean, the chat's worktree is
+   reset to the newest `origin/<base_branch>` and that becomes the new fork point, but only when the
+   landed commit is visible locally; otherwise the branch is kept as is and its head becomes the fork
+   point. After any other result the branch is kept as is, so unlanded work accumulates until it lands.
+   If the session record of a chat is lost, its existing worktree on `hermes/<slug>` is adopted again.
+6. **Cleanup.** When a new chat worktree is created, worktrees of chats idle for more than 14 days
+   whose work landed and whose tree is clean are removed together with their local branch. Dirty or
+   unlanded worktrees are never deleted. The harness never runs `git worktree prune`.
+
+## Executor fan-out
+
+With `exec_fanout: auto`, a pipeline whose Planner (a single plan stage) is followed directly by a
+single writing Executor stage (the default `harness-tree` shape) can split one task across several
+Executors that run at the same time:
+
+1. The Planner is told it may end its plan with one block, only when the work really splits:
+
+   ````
+   ```harness-packages
+   [{"name": "ui", "goal": "Build the settings panel", "files": ["app/ui/settings/**"]},
+    {"name": "api", "goal": "Add the settings API", "files": ["app/api/settings.py", "tests/test_settings_api.py"]}]
+   ```
+   ````
+
+2. The block is used when it is valid JSON, lists 2..`exec_fanout_max` packages, every package has
+   a name, a goal and at least one file, and no path belongs to two packages. Paths are repo-relative;
+   `*` stays in one directory, `**` crosses directories, a directory owns everything below it, and new
+   files are listed by their exact path. Square brackets are literal, so route folders such as
+   `app/[id]/page.tsx` work. Overlap is checked against `git ls-files` (tracked and untracked files)
+   plus the literal new paths, and two globs count as overlapping unless they are provably disjoint.
+3. The Executor stage then runs once per package, in parallel, with the stage's own CLI, model and
+   fallbacks. Each Executor sees the full plan plus its own package (goal, its files, the other
+   packages' files it must not touch) and works in a temporary detached worktree started from the
+   chat's current state, uncommitted changes included. Patches are merged back with
+   `git apply --3way` as they finish (falling back file by file, so one bad file never drops a whole
+   package); the Reviewer gets a summary that names conflicted files, files that could not be applied,
+   failed packages and edits outside a package's files. Any patch that conflicted or failed is saved
+   under `.harness_tree/fanout/<slug>/` and the turn's verdict is forced to FAIL, so it never
+   auto-lands. A cancelled turn saves its packages' patches and merges nothing.
+4. The stream shows `⇉ Fan-out: N parallel executors: a, b, c`, or
+   `⇉ Fan-out rejected: <why> → single Executor` when a block was unusable. Without a block the single
+   Executor runs exactly as before.
+
+Temporary branch worktrees live in `<worktree_root>/.branches/` under worktree isolation (otherwise
+`<state_dir>/branch_worktrees/`) and are removed when the branch finishes; leftovers from a crash are
+removed by the next parallel stage once they are 6 hours old (or twice `turn_timeout_s`, if longer).
 
 ## HTTP API Endpoints
 

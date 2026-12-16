@@ -17,8 +17,46 @@ api_key: ""
 workspace_dir: "/workspace"
 state_dir: "/srv/harness-auth"
 
-# Set true to isolate each pipeline turn inside a dedicated git worktree.
+# Per-chat isolation: when true, every Hermes chat (session) works in its own git worktree
+# <worktree_root>/<slug> on branch hermes/<slug>, so chats running at the same time never
+# touch each other or the main checkout in workspace_dir. Read-only gate / Q&A turns run
+# in the main checkout and only create the worktree once a chat needs to write.
 worktree_isolation: false
+
+# Where chat worktrees live; must be outside workspace_dir and visible at the same path to
+# the host lander. Empty = <parent of workspace_dir>/.hermes-worktrees
+# (/workspace/.hermes-worktrees for workspace_dir /workspace/v3).
+worktree_root: ""
+
+# Branch chats fork from (origin/<base_branch> when that ref exists) and land on.
+# Empty = the branch currently checked out in workspace_dir.
+base_branch: ""
+
+# After a turn changes files the harness commits them on hermes/<slug>, then:
+#   "off"    - commit only (default)
+#   "branch" - queue a request so the host lander pushes hermes/<slug>
+#   "auto"   - queue a request so the host lander squash-lands the chat's work on
+#              base_branch when the Reviewer ended with `HARNESS_REVIEW: PASS`
+#              (FAIL, a missing verdict, or a conflict pushes hermes/<slug> instead)
+# Requests go to <state_dir>/land-queue/<slug>.request.json; the lander answers with
+# <slug>.result.json. Quote the value: unquoted off is a boolean in YAML 1.1.
+land_mode: "off"
+
+# Seconds a turn waits for the lander's answer before reporting "Landing queued".
+land_wait_s: 240
+
+# Author and committer of the harness's turn commits.
+git_author_name: "Hermes Javy Dev"
+git_author_email: "hermes-javy-dev@users.noreply.github.com"
+
+# In-task parallelism: with "auto" the Planner may end its plan with a ```harness-packages block
+# that splits the work into 2..exec_fanout_max packages with disjoint files; the single Executor
+# stage right after the Planner then runs once per package, all in parallel, each in a temporary
+# worktree started from the chat's current state, and the patches are merged back before the
+# Reviewer. A missing, malformed or overlapping block falls back to the single Executor.
+# Quote the value: unquoted off is a boolean in YAML 1.1.
+exec_fanout: "off"
+exec_fanout_max: 4
 
 # Execution watchdogs (seconds).
 stall_timeout_s: 300.0
