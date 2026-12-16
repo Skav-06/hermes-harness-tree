@@ -40,8 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Lightweight YAML support for /etc/harness-tree/config.yaml
-RUN pip install --no-cache-dir "PyYAML>=6.0"
+# YAML for /etc/harness-tree/config.yaml; Pillow for the app's test gates (hermes_coverage, lockdown_guard)
+RUN pip install --no-cache-dir "PyYAML>=6.0" "Pillow>=10"
 
 # Optional native CLI installs (toggle via --build-arg at build time)
 RUN if [ "${INSTALL_CLAUDE_CODE}" = "true" ]; then \
