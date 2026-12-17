@@ -6254,9 +6254,11 @@ class HarnessOrchestrator:
             )
             return False
         finally:
-            if not to_commit:
-                # No commit follows: what the round's write guards found must outlive this turn.
-                self._keep_round_blockers(turn)
+            # What the round's write guards found must outlive this turn: when no commit follows,
+            # and also when one does, since a kill or a failed commit after this point would
+            # otherwise leave it only in a DONE record that nothing reads (`continue` then lands
+            # unreviewed files). The commit's own check still sees turn.land_blockers.
+            self._keep_round_blockers(turn)
             if not to_commit and started and (self._shutting_down or procs.shutting_down()):
                 # A graceful restart (deploy) cut the round: resumable like the main pipeline's
                 # stages, so the client's retry or `continue` resumes it at this stage.

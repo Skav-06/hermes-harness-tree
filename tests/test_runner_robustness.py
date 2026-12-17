@@ -388,6 +388,22 @@ def main() -> int:
             exc is None and "never open video or audio files" not in env.calls(p)[0]["prompt_tail"],
             f"{exc!r}",
         )
+        p = env.plan(agy=["media_budget", "quota", "ok"])
+        deltas, exc, meta = env.run(EXEC, fresh_prompt="FULL")
+        calls = env.calls(p)
+        check(
+            "media budget error, then a quota rollover: the third attempt is still told why the first failed",
+            exc is None and len(calls) == 3
+            and "previous attempt of this stage failed" not in calls[0]["prompt_tail"]
+            and all("previous attempt of this stage failed" in c["prompt_tail"] for c in calls[1:])
+            and all(c["prompt_tail"].count("previous attempt of this stage failed") == 1 for c in calls[1:]),
+            f"{exc!r} {[c['prompt_tail'][-200:] for c in calls]}",
+        )
+        check(
+            "the media rule says frames go only into .harness_tree/frames/",
+            ".harness_tree/frames/" in _MEDIA_RULE and "never anywhere else in the project" in _MEDIA_RULE,
+            _MEDIA_RULE,
+        )
         p = env.plan(agy=["crash"])
         deltas, exc, meta = env.run(EXEC)
         check(

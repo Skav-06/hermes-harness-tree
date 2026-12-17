@@ -420,7 +420,9 @@ _MEDIA_RULE = (
     "\n\nHarness rule: never open video or audio files, or large images, with your file tools. They are sent "
     "inline, and one request may carry at most 24 MiB of media for the whole conversation, so opening a few "
     "clips makes this stage fail. Use ffprobe for facts, and look only at a few small frames you extract with "
-    "ffmpeg (JPEG, at most 512 px wide).\n"
+    "ffmpeg (JPEG, at most 512 px wide). "
+    "Write those frames only into .harness_tree/frames/ (never anywhere else in the project, so they are never "
+    "committed) and delete them when done.\n"
 )
 _MEDIA_RETRY_NOTE = (
     "\n\nNote from the harness: the previous attempt of this stage failed because its conversation carried "
@@ -1110,12 +1112,14 @@ def _stage_attempts(
     any_output = False
     last_failure: StageFailure | None = None
 
+    media_note = False  # set once a media-budget failure was seen: every later attempt is told
+
     def _go_fresh() -> None:
         nonlocal active_resume_id, active_prompt, pinned_slot_id
         active_resume_id = ""
         pinned_slot_id = ""
         if fresh_prompt:
-            active_prompt = fresh_prompt
+            active_prompt = fresh_prompt + (_MEDIA_RETRY_NOTE if media_note else "")
 
     def _fail(
         kind: str,
@@ -1428,8 +1432,10 @@ def _stage_attempts(
             soft_retries_left -= 1
             if sid:
                 soft_failed_ids.add(sid)
-            _go_fresh()
             if _media_budget_error(reason):
+                media_note = True  # this and every later fresh start carries the note
+            _go_fresh()
+            if media_note and _MEDIA_RETRY_NOTE not in active_prompt:
                 active_prompt = active_prompt + _MEDIA_RETRY_NOTE
             other = _pick_slot() if use_pool else None
             target = (

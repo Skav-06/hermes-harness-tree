@@ -1358,6 +1358,47 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         )
         orch = _new_orch()  # that harness was shutting down
 
+        # ------------------------------------------------------------ 26. hard kill during the round's commit
+        _base_push({**_two(30, "base-two-30"), "basefeat30.txt": "base feature\n"}, "base: f30 + a feature file")
+        commits30: list[int] = []
+        seen30: dict[str, object] = {}
+        real_cl = HarnessOrchestrator._commit_and_land
+
+        def _cl30(self, turn, *a, **kw):
+            if turn.session_id == "c30":
+                commits30.append(1)
+                if len(commits30) == 2:  # the rebuild round's commit: killed before it commits
+                    seen30["record_file"] = self.turn_states.path_for("c30").read_text(encoding="utf-8")
+                    seen30["sessions_file"] = cfg.sessions_state_path.read_text(encoding="utf-8")
+                    raise _Killed()
+            return (yield from real_cl(self, turn, *a, **kw))
+
+        msg30 = "SWAP=f30.txt:two:chat-two FEATURE=c30 DETACH"
+        with _patched(HarnessOrchestrator, "_commit_and_land", _cl30):
+            _r30, c30, _e30, k30 = _turn(orch, "tree", "c30", msg30)
+        if "record_file" in seen30:
+            orch.turn_states.path_for("c30").write_text(str(seen30["record_file"]), encoding="utf-8")
+            cfg.sessions_state_path.write_text(str(seen30["sessions_file"]), encoding="utf-8")
+        orch = _new_orch()
+        s30 = _session("c30")
+        check(
+            "26a. a kill after the round finished but before its commit: the round's write-guard blocker "
+            "is already in the chat's pending land blockers (not only in a DONE record)",
+            k30 and len(commits30) == 2
+            and any("switched the chat worktree to detached" in b for b in json.loads(s30.get("land_blockers") or "[]")),
+            c30[-600:] + repr(s30.get("land_blockers")),
+        )
+        revs_before30 = len(_lines(rev_log))
+        _r30b, c30b, e30b, _ = _turn(orch, "tree", "c30", "continue", history=[msg30])
+        new_revs30 = _lines(rev_log)[revs_before30:]
+        check(
+            "26b. `continue` after that kill: the Reviewer is told about the foreign checkout and nothing of "
+            "it lands (the base's feature file stays on the base)",
+            "✓ Landed" not in c30b and _origin("basefeat30.txt") == "base feature\n"
+            and any("switched the chat worktree to detached" in r["prompt"] for r in new_revs30),
+            c30b[-700:] + repr(e30b) + repr([r["prompt"][-400:] for r in new_revs30]),
+        )
+
         # ------------------------------------------------------------ 21. a late 'landed' answer, absorbed as superseded
         # (last: the lander thread waits for `release` while it holds a request)
         _base_push(_two(22, "base-two-22"), "base: f22")
