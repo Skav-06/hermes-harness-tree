@@ -14,6 +14,7 @@ orchestrator in ``pipeline.py`` decides when to call it.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import hashlib
 import json
@@ -836,14 +837,110 @@ def has_marker_run(data: bytes) -> bool:
     return bool(_LINE_OPEN_RE.search(text) and _LINE_CLOSE_RE.search(text))
 
 
+# One conflict marker line as git writes it: a run of seven or more ``<`` (the first side's
+# version starts), ``|`` (diff3: the lines both sides started from), ``=`` (the second side's
+# version starts) or ``>`` (the conflict ends), alone or (all but ``=``) before a label.
+# ``conflict-marker-size`` makes the runs longer.
+_MARKER_LINE_RE = re.compile(rb"(?:<{7,}|\|{7,}|>{7,})(?:[ \t].*)?|={7,}")
+
+
+def marker_lines(data: bytes) -> collections.Counter[bytes]:
+    """How often each conflict-marker-like line (``_MARKER_LINE_RE``, a trailing CR dropped)
+    occurs in a text; nothing for binary data."""
+    found: collections.Counter[bytes] = collections.Counter()
+    if b"\0" in data[:8192]:
+        return found
+    for line in data.split(b"\n"):
+        if line.endswith(b"\r"):
+            line = line[:-1]
+        if line[:1] in (b"<", b"|", b"=", b">") and _MARKER_LINE_RE.fullmatch(line):
+            found[line] += 1
+    return found
+
+
+def leftover_markers(
+    current: bytes, base: bytes | None, merge_base: bytes | None = None, head: bytes | None = None
+) -> list[bytes]:
+    """The marker-like lines of a conflicted file's ``current`` text that its sides do not account
+    for: each line counts once for every time ``current`` has it beyond the base's version of the
+    file plus what the chat's ``head`` version added over ``merge_base`` (the version both started
+    from). So a documented conflict example or a heading underline that either side's version
+    of the file already has never counts, while every marker line git wrote for the conflict does
+    (its ``<``/``|``/``>`` lines are labelled with commit SHAs no version of the file holds), one
+    kind alone too: a half-resolved conflict or a leftover ``|||||||`` section is still open.
+    A side that is None (not known) allows nothing; the chat's additions need both its versions.
+    """
+    allowed = marker_lines(base or b"")
+    if merge_base is not None and head is not None:
+        before = marker_lines(merge_base)
+        for line, count in marker_lines(head).items():
+            if count > before[line]:
+                allowed[line] += count - before[line]
+    have = marker_lines(current)
+    return sorted(line for line, count in have.items() if count > allowed[line])
+
+
+def refork_open_conflicts(
+    worktree: Path, paths: list[str], *, tree: str, base: str, merge_base: str, head: str
+) -> list[tuple[str, str]]:
+    """The rebuild's conflicted text ``paths`` that are not resolved yet: ``[(path, why)]``.
+
+    ``why`` is ``"markers"`` when the worktree file still has conflict marker lines its sides do
+    not account for (``leftover_markers`` against ``base``, ``merge_base`` and ``head``: the
+    lander's base, its ``from`` and the chat's pre-rebuild head), else ``"unchanged"`` when the
+    file still holds exactly its blob in the merged ``tree`` (whatever its markers look like).
+    A file that is gone (or no longer a regular file) is resolved. The versions are read with
+    ``_object_store_git`` (no replace refs an agent wrote) and the file's bytes on disk are
+    compared as they are (no clean filter runs). A version that cannot be read allows no marker
+    line and never counts as unchanged.
+    """
+    if not paths:
+        return []
+    revs = {"tree": tree, "base": base, "from": merge_base, "head": head}
+    with _object_store_git(worktree) as git:
+        sides: dict[str, dict[str, tuple[str, str, str]] | None] = {
+            name: (_tree_entries(git, rev, paths) if git is not None and is_full_sha(rev) else None)
+            for name, rev in revs.items()
+        }
+
+        def version(name: str, path: str) -> bytes | None:
+            """The file's bytes in that version (b"" when it does not have the file, None unknown)."""
+            entries = sides[name]
+            if entries is None or git is None:
+                return None
+            entry = entries.get(path)
+            if entry is None or entry[1] != "blob":
+                return b""
+            proc = git("cat-file", "blob", entry[2], raw=True)
+            return proc.stdout if proc.returncode == 0 else None
+
+        out: list[tuple[str, str]] = []
+        for path in paths:
+            target = worktree / path
+            try:
+                if target.is_symlink() or not target.is_file():
+                    continue
+                data = target.read_bytes()
+            except OSError:
+                continue
+            if leftover_markers(data, version("base", path), version("from", path), version("head", path)):
+                out.append((path, "markers"))
+                continue
+            in_tree = (sides["tree"] or {}).get(path)
+            if in_tree is not None and in_tree[1] == "blob" and version("tree", path) == data:
+                out.append((path, "unchanged"))
+    return out
+
+
 def classify_conflicts(
     worktree: Path, merge_base: str, base: str, head: str, tree: str, paths: list[str]
 ) -> tuple[list[str], list[dict[str, str]], list[str], str]:
     """Sort a rebuild's conflicted ``paths`` by what is actually in the merged ``tree``.
 
-    Returns (text paths whose merged file has marker lines, ``[{"path", "kind"}]`` for the
-    others, paths none of the kinds describes, error). Kinds, from the entries of ``merge_base``
-    (the lander's ``from``), ``base`` and ``head``:
+    Returns (text paths whose merged file has conflict marker lines git wrote, ``[{"path",
+    "kind"}]`` for the others, paths none of the kinds describes, error). Kinds, from the entries
+    of ``merge_base`` (the lander's ``from``), ``base`` and ``head``, decided first (a version
+    that legitimately holds marker-like lines is still one side's version):
 
     * ``base_deleted``: the base deleted the file and the chat changed it; git left the chat's
       version in the tree (so the base's deletion is undone unless someone acts).
@@ -867,38 +964,63 @@ def classify_conflicts(
         text: list[str] = []
         other: list[dict[str, str]] = []
         unknown: list[str] = []
+
+        def same(a: tuple[str, str, str] | None, b: tuple[str, str, str] | None) -> bool:
+            return a is not None and b is not None and a[0] == b[0] and a[2] == b[2]
+
+        def blob_of(entry: tuple[str, str, str] | None) -> bytes | None:
+            if entry is None or entry[1] != "blob":
+                return b""
+            proc = git("cat-file", "blob", entry[2], raw=True)
+            return proc.stdout if proc.returncode == 0 else None
+
         for path in paths:
             merged = entries["tree"].get(path)
             on_from = entries["from"].get(path)
             on_base = entries["base"].get(path)
             on_head = entries["head"].get(path)
+            # One side's version, unchanged, is what git left when it could not merge the file
+            # line by line (its conflict markers make a merged text differ from both sides),
+            # whatever marker-like lines that version legitimately holds.
+            if on_from and on_head and on_base is None and same(merged, on_head):
+                other.append({"path": path, "kind": "base_deleted"})
+                continue
+            if on_from and on_base and on_head is None and same(merged, on_base):
+                other.append({"path": path, "kind": "chat_deleted"})
+                continue
+            if on_base and on_head and merged and merged[1] == "blob" and same(merged, on_base):
+                other.append({"path": path, "kind": "binary"})
+                continue
             if merged and merged[1] == "blob" and merged[0] in ("100644", "100755"):
-                blob = git("cat-file", "blob", merged[2], raw=True)
-                if blob.returncode != 0:
+                data = blob_of(merged)
+                if data is None:
                     return [], [], [], f"git cat-file {merged[2][:12]} failed"
-                if has_marker_run(blob.stdout):
+                sides = [blob_of(on_base), blob_of(on_from), blob_of(on_head)]
+                if any(side is None for side in sides):
+                    return [], [], [], f"git cat-file failed for a version of {path}"
+                if leftover_markers(data, sides[0], sides[1], sides[2]):
                     text.append(path)
                     continue
-
-            def same(a: tuple[str, str, str] | None, b: tuple[str, str, str] | None) -> bool:
-                return a is not None and b is not None and a[0] == b[0] and a[2] == b[2]
-
-            if on_from and on_head and on_base is None and same(merged, on_head):
-                kind = "base_deleted"
-            elif on_from and on_base and on_head is None and same(merged, on_base):
-                kind = "chat_deleted"
-            elif on_base and on_head and merged and merged[1] == "blob" and same(merged, on_base):
-                kind = "binary"
-            else:
-                unknown.append(path)
-                continue
-            other.append({"path": path, "kind": kind})
+            unknown.append(path)
     return text, other, unknown, ""
 
 
 def tree_of(cwd: Path, rev: str) -> str:
     proc = run_git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}")
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def object_tree_of(worktree: Path, commit: str) -> str:
+    """The root tree of ``commit`` (a full SHA) read with ``_object_store_git``: no replace ref and
+    no commit-graph an agent wrote decides it ("" when it cannot be read)."""
+    if not is_full_sha(commit):
+        return ""
+    with _object_store_git(worktree) as git:
+        if git is None:
+            return ""
+        proc = git("rev-parse", "--verify", "--quiet", f"{commit}^{{tree}}")
+    tree = proc.stdout.strip() if proc.returncode == 0 else ""
+    return tree if is_full_sha(tree) else ""
 
 
 def save_prefork_ref(worktree: Path, slug: str, head: str) -> tuple[str, str]:
