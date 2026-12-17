@@ -150,6 +150,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
     gate_log = td_p / "gate.jsonl"
     gate_fail_on = td_p / "gate_fail_on"  # a sha: the test command fails when HEAD is that commit
     gate_clean = td_p / "gate_clean"  # exists: the test command also deletes logs/ (a cleanup)
+    gate_ign = td_p / "gate_ign"  # {"append": path, "delete": path}: a test log written, a file cleaned
     (bins / "codex").write_text(
         "#!/usr/bin/env python3\n"
         "import json\n"
@@ -160,7 +161,8 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
     )
     # Executor: logs model / parallel branch / HEAD, resolves conflict markers (both sides kept),
     # SWAP=<file>:<old>:<new> (not in branch 'Exec B'), FEATURE=<name> (branch 'Exec B' writes
-    # <name>_b.txt, everyone else <name>.txt), LOG=<name> (logs/<name>.txt), STRICT (strict.txt).
+    # <name>_b.txt, everyone else <name>.txt), LOG=<name> (logs/<name>.txt), IGN=<dir>/<name>
+    # (<dir>/<name>.txt), STRICT (strict.txt).
     (bins / "agy").write_text(
         "#!/usr/bin/env python3\n"
         "import json, re, subprocess, sys\n"
@@ -214,13 +216,17 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
         "for m in re.finditer(r'LOG=(\\w+)', req):\n"
         "    Path('logs').mkdir(exist_ok=True)\n"
         "    Path('logs', m.group(1) + '.txt').write_text('log ' + m.group(1) + '\\n', encoding='utf-8')\n"
+        "for m in re.finditer(r'IGN=(\\w+)/(\\w+)', req):\n"
+        "    Path(m.group(1)).mkdir(exist_ok=True)\n"
+        "    Path(m.group(1), m.group(2) + '.txt').write_text('ign ' + m.group(2) + '\\n', encoding='utf-8')\n"
         "if 'STRICT' in req:\n"
         "    Path('strict.txt').write_text('strict\\n', encoding='utf-8')\n"
         "emit('Executed.', 'rfs-exec')\n",
         encoding="utf-8",
     )
     # Reviewer: logs model / parallel branch / rebuild note; PASS, except model 'sonnet' (the
-    # strict reviewer) FAILs rebuilt work (rebuild note in its prompt) when strict.txt is there.
+    # strict reviewer) FAILs rebuilt work (rebuild note in its prompt) when strict.txt is there,
+    # and model 'opus-flaky' crashes on rebuilt work (its stage falls back to claude/opus).
     (bins / "claude").write_text(
         "#!/usr/bin/env python3\n"
         "import json, re, sys\n"
@@ -232,6 +238,9 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
         f"with open({str(rev_log)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps({'model': model, 'branch': bm.group(1) if bm else '', 'note': note,\n"
         "                         'cwd': str(Path.cwd()), 'prompt': prompt}) + '\\n')\n"
+        "if model == 'opus-flaky' and note:\n"
+        "    sys.stderr.write('reviewer crashed\\n')\n"
+        "    sys.exit(3)\n"
         "strict = model == 'sonnet' and note and Path('strict.txt').exists()\n"
         "out = 'Reviewed.\\nHARNESS_REVIEW: ' + ('FAIL - the rebuilt strict work is not acceptable' if strict else 'PASS')\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'rfs-rev'}), flush=True)\n"
@@ -243,8 +252,9 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
         fake.chmod(0o755)
 
     # The harness test command: writes an untracked file, a file in a new directory and rewrites a
-    # tracked file (coverage output, generated code, updated snapshots), optionally cleans logs/,
-    # logs where it ran, and fails when HEAD is the commit named in gate_fail_on.
+    # tracked file (coverage output, generated code, updated snapshots), optionally cleans logs/
+    # or appends to / deletes the files gate_ign names, logs where it ran, and fails when HEAD is
+    # the commit named in gate_fail_on.
     gate_py = td_p / "gate.py"
     gate_py.write_text(
         "import json, os, shutil, subprocess, sys\n"
@@ -258,6 +268,13 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
         "    snap.write_text(snap.read_text(encoding='utf-8') + 'updated by the test run\\n', encoding='utf-8')\n"
         f"if Path({str(gate_clean)!r}).exists():\n"
         "    shutil.rmtree('logs', ignore_errors=True)\n"
+        f"ign = Path({str(gate_ign)!r})\n"
+        "if ign.exists():\n"
+        "    todo = json.loads(ign.read_text(encoding='utf-8'))\n"
+        "    target = Path(todo['append'])\n"
+        "    if target.exists():\n"
+        "        target.write_text(target.read_text(encoding='utf-8') + 'test log line\\n', encoding='utf-8')\n"
+        "    Path(todo['delete']).unlink(missing_ok=True)\n"
         f"fail_on = Path({str(gate_fail_on)!r})\n"
         "failing = fail_on.exists() and fail_on.read_text(encoding='utf-8').strip() == head\n"
         f"with open({str(gate_log)!r}, 'a', encoding='utf-8') as fh:\n"
@@ -288,6 +305,12 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
             StageConfig(name="Exec B", provider="agy", model="gemini-4-neon-b", effort="xhigh", mode="exec", sandbox="workspace-write"),
         ],
     )
+    # A Reviewer whose provider crashes on the rebuilt work: the stage falls back to claude/opus,
+    # and that retry starts from the stage's start state (restore_worktree_state resets the index).
+    reviewer_fb = StageConfig(
+        name="Reviewer", provider="claude", model="opus-flaky", effort="max", mode="review", sandbox="workspace-write",
+        fallback_providers=[{"provider": "claude", "model": "opus"}],
+    )
     cfg = HarnessConfig(
         readonly_sandbox="off",
         workspace_dir=main_repo,
@@ -301,6 +324,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
             "tree": [planner, executor, reviewer],
             "par-rev": [planner, executor, reviewers],
             "par-exec": [planner, builders, reviewer],
+            "fb-tree": [planner, executor, reviewer_fb],
         },
     )
 
@@ -585,10 +609,58 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
                 and (_wt("s-gign") / "logs" / "r.txt").is_file(),
                 rf[-400:] + cf[-600:] + repr(ef) + repr(_g(origin, "ls-tree", "-r", "--name-only", "v3.3").stdout),
             )
+            gate_clean.unlink()
+
+            # ------------------------------------------------------------ G. ... after the Reviewer stage retried
+            gate_ign.write_text(json.dumps({"append": "out/g.txt", "delete": "out/h.txt"}), encoding="utf-8")
+            tip_g = _base_push({".gitignore": "logs/\nout/\n", **_two(8, "base-two-8")}, "base: ignore out/ and f8")
+            gates4 = len(_lines(gate_log))
+            rg, cg, eg = _turn(orch, "fb-tree", "s-gfb", "SWAP=f8.txt:two:chat-two IGN=out/g IGN=out/h FEATURE=s_gfb")
+            g_gates = _lines(gate_log)[gates4:]
+            round_g = rg.split("Rebuild round 1", 1)[-1] if "Rebuild round 1" in rg else ""
+            check(
+                "G. after the rebuild round's Reviewer fell back to another provider (that retry resets the "
+                "index), the round's test gate still neither commits what it wrote into the chat's files under "
+                "a newly ignored path nor drops the file it deleted: both land as the chat wrote them",
+                "falling back to claude / opus" in round_g and len(g_gates) == 2 and g_gates[1]["head"] == tip_g
+                and "✓ Landed on v3.3" in cg and _origin("f8.txt") == _both(8)
+                and _origin("out/g.txt") == "ign g\n" and _origin("out/h.txt") == "ign h\n"
+                and _origin("s_gfb.txt") == "s_gfb\n" and _gate_files_absent("v3.3") == [],
+                round_g[-700:] + cg[-500:] + repr(eg) + repr((_origin("out/g.txt"), _origin("out/h.txt")))
+                + repr([(g["head"][:7]) for g in g_gates]),
+            )
+
+            # ------------------------------------------------------------ H. the same in the main gate of a later turn
+            # A rebuild deferred to the next writing turn (no in-turn rounds): that turn's Reviewer
+            # falls back too, and its main test gate must treat the rebuilt ignored files the same way.
+            gate_ign.write_text(json.dumps({"append": "keep/g.txt", "delete": "keep/h.txt"}), encoding="utf-8")
+            tip_h = _base_push({".gitignore": "logs/\nout/\nkeep/\n", **_two(9, "base-two-9")}, "base: ignore keep/ and f9")
+            msg_h = "SWAP=f9.txt:two:chat-two IGN=keep/g IGN=keep/h FEATURE=s_gmain"
+            cfg.refork_rounds = 0
+            try:
+                _rh, ch, eh = _turn(orch, "fb-tree", "s-gmain", msg_h)
+            finally:
+                cfg.refork_rounds = 2
+            gates5 = len(_lines(gate_log))
+            rh2, ch2, eh2 = _turn(orch, "fb-tree", "s-gmain", "FEATURE=s_gmain2", history=[msg_h])
+            h_gates = _lines(gate_log)[gates5:]
+            check(
+                "H. the main test gate of the turn that finishes a deferred rebuild, after its Reviewer fell "
+                "back to another provider, also keeps the test run out of the chat's files under a newly "
+                "ignored path: both land as the chat wrote them",
+                "⚠ Conflict with v3.3" in ch and len(_reqs("s-gmain")) == 2 and "↻ Rebuilt hermes/s-gmain" in ch2
+                and "falling back to claude / opus" in rh2 and len(h_gates) == 1 and h_gates[0]["head"] == tip_h
+                and "✓ Landed on v3.3" in ch2 and _origin("f9.txt") == _both(9)
+                and _origin("keep/g.txt") == "ign g\n" and _origin("keep/h.txt") == "ign h\n"
+                and _origin("s_gmain2.txt") == "s_gmain2\n" and _gate_files_absent("v3.3") == [],
+                ch[-300:] + rh2[-700:] + ch2[-500:] + repr(eh2) + repr((_origin("keep/g.txt"), _origin("keep/h.txt")))
+                + repr([g["head"][:7] for g in h_gates]) + repr(len(_reqs("s-gmain"))),
+            )
         finally:
             cfg.test_commands = []
             gate_clean.unlink(missing_ok=True)
             gate_fail_on.unlink(missing_ok=True)
+            gate_ign.unlink(missing_ok=True)
     finally:
         lander.close()
 

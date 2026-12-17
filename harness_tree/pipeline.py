@@ -4994,6 +4994,10 @@ class HarnessOrchestrator:
                         verdict, _line = landing.parse_review_verdict(stage_output)
                         rounds_left = max(0, int(self.cfg.test_fix_rounds or 0))
                         while verdict == "PASS":
+                            if own and turn is not None:
+                                # Rebuilt files the base ignores, unstaged by a stage retry's
+                                # restore: into the snapshot, so the restore undoes test writes there.
+                                self._refork_restage(turn)
                             test_snap = self._snapshot(cwd) if own else ""
                             waived: list[dict[str, Any]] = []
                             failures = yield from self._run_test_commands(
@@ -5990,6 +5994,11 @@ class HarnessOrchestrator:
             self._note_stage_for_landing(turn, review_stage, branch_texts=[output])
             verdict, _line = landing.parse_review_verdict(output)
             if verdict == "PASS" and self.cfg.test_commands:
+                if own:
+                    # A stage retry's restore unstaged the rebuilt files the base ignores: staged
+                    # again, the snapshot holds them, so what the tests write or delete there is
+                    # undone too (the commit step would add their test-run state otherwise).
+                    self._refork_restage(turn)
                 test_snap = self._snapshot(cwd) if own else ""
                 waived: list[dict[str, Any]] = []
                 failures = yield from self._run_test_commands(

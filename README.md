@@ -402,7 +402,10 @@ One stage failing never takes the whole tree down with it.
   shown in the answer and told to the chat's next Reviewer (the gate runs after the Reviewer's
   PASS, so the Reviewer of that turn has already answered). A command that stops at its first
   failure (`pytest -x`, `a && b`) hides whatever comes after the base's own failure, so prefer
-  commands that report every failure.
+  commands that report every failure. Whatever a test run writes or deletes in the chat's worktree
+  (coverage output, generated files, updated snapshots) is undone right after it, in a rebuild
+  round's gate too, and so is a test run's change to a rebuilt file under a path the newest base
+  ignores: what is committed is what the Reviewer passed, never the test run's leftovers.
 - **Usage.** `usage.prompt_tokens` is the size of the conversation Hermes sent (what Hermes's own
   compression can act on), not the CLIs' cumulative token use; those totals are in
   `usage.harness_usage`. `/v1/models` advertises `context_length`.
