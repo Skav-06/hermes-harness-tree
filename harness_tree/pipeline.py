@@ -6020,9 +6020,12 @@ class HarnessOrchestrator:
                 "exec_ran": bool(turn.exec_ran),
             }
 
+        started: list[bool] = []  # a stage of this round has a RUNNING record
+
         def _running(stage_idx: int, name: str, snap: str) -> None:
             # `continue` after a restart resumes the pipeline at this stage, with the rebuilt
             # edits still to commit and no Reviewer verdict carried over.
+            started.append(True)
             self._note_land_progress(
                 turn,
                 status=TURN_RUNNING,
@@ -6187,7 +6190,7 @@ class HarnessOrchestrator:
             if not to_commit:
                 # No commit follows: what the round's write guards found must outlive this turn.
                 self._keep_round_blockers(turn)
-            if not to_commit and (self._shutting_down or procs.shutting_down()):
+            if not to_commit and started and (self._shutting_down or procs.shutting_down()):
                 # A graceful restart (deploy) cut the round: resumable like the main pipeline's
                 # stages, so the client's retry or `continue` resumes it at this stage.
                 self._note_land_progress(
