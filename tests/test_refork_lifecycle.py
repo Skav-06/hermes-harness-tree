@@ -8,6 +8,10 @@ resolve only for exactly one single-branch review stage), 'rebuilt_empty', ignor
 rebuilt tree holds, the 'already on base' turn record, hook placement (the attach-time rebuild
 only before writing stages, never for gate answers, read-only turns or a resumed REVIEWED
 commit) and the routing / notes of a pending rebuild (`continue`, `status`, retries, gate).
+Round 3: a round's write-guard blockers outlive it (failure and hard kill), a graceful restart
+during a round is resumable, Stop during a round's Executor or Reviewer undoes its edits, a hard
+kill in an 'already on base' rebuild, ignored rebuilt files land only as a Reviewer saw them, and
+a late superseded 'landed' answer clears the rebuild state.
 
 Real git everywhere (bare origin, the harness's shared clone, chat worktrees), fake CLIs and a
 fake host lander that answers per the lander -> harness contract (reason / base_sha /
