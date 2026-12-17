@@ -520,6 +520,11 @@ def _empty_dir(top: int, deadline: float) -> None:
     serial = 0
     while time.monotonic() < deadline:
         try:
+            # Rewind ``top`` first: btrfs lists through an open directory only the entries that
+            # existed when its position was last reset (`os.listdir` resets it after reading,
+            # before this round's moves), so the entries moved up would never be seen and the
+            # loop would stop with them left behind.
+            os.lseek(top, 0, os.SEEK_SET)
             names = os.listdir(top)
         except OSError:
             return
