@@ -754,24 +754,6 @@ def _load_refork_other(raw: Any) -> list[dict[str, str]]:
     return out
 
 
-def _unchanged_since_tree(worktree: Path, tree: str, path: str) -> bool:
-    """True only when the worktree file ``path`` still holds exactly its blob in ``tree``.
-
-    False when that cannot be told (no tree, the tree or path is gone, the file is missing or
-    unreadable): callers fall back to looking for conflict markers. ``--no-filters``: the bytes
-    on disk are compared, and no clean filter an agent configured ever runs.
-    """
-    if not tree or not path:
-        return False
-    want = landing.run_git(worktree, "rev-parse", "--verify", "--quiet", f"{tree}:{path}")
-    blob = want.stdout.strip() if want.returncode == 0 else ""
-    target = worktree / path
-    if not blob or target.is_symlink() or not target.is_file():
-        return False
-    have = landing.run_git(worktree, "hash-object", "--no-filters", "--", path)
-    return have.returncode == 0 and have.stdout.strip() == blob
-
-
 # Parts of a test command's output that change from one run to the next without meaning
 # anything (clock times, durations, commit ids, addresses, temp names, progress): they are
 # masked before the change's output is compared with the base's. Each entry is (pattern,
@@ -2378,7 +2360,9 @@ class HarnessOrchestrator:
         record = self.sessions.get(turn.session_id)
         if record.get("refork_tip"):
             # Files the rebuild after a land conflict marked stay blockers until each changed
-            # since the rebuild and has no marker run of any length (custom marker sizes too).
+            # since the rebuild and has no conflict marker line of any kind or length left
+            # beyond what its own versions hold (`_refork_open_conflicts`): unlike the staged
+            # scan above, one kind alone counts (a half-resolved conflict, a `|||||||` section).
             still_open = self._refork_open_conflicts(turn, record)
             if still_open:
                 problems.append(
@@ -5211,22 +5195,27 @@ class HarnessOrchestrator:
         """Files a rebuild left conflict markers in that are not resolved yet: (path, why).
 
         A file is resolved once it changed since the rebuild (it no longer holds its blob in the
-        merged tree, ``refork_tree``) and has no conflict marker run left. An untouched file stays
-        open even when its markers are not recognised (a custom ``conflict-marker-size``).
+        merged tree, ``refork_tree``) and has no conflict marker line left that its own versions
+        do not account for (``landing.refork_open_conflicts``): any ``<<<<<<<``, ``|||||||``,
+        ``=======`` or ``>>>>>>>`` line (or longer run) beyond what the base's version of the
+        file has, plus what this chat's own change added. So a half-resolved conflict or a
+        leftover ``|||||||`` section stays open, and a documented conflict example the file
+        legitimately holds never keeps the chat from landing. An untouched file stays open even
+        when its markers are not recognised (a custom ``conflict-marker-size``).
         """
         paths = _load_blockers(record.get("refork_conflicts"))
         if not paths or not turn.worktree_path:
             return []
-        worktree = turn.worktree_path
-        marked = set(landing.marker_files(worktree, paths))
-        tree = record.get("refork_tree", "")
-        out: list[tuple[str, str]] = []
-        for path in paths:
-            if path in marked:
-                out.append((path, "conflict markers left"))
-            elif _unchanged_since_tree(worktree, tree, path):
-                out.append((path, "unchanged since the rebuild"))
-        return out
+        found = landing.refork_open_conflicts(
+            turn.worktree_path,
+            paths,
+            tree=str(record.get("refork_tree") or ""),
+            base=str(record.get("refork_tip") or ""),
+            merge_base=str(record.get("refork_from") or ""),
+            head=str(record.get("refork_backup_sha") or record.get("refork_head") or ""),
+        )
+        words = {"markers": "conflict markers left", "unchanged": "unchanged since the rebuild"}
+        return [(path, words.get(why, why)) for path, why in found]
 
     def _refork_note(self, turn: _ChatTurn | None, mode: str) -> str:
         """What a stage must know about the rebuild of the chat's branch ("" = none).
@@ -5299,10 +5288,20 @@ class HarnessOrchestrator:
                 f"The change snapshot is relative to {origin} {tip[:7]}. Check that this chat's "
                 f"changes are intact AND that nothing {origin} changed was dropped or reverted"
                 + (" by the conflict resolution in " + ", ".join(touched[:20]) if touched else "")
-                + ". FAIL if any conflict marker line is left."
+                + ". FAIL if a conflict marker line the rebuild added is left (also a lone "
+                "`|||||||` or `=======` line, or the lines both sides started from); marker-like lines "
+                f"that {origin}'s version of a file or this chat's own change already has are content."
             )
             if open_text:
                 lines.append(f"Conflicts from the rebuild that are still unresolved: {open_text}.")
+            if not committed and landing.dirty_paths(turn.worktree_path) == []:
+                lines.append(
+                    f"Nothing of this chat's work is left in the worktree: the resolution kept {origin}'s "
+                    "version everywhere"
+                    + (f" (the chat's work is commit {backup_sha})" if backup_sha else "")
+                    + f". PASS only if that is right (everything this chat changed is already in {origin}, "
+                    "or the task asks to drop it); FAIL if it silently loses this chat's work."
+                )
             if other_lines:
                 lines.append("Files git could not merge line by line in the rebuild:")
                 lines.extend(other_lines)
@@ -5315,11 +5314,14 @@ class HarnessOrchestrator:
             lines.append(
                 "Files with conflict markers from the rebuild (both sides changed the same lines): "
                 + open_text
-                + f". In each conflict the `<<<<<<<` line starts {origin}'s version, `|||||||` the "
-                "common base, `=======` this chat's version and `>>>>>>>` ends it (a repository setting "
-                "can make the marker runs longer or shorter than seven characters). Resolve every "
-                f"conflict so that {origin}'s change AND this chat's intent both survive, and remove "
-                "every marker line: the chat cannot land while one is left."
+                + f". In each conflict the `<<<<<<< <SHA>` line starts {origin}'s version, `||||||| <SHA>` "
+                "the lines both sides started from, `=======` this chat's version and `>>>>>>> <SHA>` ends "
+                "it (a repository setting can make the marker runs longer or shorter than seven "
+                f"characters). Resolve every conflict so that {origin}'s change AND this chat's intent both "
+                "survive: remove each of those four marker lines and the started-from lines between "
+                "`|||||||` and `=======`; the chat cannot land while one of them is left. Marker-like "
+                f"lines that {origin}'s version of the file or this chat's own change already has (a "
+                "documented example, a test fixture, a heading underline) are part of the file: keep them."
             )
         if other_lines:
             lines.append("Files git could not merge line by line in the rebuild:")
@@ -5743,10 +5745,12 @@ class HarnessOrchestrator:
         on_branch = landing.current_branch(worktree) == branch
         now = landing.rev_parse(worktree, "HEAD")
         if on_branch and tip and tree and now == tip:
+            # As `_refork_plan` decides it: the base's real tree, never through a replace ref or
+            # a commit-graph file an agent wrote (a false 'already' records 'landed').
             already = (
                 not _load_blockers(record.get("refork_conflicts"))
                 and not [item["path"] for item in _load_refork_other(record.get("refork_other"))]
-                and tree == landing.tree_of(worktree, tip)
+                and tree == landing.object_tree_of(worktree, tip)
             )
             ok, err = self._refork_put_tree(worktree, tip, "" if already else tree)
             if ok:
@@ -5775,9 +5779,13 @@ class HarnessOrchestrator:
     def _refork_empty(self, turn: _ChatTurn) -> Iterator[StreamDelta]:
         """The rebuilt work left nothing to commit: the resolution kept the base everywhere.
 
-        Called where the commit step finds nothing changed. The rebuild state is cleared
-        (no 'uncommitted rebuild' note forever) and the user is told where the chat's earlier
-        work still is.
+        Called where the commit step finds nothing changed. Only a Reviewer PASS on exactly
+        this state (no writes after it) with no landing blocker (`_landing_blockers`, plus an
+        earlier commit's unless a full Executor -> Reviewer pass ran) makes it final
+        ('rebuilt_empty': the rebuild state is cleared and the user is told where the chat's
+        earlier work still is). Otherwise an agent's `git checkout -- .`, `reset --hard` or
+        `stash` would drop the chat's whole unlanded history: the rebuilt files go back into
+        the worktree as the rebuild left them and the rebuild stays pending.
         """
         record = self.sessions.get(turn.session_id)
         if record.get("refork_state") != "applied" or record.get("last_land_status") != "reforked":
@@ -5789,6 +5797,19 @@ class HarnessOrchestrator:
             return
         sha = str(record.get("refork_backup_sha") or record.get("refork_head") or "")
         base = turn.base_branch or record.get("base_branch") or "base"
+        passed = turn.review_line == f"{landing.REVIEW_MARKER} PASS"
+        problems = self._landing_blockers(
+            turn, landing.unmerged_paths(worktree), str(record.get("fork_sha") or "") or turn.fork_sha
+        )
+        if not (turn.exec_ran and passed):
+            problems.extend(
+                f"earlier turn: {b}" if not b.startswith("earlier turn: ") else b
+                for b in _load_blockers(record.get("land_blockers"))
+                if b not in turn.land_blockers
+            )
+        if not passed or problems:
+            yield from self._refork_empty_refused(turn, record, problems)
+            return
         self.sessions.update(
             turn.session_id,
             last_land_status="rebuilt_empty",
@@ -5809,6 +5830,46 @@ class HarnessOrchestrator:
                 f"\n\n⚠ Nothing left to commit after the rebuild on {base} ({tip[:7]}): the conflict "
                 f"resolution kept origin/{base}'s version everywhere, so none of this chat's earlier changes "
                 f"are on {base}. They are kept as commit {sha} (`git show {sha}`).\n"
+            )
+        )
+
+    def _refork_empty_refused(
+        self, turn: _ChatTurn, record: dict[str, Any], problems: list[str]
+    ) -> Iterator[StreamDelta]:
+        """Nothing of the rebuilt work is left, but no Reviewer passed that (or a blocker stands):
+        put the rebuilt files back as the rebuild left them; the rebuild stays pending."""
+        worktree = turn.worktree_path
+        tip = str(record.get("refork_tip") or "")
+        tree = str(record.get("refork_tree") or "")
+        sha = str(record.get("refork_backup_sha") or record.get("refork_head") or "")
+        base = turn.base_branch or record.get("base_branch") or "base"
+        if problems:
+            why = "; ".join(problems)
+        elif turn.review_line:
+            why = f"the Reviewer did not pass it ({turn.review_line})"
+        else:
+            why = "no Reviewer passed it"
+        why = _short(why, 300)
+        ok, err = self._refork_put_tree(worktree, tip, tree) if tree else (False, "no rebuilt tree recorded")
+        if ok:
+            self._log(f"chat={turn.slug} rebuilt work gone without an accepted review ({why}); put back")
+            yield StreamDelta(
+                content=(
+                    f"\n\n⚠ Nothing of the rebuilt work was left to commit after the rebuild on {base} "
+                    f"({tip[:7]}), and that was not accepted: {why}. The rebuilt files, conflicts included, "
+                    f"are back in the worktree as the rebuild left them (the chat's old head is commit {sha}); "
+                    "your next message resolves them again.\n"
+                )
+            )
+            return
+        # The next attach puts them back (crash recovery rolls an "applying" rebuild forward).
+        self.sessions.update(turn.session_id, refork_state="applying")
+        self._log(f"chat={turn.slug} could not put the rebuilt files back: {err}")
+        yield StreamDelta(
+            content=(
+                f"\n\n⚠ Nothing of the rebuilt work was left to commit after the rebuild on {base} "
+                f"({tip[:7]}), and that was not accepted: {why}. Putting the rebuilt files back failed "
+                f"({_short(err, 200)}); the next message tries again. The chat's work is commit {sha}.\n"
             )
         )
 
@@ -5932,10 +5993,8 @@ class HarnessOrchestrator:
                     return False
                 self._note_stage_for_landing(turn, exec_stage, branch_texts=[str(res.get("output") or "")])
                 exec_summary = str(res.get("output") or "").strip() or exec_summary
-                dirty = landing.dirty_paths(cwd)
-                pending = self.sessions.get(turn.session_id)
-                if dirty == [] and landing.rev_parse(cwd, "HEAD") == pending.get("refork_tip"):
-                    return True  # nothing left to review: the commit step records 'rebuilt_empty'
+                # Even when the resolution left nothing, the Reviewer judges that: only its PASS
+                # lets the commit step record 'rebuilt_empty' (`_refork_empty`).
 
             self._refork_restage(turn)
             review_base = self._review_base(turn)
