@@ -433,6 +433,24 @@ check(
 # One diff3 conflict as git writes it in a rebuild: labels are the merge's commit SHAs.
 T1, F1, H1 = "1" * 40, "2" * 40, "3" * 40
 SHAS = (T1, F1, H1)
+label_cases = {
+    "full SHA": L(f"a\n<<<<<<< {T1}\n".encode(), b"", shas=SHAS) == [f"<<<<<<< {T1}".encode()],
+    "SHA:path (rename)": L(f">>>>>>> {H1}:docs/a.md\n".encode(), b"", shas=SHAS) == [f">>>>>>> {H1}:docs/a.md".encode()],
+    "a shortened SHA": L(f"||||||| {F1[:7]}\n".encode(), b"", shas=SHAS) == [f"||||||| {F1[:7]}".encode()],
+    "HEAD / a branch name": L(b"<<<<<<< HEAD\nx\n>>>>>>> topic\n", b"", shas=SHAS) == [],
+    "no label": L(b"<<<<<<<\n>>>>>>>\n", b"", shas=SHAS) == [],
+    "6 characters of a SHA": L(f"<<<<<<< {T1[:6]}\n".encode(), b"", shas=SHAS) == [],
+    "another commit": L(f"<<<<<<< {'4' * 40}\n".encode(), b"", shas=SHAS) == [],
+    "a rebuild label the base's version holds": L(
+        f"<<<<<<< {T1}\n".encode(), f"<<<<<<< {T1}\n".encode(), shas=SHAS
+    ) == [],
+}
+check(
+    "leftover_markers: with the rebuild's commits given, only `<<<<<<<`/`|||||||`/`>>>>>>>` lines labelled "
+    "with one of them count (full, shortened to 7+, or before `:path`); a documented example's never",
+    all(label_cases.values()),
+    repr([k for k, v in label_cases.items() if not v]),
+)
 GIT = f"x\n<<<<<<< {T1}\na\n||||||| {F1}\no\n=======\nb\n>>>>>>> {H1}\ny\n".encode()
 sep_cases = {
     "both versions kept": L(b"x\na\n=======\nb\ny\n", b"", merged=GIT, shas=SHAS) == [b"======="],
@@ -443,7 +461,8 @@ sep_cases = {
     "at the start of the file": L(b"=======\nb\ny\n", b"", merged=GIT[2:], shas=SHAS) == [b"======="],
     "at the end of the file": L(b"x\na\n=======\n", b"", merged=GIT[:-2], shas=SHAS) == [b"======="],
     "resolved": L(b"x\na\nb\ny\n", b"", merged=GIT, shas=SHAS) == [],
-    "no merged file": L(b"x\na\n=======\nb\ny\n", b"") == [],
+    "merged file unreadable: any beyond the versions' own": L(b"x\na\n=======\nb\ny\n", b"") == [b"======="],
+    "merged file unreadable, the base's own underline": L(b"Title\n=======\n", b"Title\n=======\n") == [],
     "other labels": L(b"x\na\n=======\nb\ny\n", b"", merged=GIT, shas=("4" * 40,)) == [],
     "a new heading underline": L(b"Title\n=======\nx\na\nb\ny\n", b"", merged=GIT, shas=SHAS) == [],
     "a blank line after it is not the end of the file": L(
@@ -456,10 +475,29 @@ sep_cases = {
         b"Title\n=======\nx\na\n=======\nb\ny\n", b"Title\n=======\n", merged=b"Title\n=======\n" + GIT,
         shas=SHAS,
     ) == [b"======="],
+    # The base deleted a section with a 7-character underline: the file has fewer `=======` lines than
+    # the chat's version, yet git's separator left between both versions still counts.
+    "git's separator, the base deleted another underline": L(
+        b"x\na\n=======\nb\ny\n", b"x\na\ny\n", b"S\n=======\nx\no\ny\n", b"S\n=======\nx\nb\ny\n",
+        merged=GIT, shas=SHAS,
+    ) == [b"======="],
 }
+# The chat's side holds its own heading underline inside the conflict.
+PSEUDO = f"x\n<<<<<<< {T1}\na\n||||||| {F1}\n=======\nT\n=======\nb\n>>>>>>> {H1}\ny\n".encode()
+sep_cases.update({
+    "a side's own underline kept, a heading added elsewhere": L(
+        b"x\na\nT\n=======\nb\ny\nN\n=======\n", b"x\na\ny\n", b"x\ny\n", b"x\nT\n=======\nb\ny\n",
+        merged=PSEUDO, shas=SHAS,
+    ) == [],
+    "a side's own underline kept, git's separator left too": L(
+        b"x\na\n=======\nT\n=======\nb\ny\n", b"x\na\ny\n", b"x\ny\n", b"x\nT\n=======\nb\ny\n",
+        merged=PSEUDO, shas=SHAS,
+    ) == [b"======="],
+})
 check(
-    "leftover_markers: a bare `=======` counts only where a conflict in the merged file put it (between the two "
-    "versions, a side dropped, at the file's edges, CRLF) and beyond the file's own; a heading underline never",
+    "leftover_markers: a bare `=======` counts only between the neighbours a conflict in the merged file gave it "
+    "(both versions kept, a side dropped, the file's edges, CRLF) more often than the file's versions have it "
+    "there; a heading underline, a side's own underline kept, never; the merged file unreadable: fail closed",
     all(sep_cases.values()),
     repr([k for k, v in sep_cases.items() if not v]),
 )
@@ -477,6 +515,9 @@ check(
 )
 
 EXAMPLE = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"
+SLACK_FROM = "Guide\n\nInstall\n=======\n\nRun make.\n\nUsage\n-----\n\nCall it once.\n"
+EX2_FROM = "# Conflicts\n\nExample:\n\n<<<<<<< HEAD\nold ours\n=======\nold theirs\n>>>>>>> topic\n\nEnd.\n"
+REBUILT = ("app.py", "doc.md", "ex.md", "ex2.md", "guide.rst", "own.rst", "sec.rst", "slack.rst")
 with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     td_p = Path(td)
     repo = td_p / "repo"
@@ -498,6 +539,9 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "kept.md": "k1\n" + EXAMPLE,
         "sec.rst": "Top\n\nOld part\n=======\n\nold text\n",
         "ex.md": "Intro\n" + EXAMPLE + "after\n",
+        "slack.rst": SLACK_FROM,
+        "own.rst": "Guide\n\nIntro text.\n",
+        "ex2.md": EX2_FROM,
     })
     _g(repo, "commit", "--quiet", "-m", "fork")
     fork = _out(repo, "rev-parse", "HEAD")
@@ -510,6 +554,9 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "kept.md": None,
         "sec.rst": "Top\n\nOld part\n=======\n\nchat text\n",
         "ex.md": "Intro\n" + EXAMPLE.replace("ours", "mine") + "after\n",
+        "slack.rst": SLACK_FROM.replace("Call it once.", "Call it twice."),
+        "own.rst": "Guide\n\nIntro text.\n\nTesting\n=======\n\nRun make check.\n",
+        "ex2.md": EX2_FROM.replace("old ours\n=======\nold theirs", "mine\n||||||| base\noriginal\n=======\nyours"),
     })
     _g(repo, "commit", "--quiet", "-m", "chat")
     head = _out(repo, "rev-parse", "HEAD")
@@ -522,6 +569,9 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "kept.md": "k1 base\n" + EXAMPLE,
         "sec.rst": "Top\n",
         "ex.md": "Intro\nafter\n",
+        "slack.rst": "Guide\n\nUsage\n-----\n\nCall it once per run.\n",
+        "own.rst": "Guide\n\nIntro text.\n\nRun make to build.\n",
+        "ex2.md": EX2_FROM.replace("old ours\n=======\nold theirs", "ours\n=======\ntheirs"),
     })
     _g(repo, "commit", "--quiet", "-m", "base")
     tip = _out(repo, "rev-parse", "HEAD")
@@ -530,8 +580,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     check(
         "classify_conflicts: a deleted-on-one-side file whose kept version holds a conflict example is still "
         "base_deleted / chat_deleted, never a text conflict; real text conflicts are text",
-        not err and not cerr and sorted(text_paths) == ["app.py", "doc.md", "ex.md", "guide.rst", "sec.rst"]
-        and not unknown
+        not err and not cerr and sorted(text_paths) == list(REBUILT) and not unknown
         and sorted(other, key=lambda i: i["path"]) == [
             {"path": "gone.md", "kind": "base_deleted"}, {"path": "kept.md", "kind": "chat_deleted"},
         ],
@@ -540,9 +589,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     wt = td_p / "wt"
     _g(repo, "worktree", "add", "--quiet", "-b", "hermes/rfm", str(wt), tip)
     landing.restore_worktree_state(wt, tree)
-    merged = {
-        rel: (wt / rel).read_text(encoding="utf-8") for rel in ("app.py", "doc.md", "guide.rst", "sec.rst", "ex.md")
-    }
+    merged = {rel: (wt / rel).read_text(encoding="utf-8") for rel in REBUILT}
     cfg = HarnessConfig(
         readonly_sandbox="off", workspace_dir=repo, state_dir=td_p / "state", worktree_isolation=True,
         land_mode="auto", pipelines={"x": [StageConfig(name="Executor", provider="agy", model="m", mode="exec")]},
@@ -572,7 +619,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
 
     check(
         "every rebuilt text conflict starts open (git's diff3 markers are labelled with commit SHAs)",
-        _open() == {path: "conflict markers left" for path in ("app.py", "doc.md", "guide.rst", "sec.rst", "ex.md")}
+        _open() == {path: "conflict markers left" for path in REBUILT}
         and f"<<<<<<< {tip}" in merged["app.py"] and f"||||||| {fork}" in merged["app.py"],
         repr(_open()) + merged["app.py"],
     )
@@ -598,6 +645,22 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     _put("ex.md", "Intro\nafter\n")
     _put("sec.rst", "Top\n")
     check("keeping the base's deletion resolves them too", not {"sec.rst", "ex.md"} & set(_open()), repr(_open()))
+    # Review round 4: the base deleted an underlined section and a conflict elsewhere is half resolved;
+    # the chat's own underline inside a conflict kept as it was, with a heading added; both sides'
+    # rewritten documented examples kept.
+    _put("slack.rst", "Guide\n\nUsage\n-----\n\nCall it once per run.\n=======\nCall it twice.\n")
+    _put("own.rst", "Guide\n\nIntro text.\n\nRun make to build.\n\nTesting\n=======\n\nRun make check.\n\nNotes\n=======\n\nSee above.\n")
+    _put("ex2.md", EX2_FROM.replace("old ours\n=======\nold theirs", "ours\n=======\ntheirs")
+         + "\nWith diff3:\n\n<<<<<<< HEAD\nmine\n||||||| base\noriginal\n=======\nyours\n>>>>>>> topic\n")
+    opened = _open()
+    check(
+        "git's `=======` left between both versions stays open though the base deleted another underline; a "
+        "side's own underline kept with a heading added, and both sides' rewritten examples kept, are resolved",
+        opened.get("slack.rst") == "conflict markers left" and "own.rst" not in opened and "ex2.md" not in opened,
+        repr(opened),
+    )
+    _put("slack.rst", "Guide\n\nUsage\n-----\n\nCall it once per run, or twice.\n")
+    check("resolved: nothing left open there", "slack.rst" not in _open(), repr(_open()))
     _put("guide.rst", "Title\n=======\n\ntext base\n=======\ntext chat\n\nNew part\n=========\n\nmore\n")
     check(
         "git's `=======` left between the two versions still counts in a file whose title underline matches it",
@@ -691,6 +754,42 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         f"(the chat's work is commit {head})" in empty_review and "FAIL if it silently loses this chat's work" in empty_review
         and "Nothing of this chat's work" not in orch._refork_note(turn, "exec"),
         empty_review,
+    )
+
+
+with tempfile.TemporaryDirectory(prefix="rfn_prune_") as td:
+    repo = Path(td) / "repo"
+    _g(Path(td), "init", "--quiet", "-b", "v3.3", str(repo))
+    (repo / "f.txt").write_text("a\nb\nc\n", encoding="utf-8")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "--quiet", "-m", "fork")
+    p_fork = _out(repo, "rev-parse", "HEAD")
+    _g(repo, "switch", "--quiet", "-c", "chat")
+    (repo / "f.txt").write_text("a\nb chat\nc\n", encoding="utf-8")
+    _g(repo, "commit", "--quiet", "-am", "chat")
+    p_head = _out(repo, "rev-parse", "HEAD")
+    _g(repo, "switch", "--quiet", "v3.3")
+    (repo / "f.txt").write_text("a\nb base\nc\n", encoding="utf-8")
+    _g(repo, "commit", "--quiet", "-am", "base")
+    p_tip = _out(repo, "rev-parse", "HEAD")
+    p_tree, p_conf, p_err = landing.refork_tree(repo, p_tip, p_head, p_fork)
+    half = "a\nb base\n=======\nb chat\nc\n"
+    (repo / "f.txt").write_text(half, encoding="utf-8")
+
+    def _p_open() -> list[tuple[str, str]]:
+        return landing.refork_open_conflicts(
+            repo, ["f.txt"], tree=p_tree, base=p_tip, merge_base=p_fork, head=p_head
+        )
+
+    before_gc = _p_open()
+    _g(repo, "commit", "--quiet", "-am", "the agent commits its resolution")
+    _g(repo, "gc", "--quiet", "--prune=now")
+    pruned = _g(repo, "cat-file", "-e", p_tree).returncode != 0
+    check(
+        "the merged tree pruned (the agent committed, git gc ran): git's `=======` left still counts (fail closed)",
+        not p_err and p_conf == ["f.txt"] and before_gc == [("f.txt", "markers")] and pruned
+        and _p_open() == [("f.txt", "markers")],
+        f"{p_err!r} {p_conf!r} {before_gc!r} pruned={pruned} {_p_open()!r}",
     )
 
 
@@ -809,7 +908,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
         "    Path('s.md').write_text('x\\nbase\\nchat\\n', encoding='utf-8')\n"
         "if 'HALFDOC' in req:\n"
         "    p = Path('doc.md')\n"
-        "    p.write_text(''.join(l for l in p.read_text(encoding='utf-8').splitlines(True) if l != '>>>>>>> chat\\n'), encoding='utf-8')\n"
+        "    p.write_text(''.join(l for l in p.read_text(encoding='utf-8').splitlines(True) if not l.startswith('>>>>>>> ') or l == '>>>>>>> feature\\n'), encoding='utf-8')\n"
         "if 'FIXDOC' in req:\n"
         f"    Path('doc.md').write_text({DOC_FIXED!r}, encoding='utf-8')\n"
         "target = Path(branch.lower()) / (feature + '.txt') if branch else Path('single_' + feature + '.txt')\n"
@@ -892,6 +991,12 @@ with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
         tip = _out(main_repo, "rev-parse", "origin/v3.3")
         _g(wt, "reset", "--quiet", "--hard", tip)
         for rel, text in files.items():
+            # Git labels a rebuild's markers with the merge's commit SHAs.
+            text = (
+                text.replace("<<<<<<< origin\n", f"<<<<<<< {tip}\n")
+                .replace("||||||| fork\n", f"||||||| {rec.get('fork_sha', '')}\n")
+                .replace(">>>>>>> chat\n", f">>>>>>> {old_head}\n")
+            )
             (wt / rel).parent.mkdir(parents=True, exist_ok=True)
             (wt / rel).write_text(text, encoding="utf-8")
         _g(wt, "add", "-A")

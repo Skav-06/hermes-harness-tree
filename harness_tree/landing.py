@@ -871,23 +871,59 @@ def _text_lines(data: bytes) -> list[bytes]:
     return [line[:-1] if line.endswith(b"\r") else line for line in lines]
 
 
+def _allowance(
+    on_base: collections.Counter[Any], on_from: collections.Counter[Any] | None, on_head: collections.Counter[Any] | None
+) -> collections.Counter[Any]:
+    """How often each thing counted in a file's versions may stay in its resolved file: as often
+    as the base's version or the chat's version has it, or as both sides' changes together give
+    it (``base + head - from``: each side added its own copy). The chat's version unknown
+    (None): the base's count only; ``from`` unknown: the two sides' own counts only."""
+    if on_head is None:
+        return on_base
+    allowed: collections.Counter[Any] = collections.Counter()
+    for key in set(on_base) | set(on_head):
+        both = on_base[key] + on_head[key] - on_from[key] if on_from is not None else 0
+        allowed[key] = max(on_base[key], on_head[key], both)
+    return allowed
+
+
 def _marker_allowance(
     base: bytes | None, merge_base: bytes | None, head: bytes | None
 ) -> collections.Counter[bytes]:
-    """How often each marker-like line may stay in a resolved file: as often as the base's
-    version or the chat's version has it, or as both sides' changes together give it
-    (``base + head - from``: each side added its own copy). A side that is None is unknown and
-    allows nothing; without ``merge_base`` only the two sides' own counts are used."""
-    on_base = marker_lines(base or b"")
-    if head is None:
-        return on_base
-    on_head = marker_lines(head)
-    on_from = marker_lines(merge_base) if merge_base is not None else None
-    allowed: collections.Counter[bytes] = collections.Counter()
-    for line in set(on_base) | set(on_head):
-        both = on_base[line] + on_head[line] - on_from[line] if on_from is not None else 0
-        allowed[line] = max(on_base[line], on_head[line], both)
-    return allowed
+    """``_allowance`` of each marker-like line; a version that is None is unknown (the base's
+    allows nothing)."""
+    return _allowance(
+        marker_lines(base or b""),
+        marker_lines(merge_base) if merge_base is not None else None,
+        marker_lines(head) if head is not None else None,
+    )
+
+
+def _separator_pairs(data: bytes | None, separator: bytes) -> collections.Counter[tuple[bytes | None, bytes | None]]:
+    """For each ``separator`` line of a text: the lines right before and after it
+    (``_FILE_EDGE`` at the file's edges), counted; nothing for binary data."""
+    found: collections.Counter[tuple[bytes | None, bytes | None]] = collections.Counter()
+    if not data or b"\0" in data[:8192]:
+        return found
+    lines = _text_lines(data)
+    last = len(lines) - 1
+    for k, line in enumerate(lines):
+        if line == separator:
+            found[(lines[k - 1] if k > 0 else _FILE_EDGE, lines[k + 1] if k < last else _FILE_EDGE)] += 1
+    return found
+
+
+def _rebuild_label(line: bytes, labels: tuple[bytes, ...]) -> bool:
+    """Whether a ``<``/``|``/``>`` marker line is labelled with one of the rebuild's commits:
+    its full SHA or a prefix of 7 or more characters (an agent rewriting the file may shorten
+    it), alone or before ``:<path>`` (renames). With no ``labels`` every line is."""
+    if not labels:
+        return True
+    parts = line.split(None, 1)
+    name = parts[1].strip().split(b":", 1)[0] if len(parts) > 1 else b""
+    return len(name) >= 7 and re.fullmatch(rb"[0-9a-f]+", name) is not None and any(
+        sha.startswith(name) for sha in labels
+    )
 
 
 def _git_hunks(
@@ -959,39 +995,56 @@ def leftover_markers(
 ) -> list[bytes]:
     """The conflict marker lines git wrote that a conflicted file's ``current`` text still has.
 
-    A ``<<<<<<<`` / ``|||||||`` / ``>>>>>>>`` line (or a longer run) counts once for every
-    time ``current`` has it beyond what the file's own versions account for
-    (``_marker_allowance``: the base's version, the chat's ``head`` version, or both sides'
-    additions over ``merge_base`` together). Git labels these lines with the commit SHAs of the
-    merge, which no version of the file holds, so one of them alone keeps a conflict open (a
+    A ``<<<<<<<`` / ``|||||||`` / ``>>>>>>>`` line (or a longer run) counts when it is labelled
+    with one of the rebuild's commits (``shas``, ``_rebuild_label``; with none given, any label)
+    and ``current`` has it more often than the file's own versions account for
+    (``_allowance``: the base's version, the chat's ``head`` version, or both sides' additions
+    over ``merge_base`` together). So one of git's lines alone keeps a conflict open (a
     half-resolved conflict, a leftover started-from section), while a documented conflict
-    example that a version of the file holds never does.
+    example (labelled ``HEAD``, a branch name...) never does.
 
-    A bare ``=======`` line is also a heading underline, so it counts only when it is git's
-    separator: it sits exactly where one of the conflicts in the ``merged`` file put it (between
-    the same neighbouring lines, ``_git_hunks``) and the file has more such lines than its
-    versions account for. Without ``merged`` no ``=======`` line counts.
+    A bare ``=======`` line is also a heading underline, so it counts only as git's separator:
+    between the same neighbouring lines where one of the conflicts in the ``merged`` file put it
+    (``_git_hunks``), with ``current`` holding that line between those neighbours more often
+    than the file's versions do (a side's own underline kept as it was never counts). When the
+    merged file cannot be read (None, e.g. pruned), every ``=======`` line beyond the versions'
+    own counts.
     """
     have = marker_lines(current)
     if not have:
         return []
+    labels = tuple(sha.encode() for sha in shas if sha)
     allowed = _marker_allowance(base, merge_base, head)
-    left = {line for line, count in have.items() if not _SEPARATOR_RE.fullmatch(line) and count > allowed[line]}
-    hunks = _git_hunks(merged, shas)
-    if hunks:
-        lines = _text_lines(current)
-        last = len(lines) - 1
-        for separator, before, after in hunks:
-            if separator in left or have[separator] <= allowed[separator]:
-                continue
-            for k, line in enumerate(lines):
-                if (
-                    line == separator
-                    and (lines[k - 1] if k > 0 else _FILE_EDGE) in before
-                    and (lines[k + 1] if k < last else _FILE_EDGE) in after
-                ):
-                    left.add(separator)
-                    break
+    separators = {line for line in have if _SEPARATOR_RE.fullmatch(line)}
+    left = {
+        line
+        for line, count in have.items()
+        if line not in separators and _rebuild_label(line, labels) and count > allowed[line]
+    }
+    if not separators:
+        return sorted(left)
+    if merged is None:
+        left |= {line for line in separators if have[line] > allowed[line]}
+        return sorted(left)
+    pairs: dict[bytes, tuple[collections.Counter[Any], collections.Counter[Any]]] = {}
+    for separator, before, after in _git_hunks(merged, shas):
+        if separator in left or separator not in separators:
+            continue
+        if separator not in pairs:
+            pairs[separator] = (
+                _separator_pairs(current, separator),
+                _allowance(
+                    _separator_pairs(base, separator),
+                    _separator_pairs(merge_base, separator) if merge_base is not None else None,
+                    _separator_pairs(head, separator) if head is not None else None,
+                ),
+            )
+        have_pairs, allowed_pairs = pairs[separator]
+        if any(
+            prev in before and nxt in after and count > allowed_pairs[(prev, nxt)]
+            for (prev, nxt), count in have_pairs.items()
+        ):
+            left.add(separator)
     return sorted(left)
 
 
@@ -1002,10 +1055,11 @@ def refork_open_conflicts(
 
     ``why`` is ``"markers"`` when the worktree file still has a marker line git wrote in the
     rebuild (``leftover_markers`` against ``base``, ``merge_base`` and ``head``: the lander's
-    base, its ``from`` and the chat's pre-rebuild head; git's lines are labelled with those
-    SHAs, and a bare ``=======`` counts only where a conflict in the merged ``tree`` blob put
-    it), else ``"unchanged"`` when the file still holds exactly its blob in the merged ``tree``
-    (whatever its markers look like).
+    base, its ``from`` and the chat's pre-rebuild head; git labels its lines with those SHAs,
+    and a bare ``=======`` counts only between the neighbours a conflict in the merged ``tree``
+    blob gave it, or beyond the versions' own when that blob cannot be read), else
+    ``"unchanged"`` when the file still holds exactly its blob in the merged ``tree`` (whatever
+    its markers look like).
     A file that is gone (or no longer a regular file) is resolved. The versions are read with
     ``_object_store_git`` (no replace refs an agent wrote) and the file's bytes on disk are
     compared as they are (no clean filter runs). A version that cannot be read allows no marker
