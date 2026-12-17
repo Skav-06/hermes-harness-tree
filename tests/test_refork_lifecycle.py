@@ -10,8 +10,10 @@ only before writing stages, never for gate answers, read-only turns or a resumed
 commit) and the routing / notes of a pending rebuild (`continue`, `status`, retries, gate).
 Round 3: a round's write-guard blockers outlive it (failure and hard kill), a graceful restart
 during a round is resumable, Stop during a round's Executor or Reviewer undoes its edits, a hard
-kill in an 'already on base' rebuild, ignored rebuilt files land only as a Reviewer saw them, and
-a late superseded 'landed' answer clears the rebuild state.
+kill in an 'already on base' rebuild, ignored rebuilt files land only as a Reviewer saw them (its
+own edits included, also after a test gate, a failed test-fix round or a restart before the
+commit), a round cut by a deploy before any stage started is not recorded interrupted, and a late
+superseded 'landed' answer clears the rebuild state.
 
 Real git everywhere (bare origin, the harness's shared clone, chat worktrees), fake CLIs and a
 fake host lander that answers per the lander -> harness contract (reason / base_sha /
