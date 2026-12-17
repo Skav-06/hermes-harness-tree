@@ -286,7 +286,9 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    squash adds nothing to the lander's base, the branch is pointed at it and the chat is recorded as
    landed there. If the conflict answer arrives after the turn stopped waiting, the chat's next turn
    that runs a writing stage rebuilds the branch first. The Planner, Executor and Reviewer (also in
-   parallel branches) are told about the rebuild until a commit made after it has landed.
+   parallel branches) are told about the rebuild until a commit made after it has landed, and until
+   then an Executor stage runs as one Executor (its first branch; no parallel branches or fan-out),
+   so the conflicted files are resolved as one change.
 5b. **Rebuild lifecycle and crash safety.** A rebuild first saves the chat's head (the
    `refs/hermes-prefork/...` ref is only a GC anchor; the session keeps the head's sha, and every
    message names that sha), then marks the session `refork_state: applying`, resets the branch onto
@@ -343,7 +345,8 @@ Executors that run at the same time:
    auto-lands. A cancelled turn saves its packages' patches and merges nothing.
 4. The stream shows `⇉ Fan-out: N parallel executors: a, b, c`, or
    `⇉ Fan-out rejected: <why> → single Executor` when a block was unusable. Without a block the single
-   Executor runs exactly as before.
+   Executor runs exactly as before. While a rebuild after a land conflict has not landed (see 5a
+   above), there is no fan-out.
 
 Temporary branch worktrees live in `<worktree_root>/.branches/` under worktree isolation (otherwise
 `<state_dir>/branch_worktrees/`) and are removed when the branch finishes; leftovers from a crash are

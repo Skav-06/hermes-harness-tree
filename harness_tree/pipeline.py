@@ -2709,7 +2709,9 @@ class HarnessOrchestrator:
         cancel_event: threading.Event | None,
         *,
         rollback_on_retry: bool = False,
+        note: str = "",
     ) -> Iterator[StreamDelta]:
+        """``note``: harness text appended to the prompt (a pending rebuild, see ``_refork_note``)."""
         session_key = _provider_session_key(stage.provider, stage.mode)
         resume_id = self.sessions.get_provider_session(session_id, session_key)
         pinned_slot = self.sessions.get_provider_session(session_id, session_key + "@slot")
@@ -2718,6 +2720,9 @@ class HarnessOrchestrator:
         if not prompt:
             yield StreamDelta(is_error=True, error_text="Empty prompt in request messages.")
             return
+        if note:
+            prompt += note
+            fresh_prompt = fresh_prompt + note if fresh_prompt else fresh_prompt
 
         captured_session_id = ""
         run_meta: dict[str, Any] = {}
@@ -5157,8 +5162,10 @@ class HarnessOrchestrator:
                 pre_head = landing.rev_parse(turn.cwd, "HEAD") if writes and (turn.cwd / ".git").exists() else ""
                 guard_mark = len(turn.land_blockers)
                 had_error = False
+                # A writing model on a rebuilt branch is told about the rebuild like an Executor.
+                note = self._refork_note(turn, "exec") if writes else ""
                 for delta in self._run_single_model(
-                    stage, messages, session_id, turn.cwd, cancel_event, rollback_on_retry=own
+                    stage, messages, session_id, turn.cwd, cancel_event, rollback_on_retry=own, note=note
                 ):
                     had_error = had_error or delta.is_error
                     yield delta
@@ -5711,6 +5718,7 @@ class HarnessOrchestrator:
             land_message=f"everything this chat changed is already in {base} {tip[:12]}; nothing left to land",
             land_intent="",
             **_refork_cleared(),
+            **{name: "" for name in _LAND_CONFLICT_FIELDS},
         )
         turn.fork_sha = tip
         turn.turn_start_sha = tip
@@ -5806,6 +5814,7 @@ class HarnessOrchestrator:
                 f"earlier work is left to land (it is commit {sha})"
             )[:500],
             **_refork_cleared(),
+            **{name: "" for name in _LAND_CONFLICT_FIELDS},
         )
         turn.fork_sha = tip
         self._note_land_progress(turn, land_head="", land_queued=False, rebuilt="", rebuilt_empty=sha)

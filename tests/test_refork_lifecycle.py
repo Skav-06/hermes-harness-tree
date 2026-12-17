@@ -284,7 +284,10 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             "gtree": [gate, planner, executor, reviewer],
             "two-rev": [gate, planner, executor, reviewer, security],
         },
-        single_models={"ro": StageConfig(name="Read only", provider="codex", model="gpt-6.3-astra", effort="low", mode="plan", sandbox="read-only")},
+        single_models={
+            "ro": StageConfig(name="Read only", provider="codex", model="gpt-6.3-astra", effort="low", mode="plan", sandbox="read-only"),
+            "solo": StageConfig(name="Solo", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write"),
+        },
     )
 
     def _new_orch() -> HarnessOrchestrator:
@@ -776,6 +779,22 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             "12b. a retry of that message says everything was already on the base",
             "already ran to the end" in c13b and "already on the base" in c13b and "handed to the lander" not in c13b,
             c13b[-400:],
+        )
+
+        # ------------------------------------------------------------ 13. a writing single model gets the note
+        head14, tip14 = _conflicted("c-solo", 15)
+        execs_before = len(_lines(exec_log))
+        r14, c14, e14, _ = _turn(orch, "solo", "c-solo", "FEATURE=c_solo_b", history=["SWAP=f15.txt:two:chat-two FEATURE=c_solo"])
+        new_execs = _lines(exec_log)[execs_before:]
+        p14 = new_execs[0]["prompt"] if new_execs else ""
+        f14 = _g(_wt("c-solo"), "show", "HEAD:f15.txt").stdout
+        check(
+            "13. a writing single model on a branch left in conflict rebuilds first and is told about the "
+            "rebuild (the conflicted file and the old head's sha), then its commit holds both sides",
+            "↻ Rebuilt hermes/c-solo" in c14 and len(new_execs) == 1 and "Note from the harness" in p14
+            and "f15.txt" in p14 and head14 in p14 and f14 == "one\nbase-two-15\nchat-two\nthree\n"
+            and _g(_wt("c-solo"), "rev-parse", "HEAD^").stdout.strip() == tip14,
+            r14[-300:] + c14[-500:] + repr(e14) + repr(f14) + p14[-600:],
         )
     finally:
         lander.close()
