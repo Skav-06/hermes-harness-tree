@@ -726,6 +726,52 @@ def _refork_cleared(*, keep_last: bool = False) -> dict[str, str]:
     return {name: "" for name in _REFORK_FIELDS if not (keep_last and name == "refork_last")}
 
 
+_REFORK_KINDS = ("base_deleted", "chat_deleted", "binary")
+
+
+def _load_refork_other(raw: Any) -> list[dict[str, str]]:
+    """The session's ``refork_other``: files a rebuild could not merge line by line, each
+    ``{"path", "kind"}`` (kind ``base_deleted``, ``chat_deleted`` or ``binary``; ``""`` when
+    unknown, e.g. a bare path)."""
+    if isinstance(raw, list):
+        items = raw
+    else:
+        try:
+            items = json.loads(str(raw or "") or "[]")
+        except ValueError:
+            return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+            kind = str(item.get("kind") or "").strip()
+        else:
+            path, kind = str(item).strip(), ""
+        if path and path not in seen:
+            seen.add(path)
+            out.append({"path": path, "kind": kind if kind in _REFORK_KINDS else ""})
+    return out
+
+
+def _unchanged_since_tree(worktree: Path, tree: str, path: str) -> bool:
+    """True only when the worktree file ``path`` still holds exactly its blob in ``tree``.
+
+    False when that cannot be told (no tree, the tree or path is gone, the file is missing or
+    unreadable): callers fall back to looking for conflict markers. ``--no-filters``: the bytes
+    on disk are compared, and no clean filter an agent configured ever runs.
+    """
+    if not tree or not path:
+        return False
+    want = landing.run_git(worktree, "rev-parse", "--verify", "--quiet", f"{tree}:{path}")
+    blob = want.stdout.strip() if want.returncode == 0 else ""
+    target = worktree / path
+    if not blob or target.is_symlink() or not target.is_file():
+        return False
+    have = landing.run_git(worktree, "hash-object", "--no-filters", "--", path)
+    return have.returncode == 0 and have.stdout.strip() == blob
+
+
 # Parts of a test command's output that change from one run to the next without meaning
 # anything (clock times, durations, commit ids, addresses, temp names, progress): they are
 # masked before the change's output is compared with the base's. Each entry is (pattern,
@@ -2329,6 +2375,16 @@ class HarnessOrchestrator:
             markers.update(landing.conflict_marker_paths(worktree, since=fork_sha))
         if markers:
             problems.append("conflict markers left in " + ", ".join(sorted(markers)[:8]))
+        record = self.sessions.get(turn.session_id)
+        if record.get("refork_tip"):
+            # Files the rebuild after a land conflict marked stay blockers until each changed
+            # since the rebuild and has no marker run of any length (custom marker sizes too).
+            still_open = self._refork_open_conflicts(turn, record)
+            if still_open:
+                problems.append(
+                    f"conflicts from the rebuild on {turn.base_branch or 'base'} not resolved in "
+                    + ", ".join(f"{path} ({why})" for path, why in still_open[:8])
+                )
         if self.cfg.forbidden_prefixes and fork_sha:
             touched = [
                 path
@@ -2725,18 +2781,22 @@ class HarnessOrchestrator:
         force_qa: bool = False,
         review_base: str = "",
         image_root: Path | None = None,
+        refork_notes: dict[str, str] | None = None,
     ) -> str:
+        """A parallel branch's prompt. ``refork_notes`` (mode -> text, see ``_refork_note``)
+        tells plan, exec and review branches about a rebuild of the chat's branch, as the
+        single-branch stage prompts are told."""
         shown_root = image_root or cwd
         if cand.mode == "gate":
             return _build_gate_prompt(user_prompt, force_qa=force_qa, image_root=shown_root)
         if cand.mode == "plan":
-            return _build_planner_prompt(
+            prompt = _build_planner_prompt(
                 user_prompt,
                 self.cfg.forbidden_prefixes,
             )
-        if cand.mode == "review":
+        elif cand.mode == "review":
             git_snapshot = _git_change_snapshot(cwd, since=review_base)
-            return _build_reviewer_prompt(
+            prompt = _build_reviewer_prompt(
                 user_prompt,
                 plan_path,
                 plan_text,
@@ -2748,13 +2808,17 @@ class HarnessOrchestrator:
                 harness_commits=self._isolation_active(),
                 image_root=shown_root,
             )
-        return _build_executor_prompt(
-            user_prompt,
-            plan_path,
-            plan_text,
-            self.cfg.forbidden_prefixes,
-            harness_commits=self._isolation_active(),
-        )
+        else:
+            prompt = _build_executor_prompt(
+                user_prompt,
+                plan_path,
+                plan_text,
+                self.cfg.forbidden_prefixes,
+                harness_commits=self._isolation_active(),
+            )
+        if refork_notes and cand.mode in ("plan", "exec", "review"):
+            prompt += refork_notes.get(cand.mode, "")
+        return prompt
 
     def _branch_worktree_root(self) -> Path:
         """Where temporary parallel-branch worktrees go: ``<worktree_root>/.branches``.
@@ -2834,6 +2898,7 @@ class HarnessOrchestrator:
         result_box: dict[str, Any],
         branch_preambles: list[str] | None = None,
         review_base: str = "",
+        turn: _ChatTurn | None = None,
     ) -> Iterator[StreamDelta]:
         """Run a stage's branches concurrently and stream tagged live deltas.
 
@@ -2844,9 +2909,15 @@ class HarnessOrchestrator:
         another branch's edits is left as it was (no conflict markers) and reported; the
         branch's full patch is saved under ``.harness_tree/fanout/``. A cancelled branch's
         edits are never merged. ``branch_preambles`` replaces the default per-branch scope
-        line (used by fan-out).
+        line (used by fan-out). With ``turn``, each branch is told about a rebuild of the chat's
+        branch (``_refork_note``), worked out once before the branches start.
         """
         branches = stage.branches
+        refork_notes = (
+            {mode: self._refork_note(turn, mode) for mode in ("plan", "exec", "review")}
+            if turn is not None
+            else {}
+        )
         yield StreamDelta(
             reasoning=(
                 f"\n━━ Stage {stage_num}/{total_stages}: {stage.name} "
@@ -2981,6 +3052,7 @@ class HarnessOrchestrator:
                         last_reverted_paths=last_reverted_paths,
                         review_base=review_base,
                         image_root=cwd,
+                        refork_notes=refork_notes,
                     )
                     if branch_preambles and branch_idx < len(branch_preambles):
                         preamble = branch_preambles[branch_idx]
@@ -4535,7 +4607,7 @@ class HarnessOrchestrator:
 
                 stage_num = idx + 1
                 is_final_stage = idx == total_stages - 1
-                fanout_check = fanout_offer and stage.mode == "exec" and not self._refork_note(turn, "exec")
+                fanout_check = fanout_offer and stage.mode == "exec"
                 fanout_offer = False
 
                 # ---------------------------------------------------------- front-door gate
@@ -4695,7 +4767,24 @@ class HarnessOrchestrator:
 
                 fanout_pkgs: list[fanout.WorkPackage] = []
                 branch_preambles: list[str] | None = None
-                if fanout_check:
+                # While a rebuild of the chat's branch has not landed, its conflicts are resolved
+                # in the worktree as one change: one Executor, never parallel branches or fan-out
+                # (colliding edits of the conflicted files would be left as they were). Decided
+                # here, after any attach-time rebuild for this stage ran.
+                refork_open = stage.mode == "exec" and bool(self._refork_note(turn, "exec"))
+                if refork_open and len(stage.branches) > 1:
+                    single = stage.branches[0]
+                    yield StreamDelta(
+                        reasoning=(
+                            f"\n↻ {stage.name}: one Executor ({single.name}) instead of {len(stage.branches)} "
+                            "parallel branches while the rebuilt branch has not landed\n"
+                        )
+                    )
+                    stage = single
+                    writes = _stage_writes(stage)
+                    pre_head = landing.rev_parse(cwd, "HEAD") if writes and is_git else ""
+                    exc_head = pre_head
+                if fanout_check and not refork_open:
                     fanout_pkgs, fanout_err = fanout.plan_packages(plan_text, cwd, self.cfg.exec_fanout_max)
                     if fanout_pkgs:
                         branch_preambles = [
@@ -4788,6 +4877,7 @@ class HarnessOrchestrator:
                         branch_result,
                         branch_preambles=branch_preambles,
                         review_base=review_base,
+                        turn=turn,
                     )
                     result = {
                         "succeeded": bool(branch_result.get("succeeded")),
@@ -5110,8 +5200,34 @@ class HarnessOrchestrator:
     def _refork_enabled(self) -> bool:
         return int(self.cfg.refork_rounds or 0) > 0 and self._land_mode() == "auto"
 
+    def _refork_open_conflicts(self, turn: _ChatTurn, record: dict[str, str]) -> list[tuple[str, str]]:
+        """Files a rebuild left conflict markers in that are not resolved yet: (path, why).
+
+        A file is resolved once it changed since the rebuild (it no longer holds its blob in the
+        merged tree, ``refork_tree``) and has no conflict marker run left. An untouched file stays
+        open even when its markers are not recognised (a custom ``conflict-marker-size``).
+        """
+        paths = _load_blockers(record.get("refork_conflicts"))
+        if not paths or not turn.worktree_path:
+            return []
+        worktree = turn.worktree_path
+        marked = set(landing.marker_files(worktree, paths))
+        tree = record.get("refork_tree", "")
+        out: list[tuple[str, str]] = []
+        for path in paths:
+            if path in marked:
+                out.append((path, "conflict markers left"))
+            elif _unchanged_since_tree(worktree, tree, path):
+                out.append((path, "unchanged since the rebuild"))
+        return out
+
     def _refork_note(self, turn: _ChatTurn | None, mode: str) -> str:
-        """What a stage must know about a pending rebuild of the chat's branch ("" = none)."""
+        """What a stage must know about the rebuild of the chat's branch ("" = none).
+
+        Shown while ``refork_tip`` is set, i.e. until a commit made after the rebuild has
+        landed. The chat's pre-rebuild head is always named by its commit SHA: the prefork ref
+        is only a GC anchor, and every chat's agents can repoint refs.
+        """
         if turn is None or not turn.in_worktree:
             return ""
         record = self.sessions.get(turn.session_id)
@@ -5119,49 +5235,92 @@ class HarnessOrchestrator:
         if not tip:
             return ""
         base = turn.base_branch or record.get("base_branch") or "base"
-        backup = record.get("refork_backup", "")
+        origin = f"origin/{base}"
+        backup_sha = record.get("refork_backup_sha", "") or record.get("refork_head", "")
+        backup_ref = record.get("refork_backup", "")
         text_paths = _load_blockers(record.get("refork_conflicts"))
-        other = _load_blockers(record.get("refork_other"))
-        open_markers = landing.marker_files(turn.worktree_path, text_paths)
-        pending = record.get("last_land_status") == "reforked"
-        if not open_markers and not pending:
-            return ""
-        lines = [
-            "",
-            "",
-            (
-                f"Note from the harness: this chat's work could not land as it was (origin/{base} moved "
-                f"since the chat started, or the branch mixed in {base} commits). The harness rebuilt it "
-                f"on the newest origin/{base} ({tip[:7]}): HEAD is that commit and the chat's changes are "
-                "uncommitted edits on top of it"
-                + (f"; the old branch head is kept as {backup}." if backup else ".")
-            ),
-        ]
+        other = _load_refork_other(record.get("refork_other"))
+        open_conflicts = self._refork_open_conflicts(turn, record)
+        head_now = landing.rev_parse(turn.worktree_path, "HEAD")
+        committed = bool(head_now) and head_now != tip
+        if backup_sha:
+            old_head = f" The chat's branch head before the rebuild is commit {backup_sha}" + (
+                f" (also kept as {backup_ref})." if backup_ref else "."
+            )
+        else:
+            old_head = ""
+        if committed:
+            header = (
+                f"Note from the harness: this chat's work could not land as it was, so the harness rebuilt "
+                f"it on {origin} ({tip[:7]}) after a land conflict. The rebuilt work is committed on top of "
+                f"that commit but has not landed on {base} yet."
+            )
+        else:
+            header = (
+                f"Note from the harness: this chat's work could not land as it was ({origin} moved since "
+                f"the chat started, or the branch mixed in {base} commits). The harness rebuilt it on the "
+                f"newest {origin} ({tip[:7]}): HEAD is that commit and the chat's changes are uncommitted "
+                "edits on top of it."
+            )
+        lines = ["", "", header + old_head]
+
+        def _other_line(item: dict[str, str]) -> str:
+            path, kind = item["path"], item["kind"]
+            if kind == "base_deleted":
+                return (
+                    f"- `{path}`: {origin} deleted it and this chat had modified it. The rebuild kept this "
+                    f"chat's modified version, which re-adds a file {origin} deleted."
+                )
+            if kind == "chat_deleted":
+                return (
+                    f"- `{path}`: this chat deleted it and {origin} modified it. The rebuild kept {origin}'s "
+                    "version, which undoes this chat's deletion."
+                )
+            shown = f" This chat's version is `git show {backup_sha}:{path}`." if backup_sha else ""
+            if kind == "binary":
+                return (
+                    f"- `{path}`: both sides changed it and git cannot merge it line by line. The rebuild "
+                    f"put {origin}'s version in place.{shown}"
+                )
+            return f"- `{path}`: git could not merge it line by line; check which version is in place.{shown}"
+
+        other_lines = [_other_line(item) for item in other[:20]]
+        open_text = ", ".join(f"{path} ({why})" for path, why in open_conflicts[:20])
         if mode == "review":
-            touched = text_paths + [p for p in other if p not in text_paths]
+            touched = text_paths + [item["path"] for item in other if item["path"] not in text_paths]
             lines.append(
-                f"The change snapshot is relative to origin/{base} {tip[:7]}. Check that this chat's "
-                f"changes are intact AND that nothing origin/{base} changed was dropped or reverted"
+                f"The change snapshot is relative to {origin} {tip[:7]}. Check that this chat's "
+                f"changes are intact AND that nothing {origin} changed was dropped or reverted"
                 + (" by the conflict resolution in " + ", ".join(touched[:20]) if touched else "")
                 + ". FAIL if any conflict marker line is left."
             )
+            if open_text:
+                lines.append(f"Conflicts from the rebuild that are still unresolved: {open_text}.")
+            if other_lines:
+                lines.append("Files git could not merge line by line in the rebuild:")
+                lines.extend(other_lines)
+                lines.append(
+                    f"FAIL if the version now in place drops or reverts {origin}'s change, or silently "
+                    "loses this chat's change, unless the task clearly asks for that."
+                )
             return "\n".join(lines)
-        if open_markers:
+        if open_text:
             lines.append(
-                "Files with conflict markers (both sides changed the same lines): "
-                + ", ".join(open_markers[:20])
-                + f". In each conflict `<<<<<<<` starts origin/{base}'s version, `|||||||` the common "
-                "base, `=======` this chat's version and `>>>>>>>` ends it. Resolve every conflict so "
-                f"that origin/{base}'s change AND this chat's intent both survive, and remove every "
-                "marker line."
+                "Files with conflict markers from the rebuild (both sides changed the same lines): "
+                + open_text
+                + f". In each conflict the `<<<<<<<` line starts {origin}'s version, `|||||||` the "
+                "common base, `=======` this chat's version and `>>>>>>>` ends it (a repository setting "
+                "can make the marker runs longer or shorter than seven characters). Resolve every "
+                f"conflict so that {origin}'s change AND this chat's intent both survive, and remove "
+                "every marker line: the chat cannot land while one is left."
             )
-        if other and pending:
+        if other_lines:
+            lines.append("Files git could not merge line by line in the rebuild:")
+            lines.extend(other_lines)
             lines.append(
-                "Files git could not merge line by line (binary, or deleted on one side): "
-                + ", ".join(other[:20])
-                + f". The origin/{base} version is in place"
-                + (f"; this chat's version is `git show {backup}:<path>`" if backup else "")
-                + ". Decide which is right, or combine them."
+                "Check that the version now in place is the right one."
+                if committed
+                else "Decide for each which version is right (or combine them) and leave exactly that in the worktree."
             )
         lines.append(
             "Keep the rest of the chat's work as it is. Do not commit, merge, rebase, reset or stash: "
