@@ -566,6 +566,20 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             and s3.get("refork_state") == "applying" and len(_reqs("c3")) == 1 and _head("c3") == fork3,
             c3[-600:] + repr(e3),
         )
+        # A reviewed-but-uncommitted turn must not be committed onto that branch either.
+        rec3 = _record("c3")
+        rec3.update(status=TURN_REVIEWED, review_line="HARNESS_REVIEW: PASS", wrote=True, turn_wrote=True,
+                    exec_ran=True, land_head="", land_queued=False, final_text="")
+        orch.turn_states.save("c3", rec3)
+        (_wt("c3") / "rev3.txt").write_text("reviewed\n", encoding="utf-8")
+        r3r, c3r, e3r, _ = _turn(orch, "tree", "c3", "continue", history=["FEATURE=c3c"])
+        check(
+            "3c. resuming a reviewed turn on that branch commits nothing either",
+            "was left mid-rebuild" in (c3r + " ".join(e3r)) and _head("c3") == fork3 and len(_reqs("c3")) == 1
+            and _g(_wt("c3"), "status", "--porcelain").stdout.strip() == "?? rev3.txt",
+            c3r[-500:] + repr(e3r) + repr(_g(_wt("c3"), "log", "--oneline", "-3").stdout),
+        )
+        (_wt("c3") / "rev3.txt").unlink()
         _g(_wt("c3"), "reset", "--quiet", "--hard", head3)  # the user follows the message
         r3b, c3b, e3b, _ = _turn(orch, "tree", "c3", "FEATURE=c3d")
         check(

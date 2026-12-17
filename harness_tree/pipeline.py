@@ -2124,6 +2124,14 @@ class HarnessOrchestrator:
                     fork_sha = merge_base.stdout.strip() if merge_base.returncode == 0 else start_sha
             turn.base_branch = base
             turn.fork_sha = fork_sha
+            lost = str(record.get("refork_backup_sha") or "") if record.get("refork_state") else ""
+            if lost:
+                yield StreamDelta(
+                    content=(
+                        f"\n\n⚠ The chat's worktree was set up again, so its unfinished rebuild is dropped; "
+                        f"the chat's earlier work is commit {lost}.\n"
+                    )
+                )
             self.sessions.update(
                 turn.session_id,
                 worktree=str(turn.worktree_path),

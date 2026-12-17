@@ -269,6 +269,26 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    arrives after the turn stopped waiting, the chat's next turn rebuilds the branch before its stages
    run and tells the Planner, Executor and Reviewer about it. Nothing is rebuilt while the worktree has
    uncommitted changes or another land request of the chat is queued.
+5b. **Rebuild lifecycle and crash safety.** A rebuild first saves the chat's head (the
+   `refs/hermes-prefork/...` ref is only a GC anchor; the session keeps the head's sha, and every
+   message names that sha), then marks the session `refork_state: applying`, resets the branch onto
+   the exact base commit the lander compared against, puts the merged files back and marks it
+   `applied`. A hard kill in between is repaired before anything else at the chat's next turn: HEAD on
+   that base → the rebuild is finished; HEAD still on the old head → it is undone (and redone
+   normally); anything else → nothing runs in the chat's worktree and the user is told the backup sha
+   to reset the branch to. A failed reset or restore is rolled back at once, and a rollback that fails
+   is never taken for success. A conflict left by an earlier turn is rebuilt only when a turn goes on
+   to run writing stages (before its first tree stage, so the Planner already sees the rebuilt
+   branch): never for gate answers, read-only models, gate-only main-chat turns or the commit of a
+   resumed, already reviewed turn. In-turn rebuild rounds run each stage under a `running` turn record
+   (stage name, pre-stage snapshot), so `status` shows them, a restart undoes a half-written
+   resolution and `continue` resumes it at that stage; the record is `done` again afterwards. They run
+   only for pipelines whose review is exactly one single-branch review stage; with any other review
+   shape the rebuilt work waits for the next full-tree turn. While rebuilt work waits uncommitted,
+   `continue` runs the tree on it (the gate never just answers it), and `status`, retries and the gate
+   say so. Rebuilt files that the newest base's ignore rules hide are staged with `git add -f`, so they
+   are reviewed and committed. A resolution that keeps the base's version everywhere ends as
+   `rebuilt_empty` (nothing to land; the message names the chat's old head).
 6. **Cleanup.** When a new chat worktree is created, worktrees of chats idle for more than 14 days
    whose work landed and whose tree is clean are removed together with their local branch. Dirty or
    unlanded worktrees are never deleted. The harness never runs `git worktree prune`.
