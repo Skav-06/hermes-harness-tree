@@ -412,6 +412,27 @@ def _stdin_writer(stream: Any, text: str) -> None:
             pass
 
 
+# agy sends files an agent opens (videos, audio, images) inline with every later request of its
+# conversation, and refuses a request carrying more than 24 MiB of media ("request inline media budget
+# exceeded"). A retry that repeats the same steps fails the same way, so every agy stage gets the rule
+# up front and the retry after that error is told what went wrong.
+_MEDIA_RULE = (
+    "\n\nHarness rule: never open video or audio files, or large images, with your file tools. They are sent "
+    "inline, and one request may carry at most 24 MiB of media for the whole conversation, so opening a few "
+    "clips makes this stage fail. Use ffprobe for facts, and look only at a few small frames you extract with "
+    "ffmpeg (JPEG, at most 512 px wide).\n"
+)
+_MEDIA_RETRY_NOTE = (
+    "\n\nNote from the harness: the previous attempt of this stage failed because its conversation carried "
+    "more than 24 MiB of inline media (it opened video, audio or image files directly). Do not open media files "
+    "with your file tools this time; follow the harness rule above.\n"
+)
+
+
+def _media_budget_error(text: str) -> bool:
+    return "inline media budget exceeded" in (text or "").lower()
+
+
 def _slot_id(slot: AccountSlot | dict[str, Any] | None) -> str:
     if slot is None:
         return ""
@@ -1077,6 +1098,10 @@ def _stage_attempts(
     # while another account is free, used again when nothing else is left.
     soft_failed_ids: set[str] = set(avoid_slot_ids or ())
     active_resume_id = resume_id
+    if stage.provider == "agy" and stage.mode != "gate":
+        prompt = prompt + _MEDIA_RULE
+        if fresh_prompt:
+            fresh_prompt = fresh_prompt + _MEDIA_RULE
     active_prompt = prompt
     resume_retry_done = False
     soft_retries_left = 1
@@ -1404,6 +1429,8 @@ def _stage_attempts(
             if sid:
                 soft_failed_ids.add(sid)
             _go_fresh()
+            if _media_budget_error(reason):
+                active_prompt = active_prompt + _MEDIA_RETRY_NOTE
             other = _pick_slot() if use_pool else None
             target = (
                 f"account '{_slot_id(other)}'"
