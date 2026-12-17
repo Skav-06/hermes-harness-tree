@@ -5486,20 +5486,6 @@ class HarnessOrchestrator:
     # ------------------------------------------------------------ rebuild lifecycle (apply, crash recovery, rounds)
 
     @staticmethod
-    def _refork_other_paths(raw: Any) -> list[str]:
-        """Paths of a session's ``refork_other`` (JSON list of {"path", "kind"})."""
-        try:
-            items = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            return []
-        out: list[str] = []
-        for item in items if isinstance(items, list) else []:
-            path = str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
-            if path and path not in out:
-                out.append(path)
-        return out
-
-    @staticmethod
     def _refork_pending(record: dict[str, Any]) -> str:
         """The base commit a chat's rebuilt, not yet committed work sits on ("" = none).
 
@@ -5688,7 +5674,7 @@ class HarnessOrchestrator:
             turn.review_line = ""
             self._note_land_progress(turn, land_head="", land_queued=False, rebuilt=tip, rebuilt_head=head)
         paths = _load_blockers(record.get("refork_conflicts"))
-        paths += [path for path in self._refork_other_paths(record.get("refork_other")) if path not in paths]
+        paths += [path for path in [item["path"] for item in _load_refork_other(record.get("refork_other"))] if path not in paths]
         what = (
             f"{len(paths)} conflicted file(s): " + ", ".join(paths[:8]) + (" …" if len(paths) > 8 else "")
             if paths
@@ -5759,7 +5745,7 @@ class HarnessOrchestrator:
         if on_branch and tip and tree and now == tip:
             already = (
                 not _load_blockers(record.get("refork_conflicts"))
-                and not self._refork_other_paths(record.get("refork_other"))
+                and not [item["path"] for item in _load_refork_other(record.get("refork_other"))]
                 and tree == landing.tree_of(worktree, tip)
             )
             ok, err = self._refork_put_tree(worktree, tip, "" if already else tree)

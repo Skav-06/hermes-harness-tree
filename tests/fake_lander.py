@@ -33,7 +33,6 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 LANDER_ID = {
     "GIT_AUTHOR_NAME": "Fake Lander",
