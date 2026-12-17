@@ -1545,6 +1545,26 @@ def _extract_user_question(plan_text: str) -> str:
     return plan_text.replace(QUESTION_MARKER, "").strip()
 
 
+# Session fields of a rebuild after a land conflict (see ``_refork_apply``): all cleared when the
+# chat's work lands. ``refork_last`` ("<head>:<base>") stops a second rebuild of the same pair.
+_REFORK_FIELDS = (
+    "refork_state",
+    "refork_head",
+    "refork_tip",
+    "refork_from",
+    "refork_tree",
+    "refork_backup",
+    "refork_backup_sha",
+    "refork_conflicts",
+    "refork_other",
+    "refork_last",
+)
+# Why the lander answered 'conflict' (its result fields reason / base_sha / from_sha / refreshed):
+# kept for the chat's latest 'conflict' answer only.
+_LAND_CONFLICT_FIELDS = ("land_reason", "land_base_sha", "land_from_sha", "land_refreshed")
+_LAND_CONFLICT_REASONS = ("merge", "held", "push")
+
+
 @dataclass
 class _ChatTurn:
     """Per-request state for a chat running under ``worktree_isolation``."""
@@ -1827,11 +1847,27 @@ class HarnessOrchestrator:
         if not superseded:
             fields["last_land_status"] = status
             fields["land_intent"] = ""
+            # Why it conflicted and what the lander compared (a rebuild uses exactly that). An
+            # answer without them (an older lander) or with malformed ones never rebuilds.
+            if status == "conflict":
+                reason = str(result.get("reason") or "").strip()
+                base_sha = str(result.get("base_sha") or "").strip()
+                from_sha = str(result.get("from_sha") or "").strip()
+                fields.update(
+                    land_reason=reason if reason in _LAND_CONFLICT_REASONS else "",
+                    land_base_sha=base_sha if landing.is_full_sha(base_sha) else "",
+                    land_from_sha=from_sha if landing.is_full_sha(from_sha) else "",
+                    land_refreshed="1" if result.get("refreshed") in (True, "true", "1") else "",
+                )
+            else:
+                fields.update({name: "" for name in _LAND_CONFLICT_FIELDS})
         if status == "landed":
             # fork..head is on the base branch now; later diffs must start after it.
             fields["fork_sha"] = head
-            if not superseded:
-                fields.update(refork_tip="", refork_conflicts="", refork_other="")
+            # A rebuild's state goes once a commit made after it has landed. Never mid-apply:
+            # the recovery at the next attach needs it.
+            if not superseded and self.sessions.get(session_id).get("refork_state") != "applying":
+                fields.update({name: "" for name in _REFORK_FIELDS})
         self.sessions.update(session_id, **fields)
 
     def _absorb_land_result(self, turn: _ChatTurn, result: dict[str, Any], prev_verdict: str = "") -> str:
@@ -2099,9 +2135,7 @@ class HarnessOrchestrator:
                 head_sha="",
                 last_land_status="",
                 land_intent="",
-                refork_tip="",
-                refork_conflicts="",
-                refork_other="",
+                **{name: "" for name in _REFORK_FIELDS + _LAND_CONFLICT_FIELDS},
             )
             if adopted:
                 verb = "Adopted existing worktree"
@@ -5027,20 +5061,42 @@ class HarnessOrchestrator:
         )
         return "\n".join(lines)
 
-    def _refork_branch(self, turn: _ChatTurn, *, in_turn: bool) -> Generator[StreamDelta, None, dict[str, Any] | None]:
-        """Rebuild the chat's conflicted branch on the newest origin/<base>, uncommitted.
+    def _refork_plan(self, turn: _ChatTurn) -> Generator[StreamDelta, None, dict[str, Any] | None]:
+        """Decide whether the chat's branch may be rebuilt after the lander's 'conflict' answer.
 
-        Only the head the lander answered 'conflict' for, with nothing uncommitted on top and
-        no other land request of the chat queued. The old head is kept as a prefork ref.
-        Returns None when nothing was rebuilt, {"done": True} when the chat's changes were
-        already on the base (branch reset to it), else the rebuild's details.
+        A rebuild redoes exactly the squash the lander tried: ``from..head`` on the base commit
+        it compared against, both named in its answer (never this repository's agent-writable
+        origin/<base>). Only for a content conflict ("merge"), on the head that conflicted with
+        nothing uncommitted on top and no other land request of the chat queued, when the
+        branch passes the lander's own hold rule and the base moved past ``from``. Returns the
+        plan for ``_refork_apply`` or None; a refusal says why in one line.
         """
         worktree = turn.worktree_path
         record = self.sessions.get(turn.session_id)
-        if record.get("last_land_status") != "conflict":
+        if record.get("last_land_status") != "conflict" or record.get("refork_state") == "applying":
             return None
         base = turn.base_branch or record.get("base_branch") or "base"
-        if landing.current_branch(worktree) != turn.branch:
+        branch = turn.branch
+        reason = record.get("land_reason", "")
+        message = _short(str(record.get("land_message") or ""), 200)
+
+        def refuse(why: str) -> StreamDelta:
+            return StreamDelta(content=f"\n\n⚠ Not rebuilding {branch}: {why}\n")
+
+        if reason == "held":
+            # The lander's hold is final: rebuilding the branch would launder it.
+            yield refuse(f"the lander held it ({message}); redo the work in a new chat")
+            return None
+        if reason == "push":
+            yield refuse(f"the lander could not push to {base}: {message}")
+            return None
+        if reason != "merge":
+            # An older lander says nothing about why: keep its answer (the branch stays pushed).
+            yield StreamDelta(
+                reasoning=f"\n↻ Not rebuilding {branch}: the lander's answer does not say why it conflicted\n"
+            )
+            return None
+        if landing.current_branch(worktree) != branch:
             return None
         dirty = landing.dirty_paths(worktree)
         head = landing.rev_parse(worktree, "HEAD")
@@ -5050,98 +5106,108 @@ class HarnessOrchestrator:
         queued = landing.read_json(landing.request_path(self.cfg.land_queue_dir, turn.slug))
         if queued is not None and str(queued.get("head_sha") or "") != head:
             return None  # another head of this chat is still queued
-        label, tip = landing.base_start_point(turn.main_dir, turn.base_branch)
-        if not tip:
-            yield StreamDelta(reasoning=f"\n⚠ Not rebuilding {turn.branch}: origin/{base} is not in this repository\n")
+        base_sha = record.get("land_base_sha", "")
+        from_sha = record.get("land_from_sha", "")
+        if not landing.is_full_sha(base_sha) or not landing.is_full_sha(from_sha):
+            yield refuse("the lander's answer does not name the base commit and the start point it compared")
             return None
-        fork = record.get("fork_sha", "") or turn.fork_sha
-        if fork and not landing.is_ancestor(worktree, fork, tip):
-            # A base ref that went back (rewritten by hand or by an agent: every chat's agents
-            # can write this repository's refs) would replay the base commits since the tip as
-            # the chat's own change, undoing later reverts on the real base.
+        facts = landing.refork_facts(worktree, base_sha, from_sha, head)
+        if facts is None:
+            yield refuse("could not read this repository's objects")
+            return None
+        if not facts["base_commit"]:
+            yield refuse(
+                f"the lander's base {base_sha[:7]} is not in this repository yet; the sync job brings it, "
+                "your next message retries"
+            )
+            return None
+        if not facts["from_commit"] or not facts["head_commit"] or not facts["from_in_head"]:
+            yield refuse(f"the lander compared from {from_sha[:7]}, which is not in this chat's branch")
+            return None
+        if facts["head_in_base"]:
+            # The lander squashes: a real base never contains the chat's own unlanded commit.
+            yield refuse(f"{base} {base_sha[:7]} contains this chat's unlanded commit {head[:7]}")
+            return None
+        held_by = str(facts.get("held_by") or "")
+        if held_by:
+            # The lander's hold rule: a branch holding base commits newer than `from` (a merge,
+            # a reset onto the base) would drop or replay base changes in any rebuild.
+            yield refuse(
+                f"it holds {base} commits up to {held_by[:7]}, newer than {from_sha[:7]} (a merge or a reset "
+                f"onto {base}); redo the work in a new chat"
+                if held_by != "?"
+                else f"it shares no history with {base} {base_sha[:7]}"
+            )
+            return None
+        if facts["base_in_from"]:
+            yield refuse(
+                f"{base} {base_sha[:7]} has not moved past {from_sha[:7]}, so a rebuild cannot change the "
+                f"lander's answer ({message})"
+            )
+            return None
+        if record.get("refork_last") == f"{head}:{base_sha}":
+            yield refuse(f"{head[:7]} was rebuilt on {base} {base_sha[:7]} already")
+            return None
+        label = f"origin/{base}"
+        text_paths: list[str] = []
+        other: list[dict[str, str]] = []
+        unknown: list[str] = []
+        tree, conflicts, err = landing.refork_tree(worktree, base_sha, head, from_sha)
+        if not err:
+            text_paths, other, unknown, err = landing.classify_conflicts(
+                worktree, from_sha, base_sha, head, tree, conflicts
+            )
+        if err:
+            yield StreamDelta(
+                content=f"\n\n⚠ Could not rebuild {branch} on {label} {base_sha[:7]}: {_short(err, 200)}\n"
+            )
+            return None
+        if unknown:
+            yield refuse(
+                "git cannot merge " + ", ".join(unknown[:5]) + (" …" if len(unknown) > 5 else "")
+                + " file by file (a rename or a file/directory clash); redo the work in a new chat"
+            )
+            return None
+        # The lander's own squash would add nothing to the base: its answer for it would be
+        # "already on <base>". (The merge reads no repository config or attributes.)
+        already = not conflicts and tree == facts.get("base_tree")
+        return {
+            "head": head,
+            "base": base_sha,
+            "from": from_sha,
+            "tree": tree,
+            "conflicts": text_paths,
+            "other": other,
+            "already": already,
+            "label": label,
+        }
+
+    def _refork_branch(
+        self, turn: _ChatTurn, *, in_turn: bool, seen_trees: set[str] | None = None
+    ) -> Generator[StreamDelta, None, dict[str, Any] | None]:
+        """Rebuild the chat's branch after a land conflict: ``_refork_plan`` then ``_refork_apply``.
+
+        ``seen_trees``: merged trees earlier rounds of this turn already rebuilt (a round that
+        would give the same tree again is pointless). Returns ``_refork_apply``'s result, or
+        None when nothing was rebuilt.
+        """
+        plan = yield from self._refork_plan(turn)
+        if plan is None:
+            return None
+        if seen_trees is not None and plan["tree"] in seen_trees:
             yield StreamDelta(
                 content=(
-                    f"\n\n⚠ Not rebuilding {turn.branch}: {label} ({tip[:7]}) does not contain the chat's "
-                    f"fork point {fork[:7]}; the branch stays pushed\n"
+                    f"\n\n⚠ Not rebuilding {turn.branch} again: on {plan['label']} {plan['base'][:7]} it gives "
+                    "the same files as the last rebuild; the branch stays pushed\n"
                 )
             )
             return None
-        tree, conflicts, err = landing.refork_tree(worktree, tip, head)
-        if err:
-            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch} on {label}: {_short(err, 200)}\n")
-            return None
-        backup, err = landing.save_prefork_ref(worktree, turn.slug, head)
-        if err:
-            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch}: saving its head failed: {_short(err, 200)}\n")
-            return None
-        if not conflicts and tree == landing.tree_of(worktree, tip):
-            ok, err = landing.reset_worktree(worktree, tip)
-            if not ok:
-                yield StreamDelta(content=f"\n\n⚠ Could not reset {turn.branch} to {label}: {_short(err, 200)}\n")
-                return None
-            self.sessions.update(
-                turn.session_id,
-                fork_sha=tip,
-                head_sha=tip,
-                last_land_status="landed",
-                landed_sha=tip,
-                land_head=tip,
-                land_message=f"already on {base}",
-                land_intent="",
-                refork_tip="",
-                refork_conflicts="",
-                refork_other="",
-                refork_backup=backup,
-            )
-            turn.fork_sha = tip
-            turn.turn_start_sha = tip
-            turn.land_status = "landed"
-            yield StreamDelta(
-                content=(
-                    f"\n\n✓ Nothing left to land: everything this chat changed is already on {base} "
-                    f"({tip[:7]}); {turn.branch} now points at it (old head kept as {backup})\n"
-                )
-            )
-            return {"done": True}
-        ok, err = landing.reset_worktree(worktree, tip)
-        if ok:
-            ok, err = landing.restore_worktree_state(worktree, tree)
-            if not ok:
-                landing.reset_worktree(worktree, head)
-        if not ok:
-            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch} on {label}: {_short(err, 200)}\n")
-            return None
-        text_paths = landing.marker_files(worktree, conflicts)
-        other = [path for path in conflicts if path not in text_paths]
-        self.sessions.update(
-            turn.session_id,
-            fork_sha=tip,
-            head_sha="",
-            last_land_status="reforked",
-            land_intent="",
-            refork_tip=tip,
-            refork_backup=backup,
-            refork_conflicts=json.dumps(text_paths),
-            refork_other=json.dumps(other),
-        )
-        turn.fork_sha = tip
-        turn.turn_start_sha = tip
-        turn.commit_done = False
-        if in_turn:
-            turn.review_line = ""
-            self._note_land_progress(turn, land_head="", land_queued=False, rebuilt=tip)
-        what = (
-            f"{len(conflicts)} conflicted file(s): " + ", ".join(conflicts[:8]) + (" …" if len(conflicts) > 8 else "")
-            if conflicts
-            else "no conflicts"
-        )
-        yield StreamDelta(
-            content=(
-                f"\n\n↻ Rebuilt {turn.branch} on {label} ({tip[:7]}): {what} "
-                f"(old head {head[:7]} kept as {backup})\n"
-            )
-        )
-        return {"tip": tip, "head": head, "backup": backup, "text": text_paths, "other": other, "label": label}
+        result = yield from self._refork_apply(turn, plan, in_turn)
+        if result and not plan["already"]:
+            if seen_trees is not None:
+                seen_trees.add(plan["tree"])
+            self.sessions.update(turn.session_id, refork_last=f"{plan['head']}:{plan['base']}")
+        return result
 
     def _resolve_round(
         self,
@@ -5295,16 +5361,22 @@ class HarnessOrchestrator:
         messages: list[dict[str, Any]],
         cancel_event: threading.Event | None,
     ) -> Iterator[StreamDelta]:
-        """After this turn's landing conflicted: rebuild, resolve, review and land again (bounded)."""
+        """After this turn's landing conflicted: rebuild, resolve, review and land again (bounded).
+
+        Stops when the lander's answer is anything but a content conflict it compared on a
+        newer base (``_refork_plan`` says why), when a round would rebuild the same tree as an
+        earlier one, and after ``refork_rounds`` rounds.
+        """
         if turn.land_status != "conflict" or not self._refork_enabled() or model not in self.cfg.pipelines:
             return
         rounds = int(self.cfg.refork_rounds or 0)
         base = turn.base_branch or "base"
+        seen_trees: set[str] = set()
         for round_no in range(1, rounds + 1):
             if _stopping(cancel_event):
                 return
-            info = yield from self._refork_branch(turn, in_turn=True)
-            if not info or info.get("done"):
+            info = yield from self._refork_branch(turn, in_turn=True, seen_trees=seen_trees)
+            if not info or info.get("done") or info.get("already"):
                 return
             ok = yield from self._resolve_round(turn, model, cancel_event, info, round_no)
             if not ok:
@@ -5315,12 +5387,17 @@ class HarnessOrchestrator:
             yield from self._commit_and_land(turn, model, messages, cancel_event)
             if turn.land_status != "conflict":
                 return
-        yield StreamDelta(
-            content=(
-                f"\n\n⚠ Still conflicting with {base} after {rounds} rebuild(s); the branch stays pushed. "
-                f"Your next message rebuilds it again on the newest {base}.\n"
+        if _stopping(cancel_event):
+            return
+        # Out of rounds: promise another rebuild only when one would be allowed.
+        plan = yield from self._refork_plan(turn)
+        if plan is not None:
+            yield StreamDelta(
+                content=(
+                    f"\n\n⚠ Still conflicting with {base} after {rounds} rebuild(s); the branch stays pushed. "
+                    f"Your next message rebuilds it again on the newest {base}.\n"
+                )
             )
-        )
 
     def _note_land_progress(self, turn: _ChatTurn, **fields: Any) -> None:
         """Record commit/land progress in the chat's turn record (only the record of this run)."""

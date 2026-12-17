@@ -242,7 +242,11 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    `fork_sha..head_sha` onto `base` when `mode` is `auto` and `verdict` is `PASS`, otherwise pushes
    `hermes/<slug>`, then answers with `<slug>.result.json`
    (`status`: `landed` | `conflict` | `branch_pushed` | `error`, plus `head_sha`, `landed_sha`,
-   `pushed_ref`, `message`, `finished`). The turn waits up to `land_wait_s` and streams one line:
+   `pushed_ref`, `message`, `finished`; a `conflict` answer also gives `reason`: `merge` (the squash
+   has a content conflict), `held` (the branch is not landed automatically) or `push` (the squash was
+   clean but the push was rejected twice), `base_sha` (the base commit the squash was computed on),
+   `from_sha` (the start point it squashed from: the fork, or the chat's last landed head) and
+   `refreshed` (whether the shared repo got that base commit)). The turn waits up to `land_wait_s` and streams one line:
    `✓ Landed on v3.3 as <sha>`, `⚠ Conflict with v3.3 → pushed branch hermes/<slug>`,
    `↳ Pushed branch hermes/<slug> (review FAIL, not landed)`, or
    `… Landing queued (lander did not answer in N s)`. A late answer is picked up on the chat's next turn,
@@ -254,21 +258,35 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    point. After `conflict` the branch is rebuilt (below); after any other result it is kept as is, so
    unlanded work accumulates until it lands.
    If the session record of a chat is lost, its existing worktree on `hermes/<slug>` is adopted again.
-5a. **Rebuild after a conflict** (`refork_rounds`, default 2, 0 = off). When the lander answers
-   `conflict` for a turn's commit (`origin/<base>` moved under the chat, or its branch mixed in base
-   commits), the harness merges the chat's head onto the newest `origin/<base_branch>` in memory
-   (`git merge-tree`, diff3 markers in conflicted text files; git's own merge base, so base commits a
-   merge already brought in are not replayed). The old head is kept as `refs/hermes-prefork/<slug>/<n>`
-   (newest five), the branch is reset to the tip and the merged files are put in the worktree as
-   uncommitted edits, so the chat's work becomes one commit on top of the tip and that tip is the new
-   fork point. Then, in the same turn: the Executor resolves the conflicted files (skipped when nothing
-   conflicted), the Reviewer reviews the whole change against the new tip, the harness tests run, and
-   the commit is landed again, up to `refork_rounds` times. Conflict markers left anywhere in the
-   chat's unlanded commits force FAIL (pushed, never landed). When the chat's changes turn out to be on
-   the base already, the branch is pointed at the tip and nothing is landed. If the conflict answer
-   arrives after the turn stopped waiting, the chat's next turn rebuilds the branch before its stages
-   run and tells the Planner, Executor and Reviewer about it. Nothing is rebuilt while the worktree has
-   uncommitted changes or another land request of the chat is queued.
+5a. **Rebuild after a conflict** (`refork_rounds`, default 2, 0 = off). Only a `conflict` answer with
+   `reason: merge` is rebuilt. A held branch stays held (redo the work in a new chat), a rejected push
+   is reported as such, and an answer without `reason` (an older lander) is kept as is. The rebuild
+   is exactly the squash the lander tried: `git merge-tree --merge-base=<from_sha> <base_sha> <head>`,
+   never this repository's `origin/<base>` (any chat's agents can write it) and never git's own merge
+   base. It runs in a separate, empty git directory that shares only the object store, so no merge
+   driver, attribute or commit-graph file an agent planted in the shared repository takes part. It
+   is refused, with a one-line reason, when the head is not the one that conflicted, the worktree has
+   uncommitted changes, another head of the chat is queued, `base_sha` is not in the repository yet
+   (the next message retries), `from_sha` is not in the branch, the base contains the chat's own
+   unlanded head, the branch holds base commits newer than `from_sha` (the lander's hold rule), the
+   base has not moved past `from_sha`, this head was already rebuilt on this base, or a conflicted path
+   is a rename or file/directory clash. Conflicted text files get diff3 markers; for other conflicts
+   the chat is told per file which version git left in place (base deleted it: the chat's version;
+   the chat deleted it: the base's; binary files and symlinks: the base's, with the chat's version as
+   `git show <old head SHA>:<path>`). The old head is kept as `refs/hermes-prefork/<slug>/<n>` (newest
+   five) and its SHA is recorded. The branch is reset to `base_sha` and the merged files are put in
+   the worktree as uncommitted edits (files the base's ignore rules hide are staged too), so the chat's
+   work becomes one commit on that base, which is the new fork point. A restart in the middle of this
+   is finished or undone at the chat's next attach. Then, in the same turn (for pipelines with one
+   single-branch review stage; otherwise with the next full-tree turn): the Executor resolves the
+   conflicted files (skipped when nothing conflicted), the Reviewer reviews the whole change against
+   the new base, the harness tests run and the commit is landed again, up to `refork_rounds` times; a
+   round that would rebuild the same tree as the last one stops. Conflicted text files stay landing
+   blockers until each changed since the rebuild and has no marker run of any length. When the
+   squash adds nothing to the lander's base, the branch is pointed at it and the chat is recorded as
+   landed there. If the conflict answer arrives after the turn stopped waiting, the chat's next turn
+   that runs a writing stage rebuilds the branch first. The Planner, Executor and Reviewer (also in
+   parallel branches) are told about the rebuild until a commit made after it has landed.
 6. **Cleanup.** When a new chat worktree is created, worktrees of chats idle for more than 14 days
    whose work landed and whose tree is clean are removed together with their local branch. Dirty or
    unlanded worktrees are never deleted. The harness never runs `git worktree prune`.

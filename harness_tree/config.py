@@ -265,10 +265,10 @@ class HarnessConfig:
     test_timeout_s: float = 1200.0
     test_env: dict[str, str] = field(default_factory=dict)
     test_fix_rounds: int = 1
-    # A chat whose landing conflicts with the base branch is rebuilt on the newest
-    # origin/<base> (one commit on top of it, conflicts marked), an Executor resolves the
-    # conflicts and the Reviewer checks the result, then it is landed again: up to
-    # ``refork_rounds`` times per turn (0 = off: the branch is only pushed, as before).
+    # A chat whose landing the lander answers with a content conflict (reason "merge") is rebuilt
+    # on exactly the base commit the lander compared against (one commit on top of it, conflicts
+    # marked), an Executor resolves the conflicts and the Reviewer checks the result, then it is
+    # landed again: up to ``refork_rounds`` times per turn (0 = off: the branch is only pushed).
     refork_rounds: int = 2
     # A client that disconnects mid-turn (Stop, or a cut stream Hermes will retry): after
     # ``detach_grace_s`` without a reconnect the turn is cancelled ("cancel") or left to finish
