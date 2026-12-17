@@ -251,8 +251,24 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
 5. **Next turn.** If the last result was `landed` and the worktree is clean, the chat's worktree is
    reset to the newest `origin/<base_branch>` and that becomes the new fork point, but only when the
    landed commit is visible locally; otherwise the branch is kept as is and its head becomes the fork
-   point. After any other result the branch is kept as is, so unlanded work accumulates until it lands.
+   point. After `conflict` the branch is rebuilt (below); after any other result it is kept as is, so
+   unlanded work accumulates until it lands.
    If the session record of a chat is lost, its existing worktree on `hermes/<slug>` is adopted again.
+5a. **Rebuild after a conflict** (`refork_rounds`, default 2, 0 = off). When the lander answers
+   `conflict` for a turn's commit (`origin/<base>` moved under the chat, or its branch mixed in base
+   commits), the harness merges the chat's head onto the newest `origin/<base_branch>` in memory
+   (`git merge-tree`, diff3 markers in conflicted text files; git's own merge base, so base commits a
+   merge already brought in are not replayed). The old head is kept as `refs/hermes-prefork/<slug>/<n>`
+   (newest five), the branch is reset to the tip and the merged files are put in the worktree as
+   uncommitted edits, so the chat's work becomes one commit on top of the tip and that tip is the new
+   fork point. Then, in the same turn: the Executor resolves the conflicted files (skipped when nothing
+   conflicted), the Reviewer reviews the whole change against the new tip, the harness tests run, and
+   the commit is landed again, up to `refork_rounds` times. Conflict markers left anywhere in the
+   chat's unlanded commits force FAIL (pushed, never landed). When the chat's changes turn out to be on
+   the base already, the branch is pointed at the tip and nothing is landed. If the conflict answer
+   arrives after the turn stopped waiting, the chat's next turn rebuilds the branch before its stages
+   run and tells the Planner, Executor and Reviewer about it. Nothing is rebuilt while the worktree has
+   uncommitted changes or another land request of the chat is queued.
 6. **Cleanup.** When a new chat worktree is created, worktrees of chats idle for more than 14 days
    whose work landed and whose tree is clean are removed together with their local branch. Dirty or
    unlanded worktrees are never deleted. The harness never runs `git worktree prune`.

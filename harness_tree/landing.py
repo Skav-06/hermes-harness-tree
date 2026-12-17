@@ -597,14 +597,15 @@ _MARKER_OPEN_RE = re.compile(r"^\+<{7}(?:[ \t].*)?$")
 _MARKER_CLOSE_RE = re.compile(r"^\+>{7}(?:[ \t].*)?$")
 
 
-def conflict_marker_paths(cwd: Path) -> list[str]:
+def conflict_marker_paths(cwd: Path, since: str = "") -> list[str]:
     """Staged files whose added lines contain a ``<<<<<<<`` and a ``>>>>>>>`` conflict marker.
 
     Only added lines count (unchanged fixtures that quote markers are ignored), and a file
     needs both an opening and a closing marker, so a lone ``=======`` underline never trips it.
+    With ``since`` (the chat's fork) lines added by its earlier, unlanded commits count too:
+    markers a forced-FAIL commit kept must not land with a later turn.
     """
-    proc = run_git(
-        cwd,
+    args = [
         "-c",
         "core.quotePath=false",
         "diff",
@@ -616,7 +617,10 @@ def conflict_marker_paths(cwd: Path) -> list[str]:
         "--no-renames",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-    )
+    ]
+    if since:
+        args.append(since)
+    proc = run_git(cwd, *args)
     if proc.returncode != 0:
         return []
     found: dict[str, list[bool]] = {}
@@ -641,6 +645,92 @@ def file_digest(path: Path) -> str:
         return hashlib.sha1(path.read_bytes()).hexdigest()
     except OSError:
         return ""
+
+
+PREFORK_REF_PREFIX = "refs/hermes-prefork/"
+_PREFORK_KEEP = 5
+_LINE_OPEN_RE = re.compile(r"^<{7}(?:[ \t].*)?$", re.MULTILINE)
+_LINE_CLOSE_RE = re.compile(r"^>{7}(?:[ \t].*)?$", re.MULTILINE)
+
+
+def refork_tree(worktree: Path, tip: str, head: str) -> tuple[str, list[str], str]:
+    """Merge the chat's ``head`` onto ``tip`` in memory: (tree, conflicted paths, error).
+
+    Nothing in the worktree, index or refs changes. git picks the merge base itself (the
+    newest commit both histories share), so base commits an honest merge already brought into
+    the chat are not replayed as the chat's own change. Conflicted text files carry diff3
+    markers in the tree; for binary and modify/delete conflicts git keeps one side (for a
+    binary file, ``tip``'s) without markers.
+    """
+    proc = run_git(
+        worktree,
+        "-c",
+        "merge.conflictStyle=diff3",
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+        tip,
+        head,
+    )
+    if proc.returncode not in (0, 1):
+        return "", [], git_error(proc) or f"git merge-tree exited {proc.returncode}"
+    parts = proc.stdout.split("\0")
+    tree = parts[0].strip() if parts else ""
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tree):
+        return "", [], "git merge-tree printed no tree"
+    conflicts: list[str] = []
+    if proc.returncode == 1:
+        for path in parts[1:]:
+            if path and path not in conflicts and not _is_harness_path(path):
+                conflicts.append(path)
+        if not conflicts:
+            return "", [], "git merge-tree reported a conflict without paths"
+    return tree, conflicts, ""
+
+
+def tree_of(cwd: Path, rev: str) -> str:
+    proc = run_git(cwd, "rev-parse", "--verify", "--quiet", f"{rev}^{{tree}}")
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def save_prefork_ref(worktree: Path, slug: str, head: str) -> tuple[str, str]:
+    """Keep the chat's pre-rebuild head as refs/hermes-prefork/<slug>/<n>: (ref, error).
+
+    The newest five per chat are kept. Never under refs/remotes (``local_commits`` treats
+    those as already pushed) and never a branch.
+    """
+    prefix = f"{PREFORK_REF_PREFIX}{slug}/"
+    listed = run_git(worktree, "for-each-ref", "--format=%(refname)", prefix)
+    numbers: list[int] = []
+    for line in listed.stdout.splitlines() if listed.returncode == 0 else []:
+        tail = line[len(prefix):] if line.startswith(prefix) else ""
+        if tail.isdigit():
+            numbers.append(int(tail))
+    ref = f"{prefix}{max(numbers, default=0) + 1}"
+    proc = run_git(worktree, "update-ref", ref, head, "")
+    if proc.returncode != 0:
+        return "", git_error(proc) or "update-ref failed"
+    for old in sorted(numbers)[: max(0, len(numbers) + 1 - _PREFORK_KEEP)]:
+        run_git(worktree, "update-ref", "-d", f"{prefix}{old}")
+    return ref, ""
+
+
+def marker_files(worktree: Path, paths: list[str]) -> list[str]:
+    """The ``paths`` whose current file text has a ``<<<<<<<`` and a ``>>>>>>>`` marker line."""
+    out: list[str] = []
+    for path in paths:
+        try:
+            data = (worktree / path).read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        if _LINE_OPEN_RE.search(text) and _LINE_CLOSE_RE.search(text):
+            out.append(path)
+    return out
 
 
 def git_common_dir(cwd: Path) -> Path | None:

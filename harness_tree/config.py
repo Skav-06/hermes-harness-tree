@@ -265,6 +265,11 @@ class HarnessConfig:
     test_timeout_s: float = 1200.0
     test_env: dict[str, str] = field(default_factory=dict)
     test_fix_rounds: int = 1
+    # A chat whose landing conflicts with the base branch is rebuilt on the newest
+    # origin/<base> (one commit on top of it, conflicts marked), an Executor resolves the
+    # conflicts and the Reviewer checks the result, then it is landed again: up to
+    # ``refork_rounds`` times per turn (0 = off: the branch is only pushed, as before).
+    refork_rounds: int = 2
     # A client that disconnects mid-turn (Stop, or a cut stream Hermes will retry): after
     # ``detach_grace_s`` without a reconnect the turn is cancelled ("cancel") or left to finish
     # in the background ("finish"); a retry of the same turn attaches and replays its output.
@@ -362,6 +367,7 @@ class HarnessConfig:
             "test_timeout_s": self.test_timeout_s,
             "test_env": dict(self.test_env),
             "test_fix_rounds": self.test_fix_rounds,
+            "refork_rounds": self.refork_rounds,
             "detach_policy": self.detach_policy,
             "detach_grace_s": self.detach_grace_s,
             "replay_keep_s": self.replay_keep_s,
@@ -606,6 +612,8 @@ def _apply_dict_config(cfg: HarnessConfig, data: dict[str, Any]) -> None:
         cfg.test_env = {str(k): str(v) for k, v in data["test_env"].items() if str(k).strip()}
     if "test_fix_rounds" in data and data["test_fix_rounds"] is not None:
         cfg.test_fix_rounds = _parse_non_negative_int("test_fix_rounds", data["test_fix_rounds"], 3)
+    if "refork_rounds" in data and data["refork_rounds"] is not None:
+        cfg.refork_rounds = _parse_non_negative_int("refork_rounds", data["refork_rounds"], 3)
     if "detach_policy" in data and data["detach_policy"] is not None:
         cfg.detach_policy = _parse_detach_policy(data["detach_policy"])
     if "detach_grace_s" in data and data["detach_grace_s"] is not None:

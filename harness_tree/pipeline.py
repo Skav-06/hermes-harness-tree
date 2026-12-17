@@ -1570,6 +1570,7 @@ class _ChatTurn:
     run_id: str = ""  # the request's run id (matches the chat's turn record while this turn owns it)
     exec_ran: bool = False  # a writing Executor stage finished in this turn (a resumed run restores it)
     commit_done: bool = False  # the commit/land step ran to a decision (committed, nothing to commit...)
+    land_status: str = ""  # the lander's answer for this turn's latest commit ("" = none received)
 
 
 class HarnessOrchestrator:
@@ -1829,6 +1830,8 @@ class HarnessOrchestrator:
         if status == "landed":
             # fork..head is on the base branch now; later diffs must start after it.
             fields["fork_sha"] = head
+            if not superseded:
+                fields.update(refork_tip="", refork_conflicts="", refork_other="")
         self.sessions.update(session_id, **fields)
 
     def _absorb_land_result(self, turn: _ChatTurn, result: dict[str, Any], prev_verdict: str = "") -> str:
@@ -1907,6 +1910,11 @@ class HarnessOrchestrator:
             yield from self._reattach(turn, worktree, "an earlier turn")
             if record.get("last_land_status") == "landed":
                 yield from self._refresh_landed_worktree(turn, record)
+            elif record.get("last_land_status") == "conflict" and self._refork_enabled():
+                # The conflict answer came after the turn that queued it stopped waiting (or
+                # its rebuild rounds ran out): rebuild on the newest base before this turn's
+                # stages run, so they work on it (nothing lands before a Reviewer PASS).
+                yield from self._refork_branch(turn, in_turn=False)
             yield from self._requeue_committed(turn)
             turn.fork_sha = self.sessions.get(turn.session_id).get("fork_sha", "")
             self._enter_worktree(turn, worktree)
@@ -2091,6 +2099,9 @@ class HarnessOrchestrator:
                 head_sha="",
                 last_land_status="",
                 land_intent="",
+                refork_tip="",
+                refork_conflicts="",
+                refork_other="",
             )
             if adopted:
                 verb = "Adopted existing worktree"
@@ -2248,9 +2259,13 @@ class HarnessOrchestrator:
         )
         if unresolved:
             problems.append("unresolved merge conflicts in " + ", ".join(unresolved[:8]))
-        markers = landing.conflict_marker_paths(worktree)
+        markers = set(landing.conflict_marker_paths(worktree))
+        if fork_sha:
+            # A forced-FAIL commit of an earlier turn may hold markers: they must not land
+            # with this one.
+            markers.update(landing.conflict_marker_paths(worktree, since=fork_sha))
         if markers:
-            problems.append("conflict markers left in " + ", ".join(markers[:8]))
+            problems.append("conflict markers left in " + ", ".join(sorted(markers)[:8]))
         if self.cfg.forbidden_prefixes and fork_sha:
             touched = [
                 path
@@ -2276,6 +2291,7 @@ class HarnessOrchestrator:
         cancel_event: threading.Event | None,
     ) -> Iterator[StreamDelta]:
         worktree = turn.worktree_path
+        turn.land_status = ""
         # An agent that switched branch would otherwise leave this chat uncommittable forever.
         yield from self._heal_branch(turn, worktree, "an agent")
         on_branch = landing.current_branch(worktree)
@@ -2453,6 +2469,7 @@ class HarnessOrchestrator:
             yield StreamDelta(content=f"\n\n… Landing queued (lander did not answer in {wait_s} s)\n")
             return
         self._apply_land_result(turn.session_id, result)
+        turn.land_status = str(result.get("status") or "")
         text = landing.land_outcome_text(
             result,
             base=turn.base_branch,
@@ -4156,6 +4173,12 @@ class HarnessOrchestrator:
             return f"Work was committed as {head[:7]} and handed to the lander; it may still land."
         if head:
             return f"Work was committed as {head[:7]} on the chat's branch (not handed to the lander yet)."
+        rebuilt = str(record.get("rebuilt") or "")
+        if rebuilt:
+            return (
+                f"The chat's branch was rebuilt on the newest base ({rebuilt[:7]}) after a land conflict, "
+                "but not committed again yet: your next message finishes it."
+            )
         if status == TURN_REVIEWED:
             return (
                 "All stages had finished, but nothing was committed or landed yet. "
@@ -4381,7 +4404,7 @@ class HarnessOrchestrator:
 
                 stage_num = idx + 1
                 is_final_stage = idx == total_stages - 1
-                fanout_check = fanout_offer and stage.mode == "exec"
+                fanout_check = fanout_offer and stage.mode == "exec" and not self._refork_note(turn, "exec")
                 fanout_offer = False
 
                 # ---------------------------------------------------------- front-door gate
@@ -4472,7 +4495,7 @@ class HarnessOrchestrator:
                         pid=os.getpid(),
                     )
                     # Per-run bookkeeping never carries over from the record being resumed.
-                    record.update(land_head="", land_queued=False, interrupt_undone=False)
+                    record.update(land_head="", land_queued=False, interrupt_undone=False, rebuilt="")
                     if not resume:
                         record.update(
                             next_idx=idx, plan_text="", plan_path="", exec_summary="", wrote=False,
@@ -4598,6 +4621,8 @@ class HarnessOrchestrator:
                             self.cfg.forbidden_prefixes,
                             harness_commits=turn is not None,
                         )
+                    if turn is not None and cand.mode in ("plan", "exec", "review"):
+                        prompt += self._refork_note(turn, cand.mode)
                     if (retry or _note) and _stage_writes(cand):
                         prompt += (
                             "\n\nNote from the harness: an earlier attempt at this stage stopped midway, so some "
@@ -4934,8 +4959,368 @@ class HarnessOrchestrator:
                 yield from self._commit_and_land(turn, model, messages, cancel_event)
                 if turn.commit_done:
                     self._mark_landed_turn(session_id, turn)
+                yield from self._refork_rounds(turn, model, messages, cancel_event)
         finally:
             self._close_turn(turn)
+
+    # ------------------------------------------------------------ rebuild after a land conflict
+
+    def _refork_enabled(self) -> bool:
+        return int(self.cfg.refork_rounds or 0) > 0 and self._land_mode() == "auto"
+
+    def _refork_note(self, turn: _ChatTurn | None, mode: str) -> str:
+        """What a stage must know about a pending rebuild of the chat's branch ("" = none)."""
+        if turn is None or not turn.in_worktree:
+            return ""
+        record = self.sessions.get(turn.session_id)
+        tip = record.get("refork_tip", "")
+        if not tip:
+            return ""
+        base = turn.base_branch or record.get("base_branch") or "base"
+        backup = record.get("refork_backup", "")
+        text_paths = _load_blockers(record.get("refork_conflicts"))
+        other = _load_blockers(record.get("refork_other"))
+        open_markers = landing.marker_files(turn.worktree_path, text_paths)
+        pending = record.get("last_land_status") == "reforked"
+        if not open_markers and not pending:
+            return ""
+        lines = [
+            "",
+            "",
+            (
+                f"Note from the harness: this chat's work could not land as it was (origin/{base} moved "
+                f"since the chat started, or the branch mixed in {base} commits). The harness rebuilt it "
+                f"on the newest origin/{base} ({tip[:7]}): HEAD is that commit and the chat's changes are "
+                "uncommitted edits on top of it"
+                + (f"; the old branch head is kept as {backup}." if backup else ".")
+            ),
+        ]
+        if mode == "review":
+            touched = text_paths + [p for p in other if p not in text_paths]
+            lines.append(
+                f"The change snapshot is relative to origin/{base} {tip[:7]}. Check that this chat's "
+                f"changes are intact AND that nothing origin/{base} changed was dropped or reverted"
+                + (" by the conflict resolution in " + ", ".join(touched[:20]) if touched else "")
+                + ". FAIL if any conflict marker line is left."
+            )
+            return "\n".join(lines)
+        if open_markers:
+            lines.append(
+                "Files with conflict markers (both sides changed the same lines): "
+                + ", ".join(open_markers[:20])
+                + f". In each conflict `<<<<<<<` starts origin/{base}'s version, `|||||||` the common "
+                "base, `=======` this chat's version and `>>>>>>>` ends it. Resolve every conflict so "
+                f"that origin/{base}'s change AND this chat's intent both survive, and remove every "
+                "marker line."
+            )
+        if other and pending:
+            lines.append(
+                "Files git could not merge line by line (binary, or deleted on one side): "
+                + ", ".join(other[:20])
+                + f". The origin/{base} version is in place"
+                + (f"; this chat's version is `git show {backup}:<path>`" if backup else "")
+                + ". Decide which is right, or combine them."
+            )
+        lines.append(
+            "Keep the rest of the chat's work as it is. Do not commit, merge, rebase, reset or stash: "
+            "the harness commits."
+        )
+        return "\n".join(lines)
+
+    def _refork_branch(self, turn: _ChatTurn, *, in_turn: bool) -> Generator[StreamDelta, None, dict[str, Any] | None]:
+        """Rebuild the chat's conflicted branch on the newest origin/<base>, uncommitted.
+
+        Only the head the lander answered 'conflict' for, with nothing uncommitted on top and
+        no other land request of the chat queued. The old head is kept as a prefork ref.
+        Returns None when nothing was rebuilt, {"done": True} when the chat's changes were
+        already on the base (branch reset to it), else the rebuild's details.
+        """
+        worktree = turn.worktree_path
+        record = self.sessions.get(turn.session_id)
+        if record.get("last_land_status") != "conflict":
+            return None
+        base = turn.base_branch or record.get("base_branch") or "base"
+        if landing.current_branch(worktree) != turn.branch:
+            return None
+        dirty = landing.dirty_paths(worktree)
+        head = landing.rev_parse(worktree, "HEAD")
+        if dirty is None or dirty or not head or head != record.get("land_head", ""):
+            # The chat's next commit stacks on the branch; its own landing decides.
+            return None
+        queued = landing.read_json(landing.request_path(self.cfg.land_queue_dir, turn.slug))
+        if queued is not None and str(queued.get("head_sha") or "") != head:
+            return None  # another head of this chat is still queued
+        label, tip = landing.base_start_point(turn.main_dir, turn.base_branch)
+        if not tip:
+            yield StreamDelta(reasoning=f"\n⚠ Not rebuilding {turn.branch}: origin/{base} is not in this repository\n")
+            return None
+        fork = record.get("fork_sha", "") or turn.fork_sha
+        if fork and not landing.is_ancestor(worktree, fork, tip):
+            # A base ref that went back (rewritten by hand or by an agent: every chat's agents
+            # can write this repository's refs) would replay the base commits since the tip as
+            # the chat's own change, undoing later reverts on the real base.
+            yield StreamDelta(
+                content=(
+                    f"\n\n⚠ Not rebuilding {turn.branch}: {label} ({tip[:7]}) does not contain the chat's "
+                    f"fork point {fork[:7]}; the branch stays pushed\n"
+                )
+            )
+            return None
+        tree, conflicts, err = landing.refork_tree(worktree, tip, head)
+        if err:
+            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch} on {label}: {_short(err, 200)}\n")
+            return None
+        backup, err = landing.save_prefork_ref(worktree, turn.slug, head)
+        if err:
+            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch}: saving its head failed: {_short(err, 200)}\n")
+            return None
+        if not conflicts and tree == landing.tree_of(worktree, tip):
+            ok, err = landing.reset_worktree(worktree, tip)
+            if not ok:
+                yield StreamDelta(content=f"\n\n⚠ Could not reset {turn.branch} to {label}: {_short(err, 200)}\n")
+                return None
+            self.sessions.update(
+                turn.session_id,
+                fork_sha=tip,
+                head_sha=tip,
+                last_land_status="landed",
+                landed_sha=tip,
+                land_head=tip,
+                land_message=f"already on {base}",
+                land_intent="",
+                refork_tip="",
+                refork_conflicts="",
+                refork_other="",
+                refork_backup=backup,
+            )
+            turn.fork_sha = tip
+            turn.turn_start_sha = tip
+            turn.land_status = "landed"
+            yield StreamDelta(
+                content=(
+                    f"\n\n✓ Nothing left to land: everything this chat changed is already on {base} "
+                    f"({tip[:7]}); {turn.branch} now points at it (old head kept as {backup})\n"
+                )
+            )
+            return {"done": True}
+        ok, err = landing.reset_worktree(worktree, tip)
+        if ok:
+            ok, err = landing.restore_worktree_state(worktree, tree)
+            if not ok:
+                landing.reset_worktree(worktree, head)
+        if not ok:
+            yield StreamDelta(content=f"\n\n⚠ Could not rebuild {turn.branch} on {label}: {_short(err, 200)}\n")
+            return None
+        text_paths = landing.marker_files(worktree, conflicts)
+        other = [path for path in conflicts if path not in text_paths]
+        self.sessions.update(
+            turn.session_id,
+            fork_sha=tip,
+            head_sha="",
+            last_land_status="reforked",
+            land_intent="",
+            refork_tip=tip,
+            refork_backup=backup,
+            refork_conflicts=json.dumps(text_paths),
+            refork_other=json.dumps(other),
+        )
+        turn.fork_sha = tip
+        turn.turn_start_sha = tip
+        turn.commit_done = False
+        if in_turn:
+            turn.review_line = ""
+            self._note_land_progress(turn, land_head="", land_queued=False, rebuilt=tip)
+        what = (
+            f"{len(conflicts)} conflicted file(s): " + ", ".join(conflicts[:8]) + (" …" if len(conflicts) > 8 else "")
+            if conflicts
+            else "no conflicts"
+        )
+        yield StreamDelta(
+            content=(
+                f"\n\n↻ Rebuilt {turn.branch} on {label} ({tip[:7]}): {what} "
+                f"(old head {head[:7]} kept as {backup})\n"
+            )
+        )
+        return {"tip": tip, "head": head, "backup": backup, "text": text_paths, "other": other, "label": label}
+
+    def _resolve_round(
+        self,
+        turn: _ChatTurn,
+        model: str,
+        cancel_event: threading.Event | None,
+        info: dict[str, Any],
+        round_no: int,
+    ) -> Generator[StreamDelta, None, bool]:
+        """Executor (only when files conflict) then Reviewer on the rebuilt branch, then the
+        harness tests. True when the commit/land step should run (the verdict decides)."""
+        stages = self.cfg.pipelines.get(model) or []
+        exec_stage = next((st for st in stages if st.mode == "exec"), None)
+        review_stage = next((st for st in stages if st.mode == "review"), None)
+        if review_stage is None:
+            return False
+        if exec_stage is not None and len(exec_stage.branches) > 1:
+            exec_stage = exec_stage.branches[0]
+        if len(review_stage.branches) > 1:
+            review_stage = review_stage.branches[0]
+        record = self.turn_states.load(turn.session_id) or {}
+        task = str(record.get("prompt_plain") or record.get("prompt_ctx") or "")
+        plan_text = str(record.get("plan_text") or "")
+        raw_plan = str(record.get("plan_path") or "")
+        plan_path = Path(raw_plan) if raw_plan else None
+        exec_summary = str(record.get("exec_summary") or "")
+        cwd = turn.worktree_path
+        own = self._own_worktree(turn, cwd)
+        base = turn.base_branch or "base"
+        conflicted = bool(info.get("text") or info.get("other"))
+        run_exec = conflicted and exec_stage is not None
+        total = 2 if run_exec else 1
+        yield StreamDelta(reasoning=f"\n↻ Rebuild round {round_no} on {base}\n")
+
+        def _undo(snap: str, label: str, mark: int, start_head: str) -> Generator[StreamDelta, None, None]:
+            if own and snap:
+                undone = yield from self._restore_partial(cwd, snap, label, turn.slug, turn)
+                self._forget_undone_stage(turn, mark, undone, cwd, start_head)
+
+        if run_exec:
+            snap = self._snapshot(cwd) if own else ""
+            pre_head = landing.rev_parse(cwd, "HEAD")
+            mark = len(turn.land_blockers)
+            self._note_land_progress(turn, stage_name=f"Rebuild on {base} · {exec_stage.name}")
+
+            def _exec_prompt(cand: StageConfig, _resumed: bool, _retry: bool) -> tuple[str, str | None]:
+                prompt = _build_executor_prompt(
+                    task, plan_path, plan_text, self.cfg.forbidden_prefixes, harness_commits=True
+                )
+                return prompt + self._refork_note(turn, "exec"), None
+
+            res = yield from self._run_stage_attempts(
+                exec_stage,
+                stage_num=1,
+                total_stages=total,
+                session_id=turn.session_id,
+                cwd=cwd,
+                cancel_event=cancel_event,
+                build_prompt=_exec_prompt,
+                show_content=False,
+                own_worktree=own,
+                pre_snap=snap,
+                turn=turn,
+            )
+            yield from self._guard_stage_writes(exec_stage, cwd, pre_head, own, turn)
+            if res.get("cancelled") or _stopping(cancel_event):
+                yield from _undo(snap, f"stopped {exec_stage.name} (rebuild)", mark, pre_head)
+                return False
+            if not res.get("succeeded"):
+                yield from _undo(snap, f"failed {exec_stage.name} (rebuild)", mark, pre_head)
+                yield StreamDelta(
+                    content=f"\n\n✗ Resolving the rebuild conflicts failed: {_short(str(res.get('error') or ''), 200)}\n"
+                )
+                return False
+            self._note_stage_for_landing(turn, exec_stage, branch_texts=[str(res.get("output") or "")])
+            exec_summary = str(res.get("output") or "").strip() or exec_summary
+
+        review_base = self._review_base(turn)
+        snap = self._snapshot(cwd) if own else ""
+        pre_head = landing.rev_parse(cwd, "HEAD")
+        mark = len(turn.land_blockers)
+        self._note_land_progress(turn, stage_name=f"Rebuild on {base} · {review_stage.name}")
+
+        def _review_prompt(cand: StageConfig, _resumed: bool, _retry: bool) -> tuple[str, str | None]:
+            prompt = _build_reviewer_prompt(
+                task,
+                plan_path,
+                plan_text,
+                exec_summary,
+                _git_change_snapshot(cwd, since=review_base),
+                self.cfg.test_commands,
+                self.cfg.forbidden_prefixes,
+                [],
+                harness_commits=True,
+                image_root=cwd,
+                known_problems=self._known_problems(turn),
+                test_notes=self._test_waiver_notes(turn),
+            )
+            return prompt + self._refork_note(turn, "review"), None
+
+        res = yield from self._run_stage_attempts(
+            review_stage,
+            stage_num=total,
+            total_stages=total,
+            session_id=turn.session_id,
+            cwd=cwd,
+            cancel_event=cancel_event,
+            build_prompt=_review_prompt,
+            show_content=True,
+            own_worktree=own,
+            pre_snap=snap,
+            turn=turn,
+        )
+        if _stage_writes(review_stage):
+            yield from self._guard_stage_writes(review_stage, cwd, pre_head, own, turn)
+        if res.get("cancelled") or _stopping(cancel_event):
+            yield from _undo(snap, f"stopped {review_stage.name} (rebuild)", mark, pre_head)
+            return False
+        if not res.get("succeeded"):
+            yield from _undo(snap, f"failed {review_stage.name} (rebuild)", mark, pre_head)
+            yield StreamDelta(
+                content=f"\n\n✗ Reviewing the rebuilt branch failed: {_short(str(res.get('error') or ''), 200)}\n"
+            )
+            return False
+        output = str(res.get("output") or "")
+        self._note_stage_for_landing(turn, review_stage, branch_texts=[output])
+        verdict, _line = landing.parse_review_verdict(output)
+        if verdict == "PASS" and self.cfg.test_commands:
+            test_snap = self._snapshot(cwd) if own else ""
+            waived: list[dict[str, Any]] = []
+            failures = yield from self._run_test_commands(
+                cwd, cancel_event, baseline_sha=self._test_baseline(turn, cwd), waived=waived
+            )
+            if own and test_snap:
+                landing.restore_worktree_state(cwd, test_snap)  # drop files the tests wrote
+            if _stopping(cancel_event):
+                return False
+            self._note_test_waivers(turn, waived)
+            if failures:
+                summary = self._test_failure_summary(failures)
+                turn.land_blockers.append(f"harness test gate failed after the rebuild on {base}: {_short(summary, 200)}")
+                yield StreamDelta(content=f"\n\n✗ Harness test gate failed on the rebuilt branch: {summary}\n")
+            else:
+                yield StreamDelta(content="\n\n✓ Harness test gate passed on the rebuilt branch\n")
+        return True
+
+    def _refork_rounds(
+        self,
+        turn: _ChatTurn,
+        model: str,
+        messages: list[dict[str, Any]],
+        cancel_event: threading.Event | None,
+    ) -> Iterator[StreamDelta]:
+        """After this turn's landing conflicted: rebuild, resolve, review and land again (bounded)."""
+        if turn.land_status != "conflict" or not self._refork_enabled() or model not in self.cfg.pipelines:
+            return
+        rounds = int(self.cfg.refork_rounds or 0)
+        base = turn.base_branch or "base"
+        for round_no in range(1, rounds + 1):
+            if _stopping(cancel_event):
+                return
+            info = yield from self._refork_branch(turn, in_turn=True)
+            if not info or info.get("done"):
+                return
+            ok = yield from self._resolve_round(turn, model, cancel_event, info, round_no)
+            if not ok:
+                yield StreamDelta(
+                    content="\n\n⚠ The rebuilt work stays uncommitted in this chat's worktree; your next message finishes it.\n"
+                )
+                return
+            yield from self._commit_and_land(turn, model, messages, cancel_event)
+            if turn.land_status != "conflict":
+                return
+        yield StreamDelta(
+            content=(
+                f"\n\n⚠ Still conflicting with {base} after {rounds} rebuild(s); the branch stays pushed. "
+                f"Your next message rebuilds it again on the newest {base}.\n"
+            )
+        )
 
     def _note_land_progress(self, turn: _ChatTurn, **fields: Any) -> None:
         """Record commit/land progress in the chat's turn record (only the record of this run)."""

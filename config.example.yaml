@@ -171,6 +171,11 @@ test_timeout_s: 1200
 test_fix_rounds: 1
 test_env: {}
 
+# A land conflict rebuilds the chat on the newest origin/<base_branch> (old head kept as
+# refs/hermes-prefork/<chat>/<n>), the Executor resolves the conflicts, the Reviewer checks the
+# result against the new tip and it is landed again: up to refork_rounds times per turn (0 = off).
+refork_rounds: 2
+
 # Binary names or absolute paths for each native coding CLI inside the runtime environment.
 cli_commands:
   codex: "codex"

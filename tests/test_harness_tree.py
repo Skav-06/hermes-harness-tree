@@ -3463,6 +3463,439 @@ with tempfile.TemporaryDirectory(prefix="htree_r1_") as td:
         r_lander.close()
 
 
+# ---------------------------------------------------------------- 11. Auto rebuild (re-fork) after a land conflict
+
+# 11a. git helpers
+with tempfile.TemporaryDirectory(prefix="htree_rfu_") as td:
+    td_p = Path(td)
+    repo = td_p / "r"
+    _g(td_p, "init", "--quiet", "-b", "v3.3", str(repo))
+    (repo / "f.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "--quiet", "-m", "base", env=_LANDER_ID)
+    fork = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    _g(repo, "switch", "--quiet", "-c", "chat")
+    (repo / "f.txt").write_text("one\nchat-two\nthree\n", encoding="utf-8")
+    (repo / "c.txt").write_text("chat\n", encoding="utf-8")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "--quiet", "-m", "chat", env=_LANDER_ID)
+    chat_head = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    _g(repo, "switch", "--quiet", "v3.3")
+    (repo / "f.txt").write_text("one\nbase-two\nthree\n", encoding="utf-8")
+    _g(repo, "commit", "--quiet", "-am", "base 2", env=_LANDER_ID)
+    tip = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    tree, conflicts, err = landing.refork_tree(repo, tip, chat_head)
+    blob = _g(repo, "cat-file", "-p", f"{tree}:f.txt").stdout if tree else ""
+    check(
+        "refork_tree: in-memory merge names the conflicted file and writes diff3 markers",
+        not err and conflicts == ["f.txt"] and "<<<<<<< " in blob and "||||||| " in blob and "base-two" in blob and "chat-two" in blob
+        and _g(repo, "cat-file", "-p", f"{tree}:c.txt").stdout == "chat\n"
+        and _g(repo, "rev-parse", "HEAD").stdout.strip() == tip and not _g(repo, "status", "--porcelain").stdout.strip(),
+        f"{err!r} {conflicts!r} {blob!r}",
+    )
+    clean_tree, clean_conf, clean_err = landing.refork_tree(repo, tip, fork)
+    check(
+        "refork_tree: nothing to merge gives the tip's own tree",
+        not clean_err and not clean_conf and clean_tree == landing.tree_of(repo, tip),
+        f"{clean_err!r} {clean_conf!r}",
+    )
+    # An honest merge of the base in the chat's history: git's own merge base keeps a later base
+    # revert (a merge base forced back to the fork would replay the reverted file as the chat's).
+    _g(repo, "switch", "--quiet", "-c", "base2", fork)
+    (repo / "x.txt").write_text("added on the base\n", encoding="utf-8")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "--quiet", "-m", "base adds x", env=_LANDER_ID)
+    b1 = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    _g(repo, "rm", "--quiet", "x.txt")
+    _g(repo, "commit", "--quiet", "-m", "base reverts x", env=_LANDER_ID)
+    b2 = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    _g(repo, "switch", "--quiet", "-c", "chat2", fork)
+    (repo / "c2.txt").write_text("chat2\n", encoding="utf-8")
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "--quiet", "-m", "chat2", env=_LANDER_ID)
+    _g(repo, "merge", "--quiet", "--no-edit", b1, env=_LANDER_ID)
+    merged_head = _g(repo, "rev-parse", "HEAD").stdout.strip()
+    _g(repo, "switch", "--quiet", "v3.3")
+    m_tree, m_conf, m_err = landing.refork_tree(repo, b2, merged_head)
+    m_files = _g(repo, "ls-tree", "--name-only", m_tree).stdout.split() if m_tree else []
+    check(
+        "refork_tree: base commits a merge brought in are not replayed (a later base revert stays)",
+        not m_err and not m_conf and "x.txt" not in m_files and "c2.txt" in m_files,
+        f"{m_err!r} {m_conf!r} {m_files!r}",
+    )
+    refs = [landing.save_prefork_ref(repo, "chat-x", chat_head)[0] for _ in range(7)]
+    left = _g(repo, "for-each-ref", "--format=%(refname)", "refs/hermes-prefork/chat-x/").stdout.split()
+    check(
+        "save_prefork_ref: numbered refs, newest five kept, never under refs/remotes or refs/heads",
+        refs[-1] == "refs/hermes-prefork/chat-x/7"
+        and sorted(left) == sorted(f"refs/hermes-prefork/chat-x/{n}" for n in range(3, 8)),
+        repr(left),
+    )
+    (repo / "m.txt").write_text("<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n", encoding="utf-8")
+    (repo / "u.txt").write_text("=======\nunderline only\n", encoding="utf-8")
+    check(
+        "marker_files: only files with an opening and a closing marker line",
+        landing.marker_files(repo, ["m.txt", "u.txt", "gone.txt"]) == ["m.txt"],
+    )
+    rf_cfg = json.loads(json.dumps({"refork_rounds": 0}))
+    rf_json = td_p / "rf.json"
+    rf_json.write_text(json.dumps(rf_cfg), encoding="utf-8")
+    rf_loaded = load_config(rf_json)
+    rf_json.write_text(json.dumps({"refork_rounds": 9}), encoding="utf-8")
+    try:
+        load_config(rf_json)
+        rf_bad = False
+    except ValueError:
+        rf_bad = True
+    check(
+        "refork_rounds: default 2, 0 turns it off, out of range refused, shown in to_public_dict",
+        HarnessConfig().refork_rounds == 2 and rf_loaded.refork_rounds == 0 and rf_bad
+        and rf_loaded.to_public_dict().get("refork_rounds") == 0,
+    )
+
+
+# 11b. End to end: conflict -> rebuild on the newest base -> resolve -> review -> land
+class _RfLander(_FakeLander):
+    """Fake lander that can answer 'conflict' once for chosen chats (after a fetch, as the host
+    lander refreshes the shared repo with every conflict answer)."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.force_once: set[str] = set()
+        self.rewind_once: set[str] = set()
+
+    def _process(self, req: dict) -> dict:
+        if req["session"] in self.force_once and req["mode"] == "auto" and req["verdict"] == "PASS":
+            self.force_once.discard(req["session"])
+            _g(self.repo, "fetch", "origin", req["base"])
+            if req["session"] in self.rewind_once:
+                self.rewind_once.discard(req["session"])
+                _g(self.repo, "update-ref", f"refs/remotes/origin/{req['base']}", f"{req['fork_sha']}~1")
+            return {
+                "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "conflict",
+                "landed_sha": "", "pushed_ref": self._push_branch(req), "message": "forced conflict",
+                "finished": landing.iso_utc_now(),
+            }
+        return super()._process(req)
+
+
+with tempfile.TemporaryDirectory(prefix="htree_rf_") as td:
+    td_p = Path(td)
+    origin = td_p / "origin.git"
+    _g(td_p, "init", "--quiet", "--bare", "-b", "v3.3", str(origin))
+    seed = td_p / "seed"
+    _g(td_p, "clone", "--quiet", str(origin), str(seed))
+    (seed / "app.py").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (seed / "notes.txt").write_text("n1\n", encoding="utf-8")
+    (seed / "img.bin").write_bytes(b"\x00\x01ORIG")
+    _g(seed, "add", "-A")
+    _g(seed, "commit", "--quiet", "-m", "init", env=_LANDER_ID)
+    _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+    dev = td_p / "dev"
+    dev.mkdir()
+    main_repo = dev / "v3"
+    _g(td_p, "clone", "--quiet", "-b", "v3.3", str(origin), str(main_repo))
+
+    def _rf_base_push(path: str, data, msg: str) -> str:
+        """A hand push to v3.3 (the box's origin/v3.3 stays stale until the lander fetches)."""
+        _g(seed, "fetch", "--quiet", "origin")
+        _g(seed, "reset", "--quiet", "--hard", "origin/v3.3")
+        target = seed / path
+        if isinstance(data, bytes):
+            target.write_bytes(data)
+        else:
+            target.write_text(data, encoding="utf-8")
+        _g(seed, "commit", "--quiet", "-am", msg, env=_LANDER_ID)
+        _g(seed, "push", "--quiet", "origin", "HEAD:refs/heads/v3.3")
+        return _g(seed, "rev-parse", "HEAD").stdout.strip()
+
+    rf_bins = td_p / "bin"
+    rf_bins.mkdir()
+    agy_log = td_p / "agy.jsonl"
+    rev_log = td_p / "rev.jsonl"
+    (rf_bins / "codex").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'rf-plan'}), flush=True)\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Plan: do it.'}}), flush=True)\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 5, 'output_tokens': 5}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    (rf_bins / "agy").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, re, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "req = prompt.split('User Request:')[-1]\n"
+        "def emit(text, cid):\n"
+        "    print(json.dumps({'event': 'init', 'init': {'conversation_id': cid}}), flush=True)\n"
+        "    print(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': text}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': cid}}), flush=True)\n"
+        "if '--mode' in sys.argv:\n"
+        "    emit('[FORWARD_TO_TREE]', 'rf-gate')\n"
+        "    sys.exit(0)\n"
+        f"with open({str(agy_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'prompt': prompt, 'cwd': str(Path.cwd())}) + '\\n')\n"
+        "note = 'Note from the harness: this chat' in prompt\n"
+        "if note and 'RESOLVE_FAIL' in req:\n"
+        "    sys.exit(3)\n"
+        "def resolve(path):\n"
+        "    out, mode = [], 'keep'\n"
+        "    for line in path.read_text(encoding='utf-8').split('\\n'):\n"
+        "        if line.startswith('<<<<<<<'):\n"
+        "            mode = 'ours'; continue\n"
+        "        if line.startswith('|||||||'):\n"
+        "            mode = 'base'; continue\n"
+        "        if line.startswith('=======') and mode in ('ours', 'base'):\n"
+        "            mode = 'theirs'; continue\n"
+        "        if line.startswith('>>>>>>>'):\n"
+        "            mode = 'keep'; continue\n"
+        "        if mode != 'base':\n"
+        "            out.append(line)\n"
+        "    path.write_text('\\n'.join(out), encoding='utf-8')\n"
+        "if note and 'NO_RESOLVE' not in req:\n"
+        "    files = subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split()\n"
+        "    for f in files:\n"
+        "        p = Path(f)\n"
+        "        try:\n"
+        "            text = p.read_text(encoding='utf-8')\n"
+        "        except (OSError, UnicodeDecodeError):\n"
+        "            continue\n"
+        "        if '\\n<<<<<<<' in '\\n' + text:\n"
+        "            resolve(p)\n"
+        "def swap(old, new):\n"
+        "    p = Path('app.py')\n"
+        "    lines = p.read_text(encoding='utf-8').split('\\n')\n"
+        "    p.write_text('\\n'.join(new if l == old else l for l in lines), encoding='utf-8')\n"
+        "if not note:\n"
+        "    if 'EDIT1' in req: swap('one', 'chat-one')\n"
+        "    if 'EDIT2' in req: swap('two', 'chat-two')\n"
+        "    if 'EDIT3' in req: swap('three', 'chat-three')\n"
+        "    if 'SAME_NOTES' in req: Path('notes.txt').write_text('same\\n', encoding='utf-8')\n"
+        "    if 'BIN' in req: Path('img.bin').write_bytes(b'\\x00\\x01CHAT')\n"
+        "    for sw in re.finditer(r'SWAP=([\\w-]+):([\\w-]+)', req): swap(sw.group(1), sw.group(2))\n"
+        "m = re.search(r'FEATURE=(\\w+)', req)\n"
+        "if m:\n"
+        "    Path(m.group(1) + '.txt').write_text(m.group(1) + '\\n', encoding='utf-8')\n"
+        "emit('Executed.', 'rf-exec')\n",
+        encoding="utf-8",
+    )
+    (rf_bins / "claude").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        f"with open({str(rev_log)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'prompt': prompt}) + '\\n')\n"
+        "out = 'Reviewed.\\nHARNESS_REVIEW: PASS'\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'rf-rev'}), flush=True)\n"
+        "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
+        "print(json.dumps({'type': 'result', 'session_id': 'rf-rev', 'is_error': False, 'result': out}), flush=True)\n",
+        encoding="utf-8",
+    )
+    for fake in rf_bins.iterdir():
+        fake.chmod(0o755)
+
+    rf_planner = StageConfig(name="Planner", provider="codex", model="gpt-6.3-astra", effort="xhigh", mode="plan", sandbox="read-only")
+    rf_exec = StageConfig(name="Executor", provider="agy", model="gemini-4-neon-xhigh", effort="xhigh", mode="exec", sandbox="workspace-write")
+    rf_review = StageConfig(name="Reviewer", provider="claude", model="opus", effort="max", mode="review", sandbox="workspace-write")
+    rf_cfg = HarnessConfig(
+        readonly_sandbox="off",
+        workspace_dir=main_repo,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        land_wait_s=30.0,
+        cli_commands={name: str(rf_bins / name) for name in ("codex", "agy", "claude")},
+        pipelines={"rf-tree": [rf_planner, rf_exec, rf_review]},
+    )
+    rf_orch = HarnessOrchestrator(
+        rf_cfg,
+        AccountPool(rf_cfg.state_dir / "accounts.json", auth_root=rf_cfg.state_dir / "auth"),
+        SessionStore(rf_cfg.sessions_state_path),
+    )
+    rf_wt_root = dev / ".hermes-worktrees"
+    rf_lander = _RfLander(rf_cfg.land_queue_dir, main_repo, td_p / "land-tmp").start()
+
+    def _rf_origin(path: str) -> str:
+        return _g(origin, "show", f"v3.3:{path}").stdout
+
+    def _rf_reqs(slug: str) -> list[dict]:
+        return [req for req in rf_lander.seen if req.get("session") == slug]
+
+    def _rf_logs(path: Path, needle: str) -> list[str]:
+        if not path.is_file():
+            return []
+        rows = [json.loads(line)["prompt"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [row for row in rows if needle in row]
+
+    def _rf_parents(sha: str) -> list[str]:
+        return _g(main_repo, "rev-list", "--parents", "-n1", sha).stdout.split()[1:]
+
+    try:
+        # A: a real conflict, resolved in the same turn and landed.
+        t1 = _rf_base_push("app.py", "one\nbase-two\nthree\n", "base: line 2")
+        a_r, a_c, a_e = _iso_turn(rf_orch, "rf-tree", "rf-a", "FEATURE=ra EDIT2")
+        a_reqs = _rf_reqs("rf-a")
+        check(
+            "conflict -> rebuilt on the newest origin/v3.3 -> resolved -> landed in the same turn",
+            not a_e and "⚠ Conflict with v3.3" in a_c and "↻ Rebuilt hermes/rf-a on origin/v3.3" in a_c
+            and "1 conflicted file(s): app.py" in a_c and "✓ Landed on v3.3" in a_c
+            and a_c.index("⚠ Conflict with v3.3") < a_c.index("↻ Rebuilt") < a_c.index("✓ Landed on v3.3"),
+            a_c[-1500:] + repr(a_e),
+        )
+        check(
+            "the re-land is one commit on the newest tip: fork = tip, single parent, no merges on v3.3",
+            len(a_reqs) == 2 and a_reqs[1]["fork_sha"] == t1 and _rf_parents(a_reqs[1]["head_sha"]) == [t1]
+            and _g(origin, "rev-list", "--merges", "v3.3").stdout.strip() == "",
+            repr([(r["fork_sha"][:7], r["head_sha"][:7]) for r in a_reqs]),
+        )
+        check(
+            "both sides survive on v3.3 (base line 2 + the chat's line 2 + its new file), no markers",
+            _rf_origin("app.py") == "one\nbase-two\nchat-two\nthree\n" and _rf_origin("ra.txt") == "ra\n",
+            repr(_rf_origin("app.py")),
+        )
+        a_rec = rf_orch.sessions.get("rf-a")
+        check(
+            "the old head is kept as refs/hermes-prefork/<chat>/1 and the rebuild state is cleared on landing",
+            _g(main_repo, "rev-parse", "refs/hermes-prefork/rf-a/1").stdout.strip() == a_reqs[0]["head_sha"]
+            and a_rec.get("last_land_status") == "landed" and not a_rec.get("refork_tip"),
+            repr({k: a_rec.get(k) for k in ("last_land_status", "refork_tip", "refork_backup")}),
+        )
+        a_exec = _rf_logs(agy_log, "Files with conflict markers")
+        a_rev = _rf_logs(rev_log, "relative to origin/v3.3")
+        check(
+            "the resolve Executor is told which files conflict and how; the Reviewer checks against the new tip",
+            len(a_exec) == 1 and "app.py" in a_exec[0] and "Do not commit, merge, rebase" in a_exec[0]
+            and "refs/hermes-prefork/rf-a/1" in a_exec[0]
+            and len(a_rev) == 1 and "dropped or reverted" in a_rev[0],
+            f"{len(a_exec)} {len(a_rev)}",
+        )
+
+        # B: the Executor leaves the markers -> never lands; markers committed by a FAIL commit
+        # still block a later turn (since the fork, not only vs HEAD); a turn that resolves lands.
+        t2 = _rf_base_push("app.py", "one\nbase-two\nchat-two\nbase-three\n", "base: line 3")
+        b_r, b_c, b_e = _iso_turn(rf_orch, "rf-tree", "rf-b", "FEATURE=rb EDIT3 NO_RESOLVE")
+        b_reqs = _rf_reqs("rf-b")
+        check(
+            "unresolved markers after a rebuild force FAIL: pushed as a branch, v3.3 never gets markers",
+            "↻ Rebuilt hermes/rf-b" in b_c and "conflict markers left in app.py" in b_c and "↳ Pushed branch hermes/rf-b" in b_c
+            and len(b_reqs) == 2 and b_reqs[1]["verdict"] == "FAIL" and b_reqs[1]["fork_sha"] == t2
+            and "<<<<<<<" not in _rf_origin("app.py") and _g(origin, "rev-parse", "v3.3").stdout.strip() == t2,
+            b_c[-1200:],
+        )
+        b2_r, b2_c, b2_e = _iso_turn(rf_orch, "rf-tree", "rf-b", "FEATURE=rb2 NO_RESOLVE")
+        check(
+            "markers an earlier FAIL commit kept still block a later turn that never touched the file",
+            "conflict markers left in app.py" in b2_c and len(_rf_reqs("rf-b")) == 3
+            and _rf_reqs("rf-b")[2]["verdict"] == "FAIL" and _g(origin, "rev-parse", "v3.3").stdout.strip() == t2,
+            b2_c[-800:],
+        )
+        b3_r, b3_c, b3_e = _iso_turn(rf_orch, "rf-tree", "rf-b", "FEATURE=rb3")
+        check(
+            "the next turn's Executor is told about the open markers, resolves them and the chat lands",
+            "✓ Landed on v3.3" in b3_c and _rf_origin("app.py") == "one\nbase-two\nchat-two\nbase-three\nchat-three\n"
+            and all(_rf_origin(f) == f[:-4] + "\n" for f in ("rb.txt", "rb2.txt", "rb3.txt"))
+            and len(_rf_logs(agy_log, "FEATURE=rb3")) == 1 and "Files with conflict markers" in _rf_logs(agy_log, "FEATURE=rb3")[0],
+            b3_c[-800:] + repr(_rf_origin("app.py")),
+        )
+
+        # C: the lander says conflict, the merge onto the tip is clean -> Reviewer only, then lands.
+        rf_lander.force_once.add("rf-c")
+        c_r, c_c, c_e = _iso_turn(rf_orch, "rf-tree", "rf-c", "FEATURE=rc")
+        c_reqs = _rf_reqs("rf-c")
+        tip_c = c_reqs[1]["fork_sha"] if len(c_reqs) > 1 else ""
+        check(
+            "a clean rebuild skips the Executor: only the Reviewer runs again, then it lands",
+            "↻ Rebuilt hermes/rf-c" in c_c and ": no conflicts" in c_c and "✓ Landed on v3.3" in c_c
+            and len(_rf_logs(agy_log, "FEATURE=rc")) == 1 and len(_rf_logs(rev_log, "FEATURE=rc")) == 2
+            and len(c_reqs) == 2 and _rf_parents(c_reqs[1]["head_sha"]) == [tip_c] and _rf_origin("rc.txt") == "rc\n",
+            c_c[-800:],
+        )
+
+        # D: everything the chat changed is already on v3.3 -> nothing to land, branch on the tip.
+        t4 = _rf_base_push("notes.txt", "same\n", "base: notes")
+        rf_lander.force_once.add("rf-d")
+        d_r, d_c, d_e = _iso_turn(rf_orch, "rf-tree", "rf-d", "SAME_NOTES")
+        d_rec = rf_orch.sessions.get("rf-d")
+        d_wt = rf_wt_root / "rf-d"
+        check(
+            "a rebuild that changes nothing vs the tip: reported as already on v3.3, no second request",
+            "✓ Nothing left to land: everything this chat changed is already on v3.3" in d_c
+            and len(_rf_reqs("rf-d")) == 1 and d_rec.get("last_land_status") == "landed" and d_rec.get("landed_sha") == t4
+            and _g(d_wt, "rev-parse", "HEAD").stdout.strip() == t4 and not _g(d_wt, "status", "--porcelain").stdout.strip(),
+            d_c[-600:] + repr({k: d_rec.get(k) for k in ("last_land_status", "landed_sha")}),
+        )
+
+        # E: refork_rounds = 0 keeps the old behaviour; the next turn (re-enabled) rebuilds first.
+        t5 = _rf_base_push("app.py", "base-one\nbase-two\nchat-two\nbase-three\nchat-three\n", "base: line 1")
+        rf_cfg.refork_rounds = 0
+        try:
+            e_r, e_c, e_e = _iso_turn(rf_orch, "rf-tree", "rf-e", "FEATURE=re EDIT1")
+        finally:
+            rf_cfg.refork_rounds = 2
+        check(
+            "refork_rounds 0: a conflict is only pushed as a branch (no rebuild)",
+            "⚠ Conflict with v3.3" in e_c and "Rebuilt" not in e_c and len(_rf_reqs("rf-e")) == 1
+            and rf_orch.sessions.get("rf-e").get("last_land_status") == "conflict",
+            e_c[-600:],
+        )
+        e2_r, e2_c, e2_e = _iso_turn(rf_orch, "rf-tree", "rf-e", "FEATURE=re2")
+        e_reqs = _rf_reqs("rf-e")
+        check(
+            "a conflict left from an earlier turn is rebuilt before the next turn's stages, which resolve and land it",
+            "↻ Rebuilt hermes/rf-e on origin/v3.3" in (e2_r + e2_c) and "✓ Landed on v3.3" in e2_c
+            and len(e_reqs) == 2 and e_reqs[1]["fork_sha"] == t5 and _rf_parents(e_reqs[1]["head_sha"]) == [t5]
+            and _rf_origin("app.py").startswith("base-one\nchat-one\n") and _rf_origin("re2.txt") == "re2\n",
+            e2_c[-800:] + repr(_rf_origin("app.py")),
+        )
+
+        # F: the resolve Executor fails -> back to the rebuilt state, nothing committed; next turn lands.
+        _rf_base_push("app.py", _rf_origin("app.py").replace("chat-two", "base-f-two"), "base: the chat-two line")
+        f_r, f_c, f_e = _iso_turn(rf_orch, "rf-tree", "rf-f", "FEATURE=rf1 SWAP=chat-two:f-two RESOLVE_FAIL")
+        f_wt = rf_wt_root / "rf-f"
+        check(
+            "a failed resolve round leaves the rebuilt (uncommitted) work in place and commits nothing",
+            "✗ Resolving the rebuild conflicts failed" in f_c and "rebuilt work stays uncommitted" in f_c
+            and len(_rf_reqs("rf-f")) == 1 and rf_orch.sessions.get("rf-f").get("last_land_status") == "reforked"
+            and "<<<<<<<" in (f_wt / "app.py").read_text(encoding="utf-8"),
+            f_c[-900:],
+        )
+        f2_r, f2_c, f2_e = _iso_turn(rf_orch, "rf-tree", "rf-f", "FEATURE=rf2")
+        check(
+            "the next turn finishes the rebuild and lands it",
+            "✓ Landed on v3.3" in f2_c and "<<<<<<<" not in _rf_origin("app.py") and _rf_origin("rf2.txt") == "rf2\n"
+            and _rf_origin("rf1.txt") == "rf1\n",
+            f2_c[-800:],
+        )
+
+        # G: a binary conflict: the base's version stays, the Executor is told where the chat's is.
+        _rf_base_push("img.bin", b"\x00\x01BASE", "base: image")
+        g_r, g_c, g_e = _iso_turn(rf_orch, "rf-tree", "rf-g", "FEATURE=rg BIN")
+        g_exec = _rf_logs(agy_log, "could not merge line by line")
+        check(
+            "binary conflict: base version kept, Executor told `git show <prefork ref>:<path>`, then lands",
+            "↻ Rebuilt hermes/rf-g" in g_c and "✓ Landed on v3.3" in g_c
+            and _g(origin, "cat-file", "-p", "v3.3:img.bin").stdout == "\x00\x01BASE" and _rf_origin("rg.txt") == "rg\n"
+            and len(g_exec) == 1 and "img.bin" in g_exec[0] and "git show refs/hermes-prefork/rf-g/1:<path>" in g_exec[0],
+            g_c[-800:],
+        )
+
+        # H: the box's origin/v3.3 went back behind the chat's fork -> never rebuilt on it.
+        rf_lander.force_once.add("rf-h")
+        rf_lander.rewind_once.add("rf-h")
+        h_r, h_c, h_e = _iso_turn(rf_orch, "rf-tree", "rf-h", "FEATURE=rh")
+        check(
+            "a base ref that went back behind the fork is never rebuilt on (would replay base commits)",
+            "⚠ Not rebuilding hermes/rf-h" in h_c and "does not contain the chat's fork point" in h_c
+            and "Rebuilt" not in h_c and len(_rf_reqs("rf-h")) == 1
+            and rf_orch.sessions.get("rf-h").get("last_land_status") == "conflict",
+            h_c[-600:],
+        )
+        _g(main_repo, "fetch", "origin", "v3.3")
+    finally:
+        rf_lander.close()
+
+
 # ---------------------------------------------------------------- Report
 
 failed = [r for r in results if not r[1]]
