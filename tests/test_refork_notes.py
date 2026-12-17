@@ -10,7 +10,13 @@ Covers the notes / prompts / blockers part of the rebuild (round 2, builder C):
 * The note in parallel-branch stage prompts (``_build_stage_prompt``), one Executor instead of
   parallel branches or fan-out while a rebuild has not landed.
 * ``_landing_blockers``: files the rebuild marked stay blockers until each changed since the
-  rebuild and holds no marker run (custom ``conflict-marker-size`` too).
+  rebuild and holds no marker line beyond its own versions (``landing.refork_open_conflicts``):
+  one marker kind alone counts (a half-resolved conflict, a leftover diff3 ``|||||||`` section,
+  a lone ``=======``), longer runs too, while marker-like lines the base's version of the file
+  has or the chat's own change added (a documented example, a heading underline) never block;
+  the versions are read without the shared repository's replace refs. The note never tells
+  agents to delete such lines, and ``classify_conflicts`` keeps a one-side version that holds
+  them as base_deleted / chat_deleted.
 
 Self-contained: real git repositories, fake CLIs and a fake host lander in temp dirs.
 """
@@ -409,6 +415,217 @@ with tempfile.TemporaryDirectory(prefix="rfn_unit_") as td:
     (info / "info" / "attributes").write_text("", encoding="utf-8")
 
 
+# ---------------------------------------------------------------- 1b. Which marker lines keep a rebuilt file open
+# (round-2 findings: a half-resolved conflict and a leftover diff3 `|||||||` section passed every
+# blocker; a file whose own versions hold marker-like lines blocked forever, the note told agents
+# to delete them, and classify_conflicts called a kept version with such lines a text conflict)
+
+L = landing.leftover_markers
+check(
+    "leftover_markers: one marker kind alone counts, `|||||||` and a lone `=======` too; CRLF and longer runs; "
+    "6-character runs, mid-line runs and `=======` with a label never",
+    L(b"a\n>>>>>>> x\n", b"") == [b">>>>>>> x"] and L(b"<<<<<<< x\n", b"") == [b"<<<<<<< x"]
+    and L(b"||||||| abc\nold\n", b"") == [b"||||||| abc"] and L(b"a\n=======\nb\n", b"") == [b"======="]
+    and L(b"<<<<<<<\r\n", b"") == [b"<<<<<<<"] and L(b"|" * 32 + b" s\n", b"") == [b"|" * 32 + b" s"]
+    and L(b"<<<<<< a\n>>>>>> b\nx <<<<<<< y\n======= z\n", b"") == [],
+    repr(L(b"a\n=======\nb\n", b"")),
+)
+check(
+    "leftover_markers: the base's own lines and the chat's net additions are allowed, by count; binary never",
+    L(b"<<<<<<< HEAD\n=======\n>>>>>>> f\n", b"x\n<<<<<<< HEAD\n=======\n>>>>>>> f\n") == []
+    and L(b"=======\n=======\n", b"=======\n") == [b"======="]
+    and L(b"=======\n=======\n", b"=======\n", b"t\n", b"t\n=======\n") == []
+    and L(b"=======\n=======\n", b"=======\n", b"=======\n", b"=======\n") == [b"======="]
+    and L(b"=======\n=======\n", b"=======\n", None, b"=======\n=======\n") == [b"======="]
+    and L(b"\x00<<<<<<< a\n>>>>>>> b\n", b"") == [],
+)
+
+EXAMPLE = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"
+with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
+    td_p = Path(td)
+    repo = td_p / "repo"
+    _g(td_p, "init", "--quiet", "-b", "v3.3", str(repo))
+
+    def _write(files: dict[str, str | None]) -> None:
+        for rel, text in files.items():
+            if text is None:
+                (repo / rel).unlink()
+            else:
+                (repo / rel).write_text(text, encoding="utf-8")
+        _g(repo, "add", "-A")
+
+    _write({
+        "doc.md": "# Resolving conflicts\nintro\n" + EXAMPLE + "end\n",
+        "app.py": "a\nb\nc\n",
+        "guide.rst": "Title\n=======\n\ntext\n",
+        "gone.md": "g1\n" + EXAMPLE,
+        "kept.md": "k1\n" + EXAMPLE,
+    })
+    _g(repo, "commit", "--quiet", "-m", "fork")
+    fork = _out(repo, "rev-parse", "HEAD")
+    _g(repo, "switch", "--quiet", "-c", "chat")
+    _write({
+        "doc.md": "# Resolving conflicts\nintro chat\n" + EXAMPLE + "end\n",
+        "app.py": "a\nchat-b\nc\n",
+        "guide.rst": "Title\n=======\n\ntext chat\n\nNew part\n=========\n\nmore\n",
+        "gone.md": "g1 chat\n" + EXAMPLE,
+        "kept.md": None,
+    })
+    _g(repo, "commit", "--quiet", "-m", "chat")
+    head = _out(repo, "rev-parse", "HEAD")
+    _g(repo, "switch", "--quiet", "v3.3")
+    _write({
+        "doc.md": "# Resolving conflicts\nintro base\n" + EXAMPLE + "end\n",
+        "app.py": "a\nbase-b\nc\n",
+        "guide.rst": "Title\n=======\n\ntext base\n",
+        "gone.md": None,
+        "kept.md": "k1 base\n" + EXAMPLE,
+    })
+    _g(repo, "commit", "--quiet", "-m", "base")
+    tip = _out(repo, "rev-parse", "HEAD")
+    tree, conflicts, err = landing.refork_tree(repo, tip, head, fork)
+    text_paths, other, unknown, cerr = landing.classify_conflicts(repo, fork, tip, head, tree, conflicts)
+    check(
+        "classify_conflicts: a deleted-on-one-side file whose kept version holds a conflict example is still "
+        "base_deleted / chat_deleted, never a text conflict; real text conflicts are text",
+        not err and not cerr and sorted(text_paths) == ["app.py", "doc.md", "guide.rst"] and not unknown
+        and sorted(other, key=lambda i: i["path"]) == [
+            {"path": "gone.md", "kind": "base_deleted"}, {"path": "kept.md", "kind": "chat_deleted"},
+        ],
+        f"{err!r} {cerr!r} {text_paths!r} {other!r} {unknown!r}",
+    )
+    wt = td_p / "wt"
+    _g(repo, "worktree", "add", "--quiet", "-b", "hermes/rfm", str(wt), tip)
+    landing.restore_worktree_state(wt, tree)
+    merged = {rel: (wt / rel).read_text(encoding="utf-8") for rel in ("app.py", "doc.md", "guide.rst")}
+    cfg = HarnessConfig(
+        readonly_sandbox="off", workspace_dir=repo, state_dir=td_p / "state", worktree_isolation=True,
+        land_mode="auto", pipelines={"x": [StageConfig(name="Executor", provider="agy", model="m", mode="exec")]},
+    )
+    orch = _orch(cfg)
+    sid = "rfm"
+    turn = _ChatTurn(
+        session_id=sid, slug=sid, branch="hermes/rfm", worktree_path=wt, main_dir=repo, cwd=wt,
+        base_branch="v3.3", in_worktree=True, fork_sha=tip, turn_start_sha=tip,
+    )
+    orch.sessions.update(
+        sid, base_branch="v3.3", branch="hermes/rfm", worktree=str(wt), fork_sha=tip, last_land_status="reforked",
+        refork_state="applied", refork_head=head, refork_tip=tip, refork_from=fork, refork_tree=tree,
+        refork_backup="refs/hermes-prefork/rfm/1", refork_backup_sha=head, refork_conflicts=json.dumps(text_paths),
+        refork_other=json.dumps(other), refork_last=f"{head}:{tip}",
+    )
+
+    def _open() -> dict[str, str]:
+        return dict(orch._refork_open_conflicts(turn, orch.sessions.get(sid)))
+
+    def _put(rel: str, text: str) -> None:
+        (wt / rel).write_text(text, encoding="utf-8")
+
+    def _drop(rel: str, *starts: str) -> str:
+        """The merged file without its lines that start with any of ``starts``."""
+        return "".join(line for line in merged[rel].splitlines(keepends=True) if not line.startswith(starts))
+
+    check(
+        "every rebuilt text conflict starts open (git's diff3 markers are labelled with commit SHAs)",
+        _open() == {"app.py": "conflict markers left", "doc.md": "conflict markers left",
+                    "guide.rst": "conflict markers left"}
+        and f"<<<<<<< {tip}" in merged["app.py"] and f"||||||| {fork}" in merged["app.py"],
+        repr(_open()) + merged["app.py"],
+    )
+    _put("doc.md", "# Resolving conflicts\nintro base and chat\n" + EXAMPLE + "end\n")
+    _put("guide.rst", "Title\n=======\n\ntext base and chat\n\nNew part\n=========\n\nmore\n")
+    opened = _open()
+    check(
+        "resolved files keep the conflict example the base's version has and the heading underline the chat "
+        "added: never a blocker (they used to block the chat forever)",
+        "doc.md" not in opened and "guide.rst" not in opened and "app.py" in opened,
+        repr(opened),
+    )
+    half = {
+        "only `>>>>>>>` deleted (half resolved)": _drop("app.py", ">>>>>>>"),
+        "only the opening line left": _drop("app.py", "|||||||", "=======", ">>>>>>>"),
+        "only the closing line left": _drop("app.py", "<<<<<<<", "|||||||", "======="),
+        "the diff3 `|||||||` section left": _drop("app.py", "<<<<<<<", "=======", ">>>>>>>"),
+        "a lone `=======` left": _drop("app.py", "<<<<<<<", "|||||||", ">>>>>>>"),
+    }
+    still = {}
+    for label, text in half.items():
+        _put("app.py", text)
+        still[label] = _open().get("app.py", "")
+        blk = [b for b in orch._landing_blockers(turn, [], tip) if b.startswith("conflicts from the rebuild")]
+        still[label] += " | " + (blk[0] if blk else "")
+    check(
+        "a half-resolved conflict stays open and a landing blocker: one marker kind alone, a leftover "
+        "`|||||||` section, a lone `=======`",
+        all(v.startswith("conflict markers left | conflicts from the rebuild on v3.3 not resolved in app.py "
+                         "(conflict markers left)") for v in still.values()),
+        repr(still),
+    )
+    _put("doc.md", "# Resolving conflicts\nintro base and chat\n" + EXAMPLE.replace("=======\n", "=======\n=======\n") + "end\n")
+    check(
+        "a separator git wrote, left in a file whose own example has one, still counts (by count)",
+        _open().get("doc.md") == "conflict markers left",
+        repr(_open()),
+    )
+    _put("doc.md", "# Resolving conflicts\nintro base and chat\n" + EXAMPLE + "end\n")
+    # An agent swaps, through a replace ref, the base's app.py blob for one holding git's marker lines.
+    base_blob = _out(repo, "rev-parse", f"{tip}:app.py")
+    fake = _g(repo, "hash-object", "-w", "--stdin", input_text=merged["app.py"]).stdout.strip()
+    _g(repo, "replace", base_blob, fake)
+    _put("app.py", half["only `>>>>>>>` deleted (half resolved)"])
+    seen_base = _g(wt, "cat-file", "blob", f"{tip}:app.py").stdout
+    armed = seen_base == merged["app.py"] and landing.leftover_markers(
+        (wt / "app.py").read_bytes(), seen_base.encode()
+    ) == []
+    replaced_open = _open().get("app.py")
+    _g(repo, "replace", "-d", base_blob)
+    check(
+        "the versions are read without the shared repository's replace refs (an agent cannot make git's markers "
+        "look like the base's own lines)",
+        armed and replaced_open == "conflict markers left",
+        f"armed={armed} {replaced_open!r}",
+    )
+    _put("app.py", "a\nbase-b\nchat-b\nc\n")
+    check("every conflict resolved, examples kept: nothing open", _open() == {}, repr(_open()))
+
+    exec_note = orch._refork_note(turn, "exec")
+    _put("app.py", merged["app.py"])
+    exec_open = orch._refork_note(turn, "exec")
+    review_note = orch._refork_note(turn, "review")
+    check(
+        "the note says which marker lines to remove (the four git wrote and the started-from section) and to keep "
+        "marker-like lines the file's own versions have; never 'remove every marker line'",
+        "remove every marker line" not in exec_open and "remove each of those four marker lines" in exec_open
+        and "between `|||||||` and `=======`" in exec_open and "are part of the file: keep them" in exec_open
+        and "app.py (conflict markers left)" in exec_open and "Files with conflict markers" not in exec_note,
+        exec_open,
+    )
+    check(
+        "the Reviewer's FAIL rule is about marker lines the rebuild added, a lone `|||||||`/`=======` included; "
+        "the file's own marker-like lines are content",
+        "FAIL if a conflict marker line the rebuild added is left (also a lone `|||||||` or `=======` line" in review_note
+        and "already has are content" in review_note and "FAIL if any conflict marker line is left" not in review_note,
+        review_note,
+    )
+    check(
+        "the note says the base deleted a file whose kept version holds a conflict example (not 'markers left')",
+        "`gone.md`: origin/v3.3 deleted it and this chat had modified it" in exec_open
+        and "`kept.md`: this chat deleted it and origin/v3.3 modified it" in exec_open,
+        exec_open,
+    )
+    # Nothing of the chat's work left (an Executor reset everything): the Reviewer is told so.
+    _g(wt, "reset", "--quiet", "--hard")
+    _g(wt, "clean", "--quiet", "-fd")
+    empty_review = orch._refork_note(turn, "review")
+    check(
+        "with nothing of the chat's work left in the worktree the Reviewer is told to PASS only if that is right",
+        f"Nothing of this chat's work is left in the worktree: the resolution kept origin/v3.3's version everywhere "
+        f"(the chat's work is commit {head})" in empty_review and "FAIL if it silently loses this chat's work" in empty_review
+        and "Nothing of this chat's work" not in orch._refork_note(turn, "exec"),
+        empty_review,
+    )
+
+
 # ---------------------------------------------------------------- 2. End to end: parallel stages, fan-out, blockers
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_lander import ContractLander as _MiniLander  # noqa: E402  (the real lander's answers)
@@ -427,6 +644,14 @@ def _turn(orch: HarnessOrchestrator, model: str, session: str, text: str) -> tup
             errors.append(delta.error_text)
     return "".join(reasoning), "".join(content), errors
 
+
+DOC_EXAMPLE = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n"
+DOC_BASE = "# Resolving conflicts\nintro base\n" + DOC_EXAMPLE + "end\n"
+DOC_FIXED = "# Resolving conflicts\nintro base and chat\n" + DOC_EXAMPLE + "end\n"
+DOC_MERGED = (
+    "# Resolving conflicts\n<<<<<<< origin\nintro base\n||||||| fork\nintro\n=======\nintro chat\n>>>>>>> chat\n"
+    + DOC_EXAMPLE + "end\n"
+)
 
 with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
     td_p = Path(td)
@@ -503,7 +728,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
         "        if mode != 'base':\n"
         "            out.append(line)\n"
         "    path.write_text('\\n'.join(out), encoding='utf-8')\n"
-        "if note:\n"
+        "if note and 'HALFDOC' not in req:\n"
         "    for f in subprocess.run(['git', 'ls-files', '-mo', '--exclude-standard'], capture_output=True, text=True).stdout.split():\n"
         "        p = Path(f)\n"
         "        try:\n"
@@ -514,6 +739,11 @@ with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
         "            resolve(p)\n"
         "if 'FIXSMD' in req:\n"
         "    Path('s.md').write_text('x\\nbase\\nchat\\n', encoding='utf-8')\n"
+        "if 'HALFDOC' in req:\n"
+        "    p = Path('doc.md')\n"
+        "    p.write_text(''.join(l for l in p.read_text(encoding='utf-8').splitlines(True) if l != '>>>>>>> chat\\n'), encoding='utf-8')\n"
+        "if 'FIXDOC' in req:\n"
+        f"    Path('doc.md').write_text({DOC_FIXED!r}, encoding='utf-8')\n"
         "target = Path(branch.lower()) / (feature + '.txt') if branch else Path('single_' + feature + '.txt')\n"
         "target.parent.mkdir(parents=True, exist_ok=True)\n"
         "target.write_text(feature + '\\n', encoding='utf-8')\n"
@@ -715,6 +945,29 @@ with tempfile.TemporaryDirectory(prefix="rfn_e2e_") as td:
             "✓ Landed on v3.3" in ck3 and _origin("s.md") == "x\nbase\nchat\n" and _origin("single_k2.txt") == "k2\n"
             and any("s.md (unchanged since the rebuild)" in r["prompt"] for r in _logs(exec_log, feature="k3")),
             ck3[-800:],
+        )
+
+        # D. A conflicted file whose base version documents a conflict example: half resolved it
+        # never lands; resolved with the example kept, it lands (it used to block forever).
+        _turn(orch, "fan", "rfn-doc", "FEATURE=d1")
+        _base_push("doc.md", DOC_BASE)
+        _simulate_rebuild("rfn-doc", {"doc.md": DOC_MERGED}, ["doc.md"], [])
+        rd2, cd2, ed2 = _turn(orch, "fan", "rfn-doc", "FEATURE=d2 HALFDOC")
+        check(
+            "a half-resolved conflict (only its `>>>>>>>` line removed) forces FAIL: pushed, never landed",
+            "Verdict forced to FAIL" in cd2
+            and "conflicts from the rebuild on v3.3 not resolved in doc.md (conflict markers left)" in cd2
+            and _origin("doc.md") == DOC_BASE and _origin("single_d2.txt") == "",
+            cd2[-800:],
+        )
+        rd3, cd3, ed3 = _turn(orch, "fan", "rfn-doc", "FEATURE=d3 FIXDOC")
+        d3_exec = _logs(exec_log, feature="d3")
+        check(
+            "resolved with the base's documented conflict example kept, the chat lands (example intact)",
+            "✓ Landed on v3.3" in cd3 and "Verdict forced to FAIL" not in cd3 and _origin("doc.md") == DOC_FIXED
+            and _origin("single_d3.txt") == "d3\n"
+            and any("are part of the file: keep them" in r["prompt"] for r in d3_exec),
+            cd3[-800:],
         )
     finally:
         lander.close()
