@@ -176,6 +176,7 @@ test_env: {}
 # Executor resolves the conflicts, the Reviewer checks the result against that base and it is
 # landed again: up to refork_rounds times per turn (0 = off). Held branches, rejected pushes and
 # answers of an older lander (no reason) are never rebuilt.
+# In-turn rounds need exactly one single-branch review stage; otherwise the next turn finishes it.
 refork_rounds: 2
 
 # Binary names or absolute paths for each native coding CLI inside the runtime environment.
