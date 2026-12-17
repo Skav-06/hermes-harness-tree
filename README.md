@@ -282,7 +282,12 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    conflicted files (skipped when nothing conflicted), the Reviewer reviews the whole change against
    the new base, the harness tests run and the commit is landed again, up to `refork_rounds` times; a
    round that would rebuild the same tree as the last one stops. Conflicted text files stay landing
-   blockers until each changed since the rebuild and has no marker run of any length. When the
+   blockers until each changed since the rebuild and has no conflict marker line left beyond what
+   its own versions hold: any `<<<<<<<`, `|||||||`, `=======` or `>>>>>>>` line (or longer run),
+   one kind alone too (a half-resolved conflict, a leftover diff3 section), counted against the
+   base's version of the file plus what the chat's own change added, read without the shared
+   repository's replace refs. A documented conflict example or a heading underline the file
+   legitimately has never blocks, and the agents are told to keep such lines. When the
    squash adds nothing to the lander's base, the branch is pointed at it and the chat is recorded as
    landed there. If the conflict answer arrives after the turn stopped waiting, the chat's next turn
    that runs a writing stage rebuilds the branch first. The Planner, Executor and Reviewer (also in
@@ -308,7 +313,12 @@ With `worktree_isolation: true` (and `workspace_dir` a git checkout):
    `continue` runs the tree on it (the gate never just answers it), and `status`, retries and the gate
    say so. Rebuilt files that the newest base's ignore rules hide are staged with `git add -f`, so they
    are reviewed and committed. A resolution that keeps the base's version everywhere ends as
-   `rebuilt_empty` (nothing to land; the message names the chat's old head).
+   `rebuilt_empty` (nothing to land; the message names the chat's old head), but only after a
+   Reviewer passed exactly that state with no landing blocker (an in-turn round runs its Reviewer
+   even when nothing is left). Otherwise (an agent's `reset --hard`, `checkout -- .` or `stash`)
+   the rebuilt files go back into the worktree as the rebuild left them and the rebuild stays
+   pending. Crash recovery decides 'already on the base' from the base's real tree, as the plan
+   does (no replace ref or commit-graph file an agent wrote).
 6. **Cleanup.** When a new chat worktree is created, worktrees of chats idle for more than 14 days
    whose work landed and whose tree is clean are removed together with their local branch. Dirty or
    unlanded worktrees are never deleted. The harness never runs `git worktree prune`.
