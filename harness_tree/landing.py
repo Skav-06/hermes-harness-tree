@@ -14,6 +14,7 @@ orchestrator in ``pipeline.py`` decides when to call it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from .gitsafe import git_cmd, git_env
 
@@ -593,8 +594,11 @@ def _unquote_git_path(raw: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-_MARKER_OPEN_RE = re.compile(r"^\+<{7}(?:[ \t].*)?$")
-_MARKER_CLOSE_RE = re.compile(r"^\+>{7}(?:[ \t].*)?$")
+# A conflict marker is a run of seven or more ``<`` / ``>`` at the start of a line, alone or
+# before a label: ``conflict-marker-size`` (a .gitattributes or $GIT_DIR/info/attributes line an
+# agent can write) makes git write longer runs.
+_MARKER_OPEN_RE = re.compile(r"^\+<{7,}(?:[ \t].*)?\r?$")
+_MARKER_CLOSE_RE = re.compile(r"^\+>{7,}(?:[ \t].*)?\r?$")
 
 
 def conflict_marker_paths(cwd: Path, since: str = "") -> list[str]:
@@ -649,36 +653,153 @@ def file_digest(path: Path) -> str:
 
 PREFORK_REF_PREFIX = "refs/hermes-prefork/"
 _PREFORK_KEEP = 5
-_LINE_OPEN_RE = re.compile(r"^<{7}(?:[ \t].*)?$", re.MULTILINE)
-_LINE_CLOSE_RE = re.compile(r"^>{7}(?:[ \t].*)?$", re.MULTILINE)
+_LINE_OPEN_RE = re.compile(r"^<{7,}(?:[ \t].*)?\r?$", re.MULTILINE)
+_LINE_CLOSE_RE = re.compile(r"^>{7,}(?:[ \t].*)?\r?$", re.MULTILINE)
 
 
-def refork_tree(worktree: Path, tip: str, head: str) -> tuple[str, list[str], str]:
-    """Merge the chat's ``head`` onto ``tip`` in memory: (tree, conflicted paths, error).
+FULL_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# What a conflicted path that got no marker lines looks like in the rebuilt tree (see
+# ``classify_conflicts``): the base deleted it and the chat's version is in the tree, the chat
+# deleted it and the base's version is in the tree, or both sides have it and the base's version
+# is in the tree (binary files, symlinks).
+REFORK_OTHER_KINDS = ("base_deleted", "chat_deleted", "binary")
 
-    Nothing in the worktree, index or refs changes. git picks the merge base itself (the
-    newest commit both histories share), so base commits an honest merge already brought into
-    the chat are not replayed as the chat's own change. Conflicted text files carry diff3
-    markers in the tree; for binary and modify/delete conflicts git keeps one side (for a
-    binary file, ``tip``'s) without markers.
+
+def is_full_sha(value: Any) -> bool:
+    return isinstance(value, str) and FULL_SHA_RE.fullmatch(value) is not None
+
+
+@contextlib.contextmanager
+def _object_store_git(worktree: Path) -> Iterator[Callable[..., subprocess.CompletedProcess] | None]:
+    """A git that sees only ``worktree``'s object store: none of its repository's config or attributes.
+
+    The shared repository's config, ``$GIT_DIR/info/attributes`` and the worktree's
+    ``.gitattributes`` are agent-writable: a merge driver there runs a command with the harness's
+    rights during a merge and decides the merged text without markers; ``conflict-marker-size``
+    changes the markers. The lander merges in a bare host-side mirror that reads none of them, so
+    git here runs with a throwaway empty bare ``GIT_DIR`` whose ``GIT_OBJECT_DIRECTORY`` is the
+    shared one (objects it writes, such as the merged tree, land in the shared repository).
+    It has no refs, so no ``refs/replace/*`` an agent wrote swaps an object's content, and it
+    reads no commit-graph file. Yields a runner ``git(*args, raw=False)``, or None when it
+    cannot be set up.
     """
-    proc = run_git(
-        worktree,
-        "-c",
-        "merge.conflictStyle=diff3",
-        "merge-tree",
-        "--write-tree",
-        "--name-only",
-        "--no-messages",
-        "-z",
-        tip,
-        head,
-    )
+    common = git_common_dir(worktree)
+    fmt_proc = run_git(worktree, "rev-parse", "--show-object-format")
+    fmt = fmt_proc.stdout.strip() if fmt_proc.returncode == 0 else ""
+    objects = common / "objects" if common is not None else None
+    if objects is None or not objects.is_dir() or fmt not in ("sha1", "sha256"):
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="harness-merge-") as tmp:
+        gitdir = Path(tmp) / "git"
+        init = run_git(Path(tmp), "init", "--quiet", "--bare", "--template=", f"--object-format={fmt}", str(gitdir))
+        if init.returncode != 0:
+            yield None
+            return
+        env = git_env()
+        for key in (
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_ATTR_SOURCE",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+        ):
+            env.pop(key, None)
+        env["GIT_DIR"] = str(gitdir)
+        env["GIT_OBJECT_DIRECTORY"] = str(objects)
+
+        def git(*args: str, raw: bool = False) -> subprocess.CompletedProcess:
+            # The object store's commit-graph files are agent-writable too, and git takes parents
+            # and root trees from them: read the commit objects themselves.
+            cmd = git_cmd("-c", f"core.attributesFile={os.devnull}", "-c", "core.commitGraph=false", *args)
+            try:
+                return subprocess.run(cmd, cwd=str(gitdir), capture_output=True, text=not raw, check=False, env=env)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                return subprocess.CompletedProcess(cmd, 127, b"" if raw else "", str(exc).encode() if raw else str(exc))
+
+        yield git
+
+
+def refork_facts(worktree: Path, base: str, merge_base: str, head: str) -> dict[str, Any] | None:
+    """What deciding a rebuild needs about the lander's ``base`` and ``from`` (``merge_base``) and
+    the chat's ``head``, read with ``_object_store_git`` (no replace refs, no commit-graph).
+
+    Keys: ``base_commit`` / ``from_commit`` / ``head_commit`` (each a commit in the object store;
+    the rest is only filled when all three are), ``from_in_head``, ``head_in_base``,
+    ``base_in_from`` (``base`` is ``from`` or older), ``held_by`` (a merge base of ``base`` and
+    ``head`` that is neither ``from`` nor older than it: the branch holds base commits newer than
+    ``from``; "?" when there is none) and ``base_tree``. A git error counts against the rebuild.
+    None when that git cannot be set up.
+    """
+    with _object_store_git(worktree) as git:
+        if git is None:
+            return None
+
+        def is_commit(sha: str) -> bool:
+            if not is_full_sha(sha):
+                return False
+            proc = git("cat-file", "-t", sha)
+            return proc.returncode == 0 and proc.stdout.strip() == "commit"
+
+        def ancestor(older: str, newer: str) -> int:  # 0 yes, 1 no, anything else: error
+            return git("merge-base", "--is-ancestor", older, newer).returncode
+
+        facts: dict[str, Any] = {
+            "base_commit": is_commit(base),
+            "from_commit": is_commit(merge_base),
+            "head_commit": is_commit(head),
+        }
+        if not (facts["base_commit"] and facts["from_commit"] and facts["head_commit"]):
+            return facts
+        facts["from_in_head"] = ancestor(merge_base, head) == 0
+        facts["head_in_base"] = ancestor(head, base) != 1
+        facts["base_in_from"] = base == merge_base or ancestor(base, merge_base) != 1
+        listed = git("merge-base", "--all", base, head)
+        bases = [line.strip() for line in listed.stdout.splitlines() if line.strip()] if listed.returncode == 0 else []
+        facts["held_by"] = (
+            next((mb for mb in bases if mb != merge_base and ancestor(mb, merge_base) != 0), "") if bases else "?"
+        )
+        tree = git("rev-parse", "--verify", "--quiet", f"{base}^{{tree}}")
+        facts["base_tree"] = tree.stdout.strip() if tree.returncode == 0 else ""
+        return facts
+
+
+def refork_tree(worktree: Path, base: str, head: str, merge_base: str) -> tuple[str, list[str], str]:
+    """``git merge-tree --write-tree --merge-base=<merge_base> <base> <head>``: (tree, conflicted paths, error).
+
+    The squash the lander computes for a land request: ``merge_base..head`` (the lander's
+    ``from``: the chat's fork, or its last landed head) applied onto ``base`` (the base commit
+    the lander compared against). Never git's own merge base: base commits the branch holds
+    would be dropped or replayed. Nothing in the worktree, index or refs changes; the merge runs
+    in a git that reads none of the shared repository's config or attributes (see
+    ``_object_store_git``). Conflicted text files carry diff3 markers in the tree; what other
+    conflicts leave there is sorted out by ``classify_conflicts``.
+    """
+    if not (is_full_sha(base) and is_full_sha(head) and is_full_sha(merge_base)):
+        return "", [], "merge-tree needs full commit SHAs"
+    with _object_store_git(worktree) as git:
+        if git is None:
+            return "", [], "could not set up a separate git for the merge"
+        proc = git(
+            "-c",
+            "merge.conflictStyle=diff3",
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            f"--merge-base={merge_base}",
+            base,
+            head,
+        )
     if proc.returncode not in (0, 1):
         return "", [], git_error(proc) or f"git merge-tree exited {proc.returncode}"
     parts = proc.stdout.split("\0")
     tree = parts[0].strip() if parts else ""
-    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tree):
+    if not is_full_sha(tree):
         return "", [], "git merge-tree printed no tree"
     conflicts: list[str] = []
     if proc.returncode == 1:
@@ -688,6 +809,91 @@ def refork_tree(worktree: Path, tip: str, head: str) -> tuple[str, list[str], st
         if not conflicts:
             return "", [], "git merge-tree reported a conflict without paths"
     return tree, conflicts, ""
+
+
+def _tree_entries(git: Callable[..., subprocess.CompletedProcess], tree: str, paths: list[str]) -> dict[str, tuple[str, str, str]] | None:
+    """``{path: (mode, type, object)}`` for the ``paths`` present in ``tree`` (None if ls-tree failed)."""
+    out: dict[str, tuple[str, str, str]] = {}
+    wanted = set(paths)
+    for start in range(0, len(paths), 200):
+        chunk = paths[start : start + 200]
+        proc = git("--literal-pathspecs", "ls-tree", "-z", tree, "--", *chunk)
+        if proc.returncode != 0:
+            return None
+        for row in proc.stdout.split("\0"):
+            meta, sep, name = row.partition("\t")
+            fields = meta.split()
+            if sep and len(fields) == 3 and name in wanted:
+                out[name] = (fields[0], fields[1], fields[2])
+    return out
+
+
+def has_marker_run(data: bytes) -> bool:
+    """True for text with an opening (``<<<<<<<``…) and a closing (``>>>>>>>``…) marker line."""
+    if b"\0" in data[:8192]:
+        return False
+    text = data.decode("utf-8", errors="replace")
+    return bool(_LINE_OPEN_RE.search(text) and _LINE_CLOSE_RE.search(text))
+
+
+def classify_conflicts(
+    worktree: Path, merge_base: str, base: str, head: str, tree: str, paths: list[str]
+) -> tuple[list[str], list[dict[str, str]], list[str], str]:
+    """Sort a rebuild's conflicted ``paths`` by what is actually in the merged ``tree``.
+
+    Returns (text paths whose merged file has marker lines, ``[{"path", "kind"}]`` for the
+    others, paths none of the kinds describes, error). Kinds, from the entries of ``merge_base``
+    (the lander's ``from``), ``base`` and ``head``:
+
+    * ``base_deleted``: the base deleted the file and the chat changed it; git left the chat's
+      version in the tree (so the base's deletion is undone unless someone acts).
+    * ``chat_deleted``: the chat deleted the file and the base changed it; the base's version is
+      in the tree (so the chat's deletion is lost unless someone acts).
+    * ``binary``: both sides have the file (binary files, symlinks); the base's version is in the
+      tree and the chat's is only in its old head.
+
+    Anything else (file/directory and rename conflicts, where git writes ``<path>~<commit>``
+    copies) is returned as not describable: the caller must not rebuild on such a tree.
+    """
+    with _object_store_git(worktree) as git:
+        if git is None:
+            return [], [], [], "could not set up a separate git for the merge"
+        entries: dict[str, dict[str, tuple[str, str, str]]] = {}
+        for name, rev in (("from", merge_base), ("base", base), ("head", head), ("tree", tree)):
+            listed = _tree_entries(git, rev, paths)
+            if listed is None:
+                return [], [], [], f"git ls-tree {rev[:12]} failed"
+            entries[name] = listed
+        text: list[str] = []
+        other: list[dict[str, str]] = []
+        unknown: list[str] = []
+        for path in paths:
+            merged = entries["tree"].get(path)
+            on_from = entries["from"].get(path)
+            on_base = entries["base"].get(path)
+            on_head = entries["head"].get(path)
+            if merged and merged[1] == "blob" and merged[0] in ("100644", "100755"):
+                blob = git("cat-file", "blob", merged[2], raw=True)
+                if blob.returncode != 0:
+                    return [], [], [], f"git cat-file {merged[2][:12]} failed"
+                if has_marker_run(blob.stdout):
+                    text.append(path)
+                    continue
+
+            def same(a: tuple[str, str, str] | None, b: tuple[str, str, str] | None) -> bool:
+                return a is not None and b is not None and a[0] == b[0] and a[2] == b[2]
+
+            if on_from and on_head and on_base is None and same(merged, on_head):
+                kind = "base_deleted"
+            elif on_from and on_base and on_head is None and same(merged, on_base):
+                kind = "chat_deleted"
+            elif on_base and on_head and merged and merged[1] == "blob" and same(merged, on_base):
+                kind = "binary"
+            else:
+                unknown.append(path)
+                continue
+            other.append({"path": path, "kind": kind})
+    return text, other, unknown, ""
 
 
 def tree_of(cwd: Path, rev: str) -> str:
@@ -718,17 +924,15 @@ def save_prefork_ref(worktree: Path, slug: str, head: str) -> tuple[str, str]:
 
 
 def marker_files(worktree: Path, paths: list[str]) -> list[str]:
-    """The ``paths`` whose current file text has a ``<<<<<<<`` and a ``>>>>>>>`` marker line."""
+    """The ``paths`` whose current file text has an opening and a closing marker line (``<<<<<<<``
+    and ``>>>>>>>``, or longer runs: see ``has_marker_run``)."""
     out: list[str] = []
     for path in paths:
         try:
             data = (worktree / path).read_bytes()
         except OSError:
             continue
-        if b"\0" in data[:8192]:
-            continue
-        text = data.decode("utf-8", errors="replace")
-        if _LINE_OPEN_RE.search(text) and _LINE_CLOSE_RE.search(text):
+        if has_marker_run(data):
             out.append(path)
     return out
 
