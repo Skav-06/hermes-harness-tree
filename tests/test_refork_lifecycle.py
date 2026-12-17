@@ -23,6 +23,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from pathlib import Path
 
@@ -84,13 +85,24 @@ from fake_lander import ContractLander  # noqa: E402
 class _ContractLander(ContractLander):
     """The host lander stand-in (tests/fake_lander.py: the real lander's decisions and result
     fields), plus ``force[session]``: content conflicts to answer for that chat's next PASS
-    requests (on today's base, with the contract's reason/base_sha/from_sha/refreshed)."""
+    requests (on today's base, with the contract's reason/base_sha/from_sha/refreshed), and
+    ``hold[session]``: how many of that chat's requests to answer before one is held until
+    ``release`` is set (a lander slower than ``land_wait_s``)."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.force: dict[str, int] = {}
+        self.hold: dict[str, int] = {}
+        self.release = threading.Event()
 
     def _process(self, req: dict) -> dict:
+        left = self.hold.get(req["session"])
+        if left is not None:
+            if left <= 0:
+                del self.hold[req["session"]]
+                self.release.wait(60)
+            else:
+                self.hold[req["session"]] = left - 1
         if req["mode"] == "auto" and req["verdict"] == "PASS" and self.force.get(req["session"], 0) > 0:
             self.force[req["session"]] -= 1
             return self.merge_conflict(req, "forced conflict")
@@ -102,8 +114,9 @@ class _Killed(BaseException):
 
 
 def _turn(orch: HarnessOrchestrator, model: str, session: str, text: str, *, history: list[str] | None = None,
-          chat_role: str = "") -> tuple[str, str, list[str], bool]:
-    """One request; ``history`` = earlier user messages (each followed by an assistant reply)."""
+          chat_role: str = "", cancel: threading.Event | None = None) -> tuple[str, str, list[str], bool]:
+    """One request; ``history`` = earlier user messages (each followed by an assistant reply);
+    ``cancel`` = the request's cancel event (Stop, or a graceful shutdown's)."""
     messages: list[dict] = []
     for old in history or []:
         messages.append({"role": "user", "content": old})
@@ -114,7 +127,7 @@ def _turn(orch: HarnessOrchestrator, model: str, session: str, text: str, *, his
     errors: list[str] = []
     killed = False
     try:
-        for delta in orch.run_stream(model, messages, session_id=session, chat_role=chat_role):
+        for delta in orch.run_stream(model, messages, session_id=session, chat_role=chat_role, cancel_event=cancel):
             if delta.reasoning:
                 reasoning.append(delta.reasoning)
             if delta.content:
@@ -226,6 +239,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         "            continue\n"
         "        out.append(line)\n"
         "    path.write_text('\\n'.join(out), encoding='utf-8')\n"
+        "fixed = []\n"
         "for f in subprocess.run(['git', 'ls-files'], capture_output=True, text=True).stdout.split():\n"
         "    p = Path(f)\n"
         "    try:\n"
@@ -234,6 +248,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         "        continue\n"
         "    if '\\n<<<<<<<' in '\\n' + text:\n"
         "        resolve(p)\n"
+        "        fixed.append(f)\n"
         "for sw in re.finditer(r'SWAP=([\\w.]+):([\\w-]+):([\\w-]+)', req):\n"
         "    p = Path(sw.group(1))\n"
         "    lines = p.read_text(encoding='utf-8').split('\\n')\n"
@@ -246,6 +261,11 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         "for m in re.finditer(r'LOG=(\\w+)', req):\n"
         "    Path('logs').mkdir(exist_ok=True)\n"
         "    Path('logs', m.group(1) + '.txt').write_text('log ' + m.group(1) + '\\n', encoding='utf-8')\n"
+        "if 'DETACH' in req and fixed:\n"
+        "    keep = {f: Path(f).read_text(encoding='utf-8') for f in fixed}\n"
+        "    subprocess.run(['git', '-c', 'advice.detachedHead=false', 'checkout', '-q', '-f', '--detach', 'HEAD~1'])\n"
+        "    for f, t in keep.items():\n"
+        "        Path(f).write_text(t, encoding='utf-8')\n"
         "emit('Executed.', 'rfl-exec')\n",
         encoding="utf-8",
     )
@@ -256,6 +276,8 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         f"with open({str(rev_log)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps({'prompt': prompt}) + '\\n')\n"
         "out = 'Reviewed.\\nHARNESS_REVIEW: PASS'\n"
+        "if 'switched the chat worktree' in prompt:\n"
+        "    out = 'Another branch was checked out.\\nHARNESS_REVIEW: FAIL — foreign checkout'\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'rfl-rev'}), flush=True)\n"
         "print(json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': out}}}), flush=True)\n"
         "print(json.dumps({'type': 'result', 'session_id': 'rfl-rev', 'is_error': False, 'result': out}), flush=True)\n",
@@ -803,6 +825,394 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             and "f15.txt" in p14 and head14 in p14 and f14 == "one\nbase-two-15\nchat-two\nthree\n"
             and _g(_wt("c-solo"), "rev-parse", "HEAD^").stdout.strip() == tip14,
             r14[-300:] + c14[-500:] + repr(e14) + repr(f14) + p14[-600:],
+        )
+
+        # ------------------------------------------------------------ round-3 sections: more files on the base
+        _base_push({f"f{n}.txt": "one\ntwo\nthree\n" for n in range(16, 26)}, "base: f16..f25")
+        _g(main_repo, "fetch", "--quiet", "origin", "+refs/heads/v3.3:refs/remotes/origin/v3.3")
+
+        def _rebuild_stage(sid: str, mode: str):
+            """A `_run_stage_attempts` patch hook: True while chat ``sid`` runs its rebuild round's
+            ``mode`` stage (the turn record names the stage)."""
+            def _is(self, stage) -> bool:
+                rec = self.turn_states.load(sid)
+                return stage.mode == mode and str(rec.get("stage_name") or "").startswith("Rebuild on")
+            return _is
+
+        def _staged(sid: str, path: str) -> bool:
+            return bool(_g(_wt(sid), "ls-files", "--", path).stdout.strip())
+
+        # ------------------------------------------------------------ 14. a failed round's write-guard blockers outlive it
+        _base_push({**_two(16, "base-two-16"), "basefeat16.txt": "base feature\n"}, "base: f16 + a feature file")
+        in_review16 = _rebuild_stage("c16", "review")
+        seen16: dict[str, object] = {}
+
+        def _attempts16(self, stage, **kw):
+            if in_review16(self, stage):
+                seen16["rec"] = dict(self.turn_states.load("c16"))
+                return {"succeeded": False, "error": "reviewer CLI crashed"}
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg16 = "SWAP=f16.txt:two:chat-two FEATURE=c16 DETACH"
+        orch._run_stage_attempts = types.MethodType(_attempts16, orch)
+        try:
+            _r16, c16, e16, _ = _turn(orch, "tree", "c16", msg16)
+        finally:
+            del orch._run_stage_attempts
+        s16 = _session("c16")
+        rec16 = _record("c16")
+        foreign = "switched the chat worktree to detached"
+        check(
+            "14a. the round's Executor left another commit's files (the base's feature file deleted) and its "
+            "Reviewer failed: nothing committed, and the write guard's blocker is on the turn record and the "
+            "chat's pending land blockers (not only in memory)",
+            "Reviewing the rebuilt branch failed" in c16 and len(_reqs("c16")) == 1
+            and not (_wt("c16") / "basefeat16.txt").exists() and rec16.get("status") == TURN_DONE
+            and any(foreign in b for b in rec16.get("land_blockers") or [])
+            and any(foreign in b for b in json.loads(s16.get("land_blockers") or "[]"))
+            and any(foreign in b for b in (seen16.get("rec") or {}).get("land_blockers") or []),
+            c16[-700:] + repr(e16) + repr(s16.get("land_blockers")) + repr(rec16.get("land_blockers")),
+        )
+        revs_before = len(_lines(rev_log))
+        _r16b, c16b, e16b, _ = _turn(orch, "tree", "c16", "continue", history=[msg16])
+        new_revs = _lines(rev_log)[revs_before:]
+        check(
+            "14b. `continue` runs the tree on it; its Reviewer is told about the foreign checkout (and fails "
+            "it), so the base's feature file is not deleted on the base",
+            "✓ Landed" not in c16b and len(new_revs) == 1 and foreign in new_revs[0]["prompt"]
+            and _origin("basefeat16.txt") == "base feature\n" and len(_reqs("c16")) == 2
+            and _reqs("c16")[-1]["verdict"] == "FAIL",
+            c16b[-700:] + repr(e16b) + repr([r["prompt"][-500:] for r in new_revs]),
+        )
+
+        # ------------------------------------------------------------ 15. hard kill during the round's Reviewer
+        _base_push({**_two(17, "base-two-17"), "basefeat17.txt": "base feature\n"}, "base: f17 + a feature file")
+        in_review17 = _rebuild_stage("c17", "review")
+        seen17: dict[str, object] = {}
+
+        def _attempts17(self, stage, **kw):
+            if in_review17(self, stage) and "rec" not in seen17:
+                seen17["rec"] = dict(self.turn_states.load("c17"))
+                seen17["record_file"] = self.turn_states.path_for("c17").read_text(encoding="utf-8")
+                seen17["sessions_file"] = cfg.sessions_state_path.read_text(encoding="utf-8")
+                raise _Killed()
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg17 = "SWAP=f17.txt:two:chat-two FEATURE=c17 DETACH"
+        orch._run_stage_attempts = types.MethodType(_attempts17, orch)
+        try:
+            _r17, c17, _e17, k17 = _turn(orch, "tree", "c17", msg17)
+        finally:
+            del orch._run_stage_attempts
+        if "record_file" in seen17:
+            # A real SIGKILL runs no `finally`: both stores stay as they were at the kill.
+            orch.turn_states.path_for("c17").write_text(str(seen17["record_file"]), encoding="utf-8")
+            cfg.sessions_state_path.write_text(str(seen17["sessions_file"]), encoding="utf-8")
+        rec17 = seen17.get("rec") or {}
+        check(
+            "15a. the round's Reviewer runs under a RUNNING record that already holds the Executor's "
+            "write-guard blocker",
+            k17 and rec17.get("status") == TURN_RUNNING and rec17.get("stage_name") == "Rebuild on v3.3 · Reviewer"
+            and any(foreign in b for b in rec17.get("land_blockers") or []),
+            repr({k: rec17.get(k) for k in ("status", "stage_name", "land_blockers")}),
+        )
+        orch = _new_orch()
+        r17b, c17b, e17b, _ = _turn(orch, "tree", "c17", "continue", history=[msg17])
+        check(
+            "15b. after the restart `continue` resumes the round's Reviewer with that blocker restored: the "
+            "commit is forced to FAIL and the base's feature file is not deleted on the base",
+            "Resuming the last task from Stage 3/3 · Reviewer" in r17b and "Verdict forced to FAIL" in c17b
+            and foreign in c17b and "✓ Landed" not in c17b and _origin("basefeat17.txt") == "base feature\n"
+            and len(_reqs("c17")) == 2 and _reqs("c17")[-1]["verdict"] == "FAIL",
+            r17b[-400:] + c17b[-700:] + repr(e17b),
+        )
+
+        # ------------------------------------------------------------ 16. graceful restart during a round: interrupted, resumed
+        _base_push(_two(18, "base-two-18"), "base: f18")
+        in_exec18 = _rebuild_stage("c18", "exec")
+        cancel18 = threading.Event()
+        seen18: dict[str, object] = {}
+
+        def _attempts18(self, stage, **kw):
+            if in_exec18(self, stage) and "done" not in seen18:
+                seen18["done"] = True
+                (_wt("c18") / "half18.txt").write_text("half-written resolution\n", encoding="utf-8")
+                self.begin_shutdown()  # what TurnManager.shutdown does on SIGTERM (deploy) ...
+                cancel18.set()  # ... then it cancels every running turn
+                return {"cancelled": True}
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg18 = "SWAP=f18.txt:two:chat-two FEATURE=c18"
+        orch._run_stage_attempts = types.MethodType(_attempts18, orch)
+        try:
+            _r18, c18, _e18, _ = _turn(orch, "tree", "c18", msg18, cancel=cancel18)
+        finally:
+            del orch._run_stage_attempts
+        rec18 = _record("c18")
+        check(
+            "16a. a graceful restart during the round's Executor records the turn interrupted at that stage "
+            "(resumable), with the half-written edits undone",
+            seen18.get("done") and rec18.get("status") == TURN_INTERRUPTED
+            and rec18.get("stage_name") == "Rebuild on v3.3 · Executor" and rec18.get("next_idx") == 1
+            and not (_wt("c18") / "half18.txt").exists() and "<<<<<<<" in (_wt("c18") / "f18.txt").read_text(encoding="utf-8")
+            and len(_reqs("c18")) == 1,
+            c18[-500:] + repr({k: rec18.get(k) for k in ("status", "stage_name", "next_idx")}),
+        )
+        orch = _new_orch()
+        r18b, c18b, e18b, _ = _turn(orch, "tree", "c18", msg18)
+        check(
+            "16b. the client's retry of the same message after the restart resumes the round's Executor "
+            "(not 'already ran') and lands both sides",
+            "Resuming the last task from Stage 2/3 · Executor" in r18b and "already ran" not in c18b
+            and "Already answered" not in c18b and "✓ Landed on v3.3" in c18b and _both_sides(18)
+            and _origin("c18.txt") == "c18\n" and _origin("half18.txt") == "",
+            r18b[-400:] + c18b[-600:] + repr(e18b),
+        )
+
+        # ------------------------------------------------------------ 17. Stop during the round's Executor
+        _base_push(_two(19, "base-two-19"), "base: f19")
+        in_exec19 = _rebuild_stage("c19", "exec")
+        cancel19 = threading.Event()
+        seen19: dict[str, object] = {}
+
+        def _attempts19(self, stage, **kw):
+            if in_exec19(self, stage) and "done" not in seen19:
+                seen19["done"] = True
+                wt19 = _wt("c19")
+                (wt19 / "half19.txt").write_text("half-written resolution\n", encoding="utf-8")
+                f19 = wt19 / "f19.txt"
+                f19.write_text(f19.read_text(encoding="utf-8").replace("<<<<<<<", "half", 1), encoding="utf-8")
+                cancel19.set()  # Stop pressed
+                return {"cancelled": True}
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg19 = "SWAP=f19.txt:two:chat-two FEATURE=c19"
+        orch._run_stage_attempts = types.MethodType(_attempts19, orch)
+        try:
+            _r19, c19, _e19, _ = _turn(orch, "tree", "c19", msg19, cancel=cancel19)
+        finally:
+            del orch._run_stage_attempts
+        s19 = _session("c19")
+        f19_now = (_wt("c19") / "f19.txt").read_text(encoding="utf-8")
+        check(
+            "17a. Stop during the round's Executor undoes its half-written edits: the worktree is back at the "
+            "rebuilt state (markers in place), the record is done and the rebuild stays pending",
+            seen19.get("done") and not (_wt("c19") / "half19.txt").exists() and "<<<<<<<" in f19_now
+            and "half" not in f19_now and _record("c19").get("status") == TURN_DONE
+            and s19.get("refork_state") == "applied" and s19.get("last_land_status") == "reforked"
+            and len(_reqs("c19")) == 1,
+            c19[-500:] + repr(f19_now) + repr({k: s19.get(k) for k in ("refork_state", "last_land_status")}),
+        )
+        _r19b, c19b, e19b, _ = _turn(orch, "tree", "c19", "continue", history=[msg19])
+        check(
+            "17b. `continue` then runs the tree on the rebuilt work and lands it, without the half-written file",
+            "✓ Landed on v3.3" in c19b and _both_sides(19) and _origin("c19.txt") == "c19\n" and _origin("half19.txt") == "",
+            c19b[-600:] + repr(e19b),
+        )
+
+        # ------------------------------------------------------------ 18. Stop during the round's Reviewer
+        _base_push(_two(20, "base-two-20"), "base: f20")
+        in_review20 = _rebuild_stage("c20", "review")
+        cancel20 = threading.Event()
+        seen20: dict[str, object] = {}
+
+        def _attempts20(self, stage, **kw):
+            if in_review20(self, stage) and "done" not in seen20:
+                seen20["done"] = True
+                (_wt("c20") / "half20.txt").write_text("half-written review fix\n", encoding="utf-8")
+                cancel20.set()  # Stop pressed
+                return {"cancelled": True}
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg20 = "SWAP=f20.txt:two:chat-two FEATURE=c20"
+        orch._run_stage_attempts = types.MethodType(_attempts20, orch)
+        try:
+            _r20, c20, _e20, _ = _turn(orch, "tree", "c20", msg20, cancel=cancel20)
+        finally:
+            del orch._run_stage_attempts
+        s20 = _session("c20")
+        f20_now = (_wt("c20") / "f20.txt").read_text(encoding="utf-8")
+        check(
+            "18a. Stop during the round's Reviewer undoes the Reviewer's half-written edits (the Executor's "
+            "resolution stays), the record is done and the rebuild stays pending",
+            seen20.get("done") and not (_wt("c20") / "half20.txt").exists()
+            and f20_now == "one\nbase-two-20\nchat-two\nthree\n" and _record("c20").get("status") == TURN_DONE
+            and s20.get("refork_state") == "applied" and s20.get("last_land_status") == "reforked"
+            and len(_reqs("c20")) == 1,
+            c20[-500:] + repr(f20_now) + repr({k: s20.get(k) for k in ("refork_state", "last_land_status")}),
+        )
+        _r20b, c20b, e20b, _ = _turn(orch, "tree", "c20", "continue", history=[msg20])
+        check(
+            "18b. `continue` then lands the rebuilt work without the half-written file",
+            "✓ Landed on v3.3" in c20b and _both_sides(20) and _origin("c20.txt") == "c20\n" and _origin("half20.txt") == "",
+            c20b[-600:] + repr(e20b),
+        )
+
+        # ------------------------------------------------------------ 19. hard kill in an 'already on base' rebuild
+        tip21 = _base_push({"k21.txt": "k21\n"}, "base: the chat's own new file")
+        lander.force["c21"] = 1
+        real_finish_already = HarnessOrchestrator._refork_finish_already
+        seen21: dict[str, object] = {}
+
+        def _kill_finish_already(self, turn, record, *, in_turn):
+            if turn.session_id == "c21" and "done" not in seen21:
+                seen21["done"] = True
+                raise _Killed()
+            return (yield from real_finish_already(self, turn, record, in_turn=in_turn))
+
+        with _patched(HarnessOrchestrator, "_refork_finish_already", _kill_finish_already):
+            _r21, c21, _e21, k21 = _turn(orch, "tree", "c21", "FEATURE=k21")
+        s21 = _session("c21")
+        check(
+            "19a. a kill right after an 'already on base' rebuild reset the branch onto the base leaves "
+            "refork_state 'applying' with HEAD on the base",
+            k21 and seen21.get("done") and s21.get("refork_state") == "applying" and s21.get("refork_tip") == tip21
+            and _head("c21") == tip21 and len(_reqs("c21")) == 1,
+            c21[-500:] + repr({k: s21.get(k) for k in ("refork_state", "refork_tip", "last_land_status")}),
+        )
+        orch = _new_orch()
+        _r21b, c21b, e21b, _ = _turn(orch, "ro", "c21", "hello")
+        s21b = _session("c21")
+        check(
+            "19b. the next attach (even a read-only turn) finishes it as 'already on base': landed on that "
+            "base, no rebuild state, never 'rebuilt_empty'",
+            "Nothing left to land" in c21b and s21b.get("last_land_status") == "landed"
+            and s21b.get("landed_sha") == tip21 and s21b.get("fork_sha") == tip21
+            and not any(s21b.get(k) for k in ("refork_state", "refork_tip", "refork_head", "refork_tree", "refork_backup_sha")),
+            c21b[-500:] + repr(e21b) + repr({k: s21b.get(k) for k in ("last_land_status", "landed_sha", "refork_state")}),
+        )
+        _r21c, c21c, e21c, _ = _turn(orch, "tree", "c21", "FEATURE=k21b")
+        check(
+            "19c. the chat's next change lands normally",
+            "✓ Landed on v3.3" in c21c and "Nothing left to commit after the rebuild" not in c21c
+            and _origin("k21b.txt") == "k21b\n" and _session("c21").get("last_land_status") == "landed",
+            c21c[-500:] + repr(e21c),
+        )
+
+        # ------------------------------------------------------------ 20. ignored rebuilt files: only what a Reviewer saw
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\n", **_two(23, "base-two-23")}, "base: ignore ign4/ and f23")
+        in_exec23 = _rebuild_stage("c23", "exec")
+        seen23: dict[str, object] = {}
+
+        def _attempts23(self, stage, **kw):
+            if in_exec23(self, stage) and "done" not in seen23:
+                seen23["done"] = True
+                (_wt("c23") / "half23.txt").write_text("half\n", encoding="utf-8")
+                return {"succeeded": False, "error": "executor CLI crashed"}
+            return (yield from real_attempts(self, stage, **kw))
+
+        msg23 = "SWAP=f23.txt:two:chat-two IGN=ign4/q FEATURE=c23"
+        orch._run_stage_attempts = types.MethodType(_attempts23, orch)
+        try:
+            _r23, c23, _e23, _ = _turn(orch, "tree", "c23", msg23)
+        finally:
+            del orch._run_stage_attempts
+        check(
+            "20a. the round's failed Executor is undone, which takes the ignored rebuilt file out of the index "
+            "(it stays on disk)",
+            "Resolving the rebuild conflicts failed" in c23 and (_wt("c23") / "ign4" / "q.txt").is_file()
+            and not _staged("c23", "ign4/q.txt") and not (_wt("c23") / "half23.txt").exists(),
+            c23[-500:] + repr(_g(_wt("c23"), "status", "--short").stdout),
+        )
+        real_stream = HarnessOrchestrator._stream_stage
+        boom23: dict[str, str] = {}
+
+        def _stream23(self, cand, prompt, cwd, **kw):
+            if cand.mode == "review" and Path(cwd) == _wt("c23") and "first" not in boom23:
+                boom23["first"] = prompt
+                raise RuntimeError("reviewer stream broke")  # the pipeline retries the stage (index reset)
+            return real_stream(self, cand, prompt, cwd, **kw)
+
+        revs_before = len(_lines(rev_log))
+        orch._stream_stage = types.MethodType(_stream23, orch)
+        try:
+            _r23b, c23b, e23b, _ = _turn(orch, "tree", "c23", "continue", history=[msg23])
+        finally:
+            del orch._stream_stage
+        new_revs = _lines(rev_log)[revs_before:]
+        check(
+            "20b. `continue`: the file is staged again before the Reviewer runs, survives the retry of a "
+            "failed Reviewer attempt, the Reviewer that passes is shown it, and it lands",
+            "✓ Landed on v3.3" in c23b and "ign4/q.txt" in boom23.get("first", "") and len(new_revs) == 1
+            and "ign4/q.txt" in new_revs[0]["prompt"] and _origin("ign4/q.txt") == "ign q\n" and _both_sides(23),
+            c23b[-600:] + repr(e23b) + repr([r["prompt"][-700:] for r in new_revs]),
+        )
+
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\nign5/\n", **_two(24, "base-two-24")}, "base: ignore ign5/ and f24")
+        real_cal = HarnessOrchestrator._commit_and_land
+        calls24: list[str] = []
+
+        def _cal24(self, turn, model, messages, cancel_event):
+            calls24.append(turn.session_id)
+            if turn.session_id == "c24" and calls24.count("c24") == 2:
+                # After the round's Reviewer: the file leaves the index and changes (nobody sees it).
+                _g(_wt("c24"), "rm", "-q", "--cached", "--", "ign5/q.txt")
+                (_wt("c24") / "ign5" / "q.txt").write_text("changed after review\n", encoding="utf-8")
+            return (yield from real_cal(self, turn, model, messages, cancel_event))
+
+        msg24 = "SWAP=f24.txt:two:chat-two IGN=ign5/q FEATURE=c24"
+        orch._commit_and_land = types.MethodType(_cal24, orch)
+        try:
+            _r24, c24, e24, _ = _turn(orch, "tree", "c24", msg24)
+        finally:
+            del orch._commit_and_land
+        check(
+            "20c. at the commit an ignored rebuilt file that changed after the Reviewer saw it is committed "
+            "(not lost) but forces FAIL: nothing lands",
+            "↻ Rebuilt hermes/c24" in c24 and "Verdict forced to FAIL" in c24 and "no Reviewer saw them" in c24
+            and "ign5/q.txt" in c24 and "✓ Landed" not in c24 and _origin("ign5/q.txt") == ""
+            and len(_reqs("c24")) == 2 and _reqs("c24")[-1]["verdict"] == "FAIL"
+            and _g(_wt("c24"), "show", "HEAD:ign5/q.txt").stdout == "changed after review\n",
+            c24[-800:] + repr(e24),
+        )
+        revs_before = len(_lines(rev_log))
+        _r24b, c24b, e24b, _ = _turn(orch, "tree", "c24", "FEATURE=c24b", history=[msg24])
+        new_revs = _lines(rev_log)[revs_before:]
+        check(
+            "20d. the next turn's Reviewer is told and sees the file in the change; it passes and it lands",
+            "✓ Landed on v3.3" in c24b and len(new_revs) == 1 and "no Reviewer saw them" in new_revs[0]["prompt"]
+            and "ign5/q.txt" in new_revs[0]["prompt"] and _origin("ign5/q.txt") == "changed after review\n"
+            and _both_sides(24) and _origin("c24b.txt") == "c24b\n",
+            c24b[-600:] + repr(e24b),
+        )
+
+        # ------------------------------------------------------------ 21. a late 'landed' answer, absorbed as superseded
+        # (last: the lander thread waits for `release` while it holds a request)
+        _base_push(_two(22, "base-two-22"), "base: f22")
+        lander.hold["c22"] = 1  # answer the first request (the conflict), hold the rebuilt commit's
+        msg22 = "SWAP=f22.txt:two:chat-two FEATURE=c22"
+        old_wait = cfg.land_wait_s
+        cfg.land_wait_s = 3.0
+        try:
+            _r22, c22, e22, _ = _turn(orch, "tree", "c22", msg22)
+        finally:
+            cfg.land_wait_s = old_wait
+        s22 = _session("c22")
+        r1 = _reqs("c22")[1]["head_sha"] if len(_reqs("c22")) > 1 else "-"
+        check(
+            "21a. the round's rebuilt commit is queued and the lander does not answer in time",
+            "↻ Rebuilt hermes/c22" in c22 and "Landing queued" in c22 and s22.get("last_land_status") == "queued"
+            and s22.get("head_sha") == r1 and s22.get("refork_tip") and s22.get("refork_state") == "applied",
+            c22[-600:] + repr(e22) + repr({k: s22.get(k) for k in ("last_land_status", "refork_state")}),
+        )
+        real_wait = HarnessOrchestrator._wait_for_land_result
+
+        def _wait22(self, res_path, head_sha, deadline, cancel_event, box, **kw):
+            if head_sha == r1:
+                lander.release.set()  # the rebuilt commit's answer arrives while the next commit waits
+            return (yield from real_wait(self, res_path, head_sha, deadline, cancel_event, box, **kw))
+
+        with _patched(HarnessOrchestrator, "_wait_for_land_result", _wait22):
+            r22b, c22b, e22b, _ = _turn(orch, "solo", "c22", "FEATURE=c22solo", history=[msg22])
+        s22b = _session("c22")
+        check(
+            "21b. the next turn's commit absorbs that 'landed' answer as superseded: the rebuild state is "
+            "cleared (no stale rebuild note, no forced single Executor)",
+            "Previous turn: ✓ Landed on v3.3" in r22b and _both_sides(22) and _origin("c22.txt") == "c22\n"
+            and not any(s22b.get(k) for k in ("refork_state", "refork_tip", "refork_head", "refork_tree"))
+            and s22b.get("fork_sha") == r1 and len(_reqs("c22")) == 3,
+            r22b[-500:] + c22b[-500:] + repr(e22b)
+            + repr({k: s22b.get(k) for k in ("refork_state", "refork_tip", "fork_sha", "last_land_status")}),
         )
     finally:
         lander.close()
