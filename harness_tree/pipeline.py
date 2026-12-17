@@ -705,7 +705,11 @@ def _load_blockers(raw: Any) -> list[str]:
 
 # A chat's rebuild after a land conflict, on its session record: refork_state is "" (none),
 # "applying" (backup saved, the worktree is being reset onto the base: a crash in this window
-# is finished or undone at the next attach) or "applied" (the rebuilt work is in the worktree).
+# is finished or undone at the next attach), "applied" (the rebuilt work is in the worktree) or
+# "restoring" (an applied rebuild's files are being put back after a resolution that left
+# nothing was not accepted: the next attach puts them back, or else returns the branch to its
+# old head and the lander's 'conflict' answer, so it is rebuilt again). refork_prev_fork is the
+# chat's fork before the rebuild (what that return restores).
 _REFORK_FIELDS = (
     "refork_state",
     "refork_head",
@@ -717,7 +721,10 @@ _REFORK_FIELDS = (
     "refork_conflicts",
     "refork_other",
     "refork_last",
+    "refork_prev_fork",
 )
+# Rebuild states the next attach must finish or undo before anything else (`_refork_recover`).
+_REFORK_UNFINISHED = ("applying", "restoring")
 
 
 def _refork_cleared(*, keep_last: bool = False) -> dict[str, str]:
@@ -1921,9 +1928,9 @@ class HarnessOrchestrator:
             fields["fork_sha"] = head
             # A rebuild's state goes once a commit made after it has landed, also when that
             # answer arrives late, for an older head than the chat's newest commit. Never
-            # mid-apply: the recovery at the next attach needs it.
+            # mid-apply or mid-restore: the recovery at the next attach needs it.
             record = self.sessions.get(session_id)
-            if record.get("refork_state") != "applying" and (
+            if record.get("refork_state") not in _REFORK_UNFINISHED and (
                 not superseded or self._landed_after_rebuild(record, head)
             ):
                 fields.update({name: "" for name in _REFORK_FIELDS})
@@ -5412,7 +5419,7 @@ class HarnessOrchestrator:
         """
         worktree = turn.worktree_path
         record = self.sessions.get(turn.session_id)
-        if record.get("last_land_status") != "conflict" or record.get("refork_state") == "applying":
+        if record.get("last_land_status") != "conflict" or record.get("refork_state") in _REFORK_UNFINISHED:
             return None
         base = turn.base_branch or record.get("base_branch") or "base"
         branch = turn.branch
@@ -5554,10 +5561,10 @@ class HarnessOrchestrator:
     def _refork_pending(record: dict[str, Any]) -> str:
         """The base commit a chat's rebuilt, not yet committed work sits on ("" = none).
 
-        "applying" counts too: the next attach finishes (or undoes) that rebuild first.
+        "applying" and "restoring" count too: the next attach finishes (or undoes) them first.
         """
         state = str(record.get("refork_state") or "")
-        if state == "applying" or (state == "applied" and record.get("last_land_status") == "reforked"):
+        if state in _REFORK_UNFINISHED or (state == "applied" and record.get("last_land_status") == "reforked"):
             return str(record.get("refork_tip") or "")
         return ""
 
@@ -5720,6 +5727,34 @@ class HarnessOrchestrator:
                 self._refork_stage_ignored(worktree, base_sha, tree)
         return ok, err
 
+    def _refork_rollback(self, turn: _ChatTurn, record: dict[str, Any], worktree: Path) -> tuple[bool, str]:
+        """Undo an applied rebuild whose files cannot be put back ("restoring"): the branch back
+        at its old head and the session as the lander's 'conflict' answer for that head left it
+        (the chat's fork before the rebuild, that head, status 'conflict'; the answer's reason,
+        base and ``from`` were never cleared), so the next writing turn rebuilds it. The rebuild
+        state goes, ``refork_last`` too: the same head may be rebuilt on the same base again."""
+        head = str(record.get("refork_head") or "")
+        if not head:
+            return False, "the old head is not recorded"
+        ok, err = landing.reset_worktree(worktree, head)
+        if ok and landing.rev_parse(worktree, "HEAD") != head:
+            ok, err = False, f"HEAD is not {head[:12]} after the reset"
+        if not ok:
+            return False, err
+        # Records written before refork_prev_fork existed: the lander's `from` (the fork the
+        # chat's land request named).
+        prev_fork = str(record.get("refork_prev_fork") or record.get("refork_from") or "")
+        self.sessions.update(
+            turn.session_id,
+            fork_sha=prev_fork,
+            head_sha=head,
+            last_land_status="conflict",
+            land_intent="",
+            **_refork_cleared(),
+        )
+        turn.fork_sha = prev_fork
+        return True, ""
+
     def _refork_stuck_text(self, branch: str, worktree: Path, now: str, record: dict[str, Any]) -> str:
         backup_sha = str(record.get("refork_backup_sha") or record.get("refork_head") or "")
         tip = str(record.get("refork_tip") or "")
@@ -5775,6 +5810,7 @@ class HarnessOrchestrator:
             refork_backup_sha=head,
             refork_conflicts=json.dumps(conflicts),
             refork_other=json.dumps(other),
+            refork_prev_fork=str(self.sessions.get(turn.session_id).get("fork_sha") or ""),
         )
         ok, err = self._refork_put_tree(worktree, base_sha, "" if already else tree)
         if not ok:
@@ -5874,15 +5910,25 @@ class HarnessOrchestrator:
         )
 
     def _refork_recover(self, turn: _ChatTurn) -> Iterator[StreamDelta]:
-        """At attach, before anything else: a rebuild a hard kill cut short ("applying").
+        """At attach, before anything else: a rebuild a hard kill cut short ("applying"), or the
+        put-back of an applied rebuild's files that a hard kill or a failure cut short
+        ("restoring").
 
-        HEAD on the base it was rebuilt onto: finish it (files put in place again). HEAD still
-        the old head: undo it (the next writing turn may rebuild normally). Anything else:
-        nothing runs in the worktree (``turn.refork_stuck``) and the user is told the backup sha.
+        "applying": HEAD on the base it was rebuilt onto: finish it (files put in place again).
+        HEAD still the old head: undo it (the next writing turn may rebuild normally).
+        "restoring": HEAD on the base: put the rebuilt files back ("applied" again). When that
+        fails (the merged tree is gone, e.g. pruned) or HEAD is the old head: the branch goes
+        back to its old head with the lander's 'conflict' answer (``_refork_rollback``), so the
+        next writing turn rebuilds it. Anything else: nothing runs in the worktree
+        (``turn.refork_stuck``) and the user is told the backup sha.
         """
         record = self.sessions.get(turn.session_id)
-        if record.get("refork_state") != "applying":
+        state = record.get("refork_state")
+        if state not in _REFORK_UNFINISHED:
             return
+        if state == "applying" and record.get("last_land_status") == "reforked":
+            # An older harness marked a failed put-back "applying" after the rebuild finished.
+            state = "restoring"
         worktree = self._record_worktree(record)
         if worktree is None:
             return
@@ -5895,6 +5941,9 @@ class HarnessOrchestrator:
         turn.base_branch = record.get("base_branch") or turn.base_branch
         on_branch = landing.current_branch(worktree) == branch
         now = landing.rev_parse(worktree, "HEAD")
+        if state == "restoring":
+            yield from self._refork_recover_restoring(turn, record, worktree, branch, now)
+            return
         if on_branch and tip and tree and now == tip:
             # As `_refork_plan` decides it: the base's real tree, never through a replace ref or
             # a commit-graph file an agent wrote (a false 'already' records 'landed').
@@ -5922,6 +5971,41 @@ class HarnessOrchestrator:
                 )
                 return
             self._log(f"chat={turn.slug} could not undo an interrupted rebuild: {err}")
+            now = landing.rev_parse(worktree, "HEAD")
+        turn.refork_stuck = self._refork_stuck_text(branch, worktree, now, record)
+        self._log(f"chat={turn.slug} {turn.refork_stuck}")
+        yield StreamDelta(content=f"\n\n{turn.refork_stuck}\n")
+
+    def _refork_recover_restoring(
+        self, turn: _ChatTurn, record: dict[str, Any], worktree: Path, branch: str, now: str
+    ) -> Iterator[StreamDelta]:
+        """`_refork_recover` for "restoring": put the rebuilt files back, else roll back."""
+        head = str(record.get("refork_head") or "")
+        tip = str(record.get("refork_tip") or "")
+        tree = str(record.get("refork_tree") or "")
+        on_branch = landing.current_branch(worktree) == branch
+        if on_branch and tip and tree and now == tip:
+            ok, err = self._refork_put_tree(worktree, tip, tree)
+            if ok:
+                self.sessions.update(turn.session_id, refork_state="applied")
+                yield StreamDelta(
+                    reasoning=f"\n↻ Put the rebuilt files of {branch} back in its worktree (that was cut short)\n"
+                )
+                return
+            self._log(f"chat={turn.slug} could not put the rebuilt files back: {err}")
+            now = landing.rev_parse(worktree, "HEAD")
+        if on_branch and head and (now == head or now == tip):
+            ok, err = self._refork_rollback(turn, record, worktree)
+            if ok:
+                yield StreamDelta(
+                    content=(
+                        f"\n\n↩ The rebuilt files of {branch} could not be put back, so the branch is back at the "
+                        f"chat's old head {head[:12]}, as the lander's conflict answer left it; the chat's next "
+                        "writing stage rebuilds it\n"
+                    )
+                )
+                return
+            self._log(f"chat={turn.slug} could not return to the old head after a failed put-back: {err}")
             now = landing.rev_parse(worktree, "HEAD")
         turn.refork_stuck = self._refork_stuck_text(branch, worktree, now, record)
         self._log(f"chat={turn.slug} {turn.refork_stuck}")
@@ -5988,7 +6072,11 @@ class HarnessOrchestrator:
         self, turn: _ChatTurn, record: dict[str, Any], problems: list[str]
     ) -> Iterator[StreamDelta]:
         """Nothing of the rebuilt work is left, but no Reviewer passed that (or a blocker stands):
-        put the rebuilt files back as the rebuild left them; the rebuild stays pending."""
+        put the rebuilt files back as the rebuild left them; the rebuild stays pending.
+
+        The session says "restoring" before the worktree changes, so a hard kill mid-way, or a
+        put-back that fails, is finished (or, when the files cannot be put back, rolled back to
+        the chat's old head and rebuilt) by `_refork_recover` at the next attach."""
         worktree = turn.worktree_path
         tip = str(record.get("refork_tip") or "")
         tree = str(record.get("refork_tree") or "")
@@ -6001,8 +6089,10 @@ class HarnessOrchestrator:
         else:
             why = "no Reviewer passed it"
         why = _short(why, 300)
+        self.sessions.update(turn.session_id, refork_state="restoring")
         ok, err = self._refork_put_tree(worktree, tip, tree) if tree else (False, "no rebuilt tree recorded")
         if ok:
+            self.sessions.update(turn.session_id, refork_state="applied")
             self._log(f"chat={turn.slug} rebuilt work gone without an accepted review ({why}); put back")
             yield StreamDelta(
                 content=(
@@ -6013,14 +6103,14 @@ class HarnessOrchestrator:
                 )
             )
             return
-        # The next attach puts them back (crash recovery rolls an "applying" rebuild forward).
-        self.sessions.update(turn.session_id, refork_state="applying")
+        # Still "restoring": the next attach tries again, else rolls back (`_refork_recover`).
         self._log(f"chat={turn.slug} could not put the rebuilt files back: {err}")
         yield StreamDelta(
             content=(
                 f"\n\n⚠ Nothing of the rebuilt work was left to commit after the rebuild on {base} "
                 f"({tip[:7]}), and that was not accepted: {why}. Putting the rebuilt files back failed "
-                f"({_short(err, 200)}); the next message tries again. The chat's work is commit {sha}.\n"
+                f"({_short(err, 200)}). Your next message puts them back, or if that cannot work, returns "
+                f"{turn.branch} to the chat's old head and rebuilds it. The chat's work is commit {sha}.\n"
             )
         )
 

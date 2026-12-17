@@ -898,7 +898,10 @@ with tempfile.TemporaryDirectory(prefix="rfg_rec_") as td:
         c_pass + repr({k: s_e.get(k) for k in ("last_land_status", "refork_tip", "fork_sha")}),
     )
 
-    # -- 4d. putting the files back fails: the next attach does it (crash recovery rolls forward)
+    # -- 4d. putting the files back fails: "restoring"; the next attach puts them back
+    # (round-3 finding: the failed put-back was marked 'applying' after the rebuild had finished,
+    # so recovery's rollback left the old head with the new base as fork, status 'reforked' and
+    # refork_last set: the chat could never land; a kill mid-put-back left 'applied')
     t_f, wt_f, h_f = chat4("rf", {"f.txt": "one\nchat-f\nthree\n"})
     drive(orch4._refork_branch(t_f, in_turn=True))
     good_tree = orch4.sessions.get("rf").get("refork_tree", "")
@@ -907,16 +910,121 @@ with tempfile.TemporaryDirectory(prefix="rfg_rec_") as td:
     wipe(wt_f)
     t_f.review_line = None
     _, c_ff, _ = drive(orch4._refork_empty(t_f))
-    state_ff = orch4.sessions.get("rf").get("refork_state")
+    s_ff = orch4.sessions.get("rf")
+    plan_ff, _, _ = drive(orch4._refork_plan(t_f))
     orch4.sessions.update("rf", refork_tree=good_tree)
     _, c_rec, r_rec = drive(orch4._refork_recover(t_f))
     s_f = orch4.sessions.get("rf")
     check(
-        "a failed put-back marks the rebuild 'applying', and the next attach puts the rebuilt files back",
-        state_ff == "applying" and "the next message tries again" in c_ff and h_f in c_ff
+        "a failed put-back leaves 'restoring' (still pending, never rebuilt over), says what the next message "
+        "does, and the next attach puts the rebuilt files back ('applied')",
+        s_ff.get("refork_state") == "restoring" and orch4._refork_pending(s_ff) == b4 and plan_ff is None
+        and "Your next message puts them back, or if that cannot work, returns hermes/rf to the chat's old head "
+        "and rebuilds it" in c_ff and h_f in c_ff and "tries again" not in c_ff
         and s_f.get("refork_state") == "applied" and s_f.get("last_land_status") == "reforked"
-        and (wt_f / "f.txt").read_text(encoding="utf-8") == merged_ff,
-        f"{state_ff!r} {c_ff!r} {r_rec!r} {s_f.get('refork_state')!r}",
+        and (wt_f / "f.txt").read_text(encoding="utf-8") == merged_ff and sha(wt_f, "HEAD") == b4
+        and "Put the rebuilt files of hermes/rf back" in r_rec,
+        f"{s_ff.get('refork_state')!r} {c_ff!r} {r_rec!r} {s_f.get('refork_state')!r}",
+    )
+
+    # A hard kill in the middle of the put-back: the session already says "restoring".
+    class _Killed(Exception):
+        pass
+
+    t_k, wt_k, h_k = chat4("rk", {"f.txt": "one\nchat-k\nthree\n"})
+    drive(orch4._refork_branch(t_k, in_turn=True))
+    merged_k = (wt_k / "f.txt").read_text(encoding="utf-8")
+    wipe(wt_k)
+    t_k.review_line = None
+
+    def killed_put(worktree: Path, base_sha: str, tree: str) -> Any:
+        landing.reset_worktree(worktree, base_sha)
+        (worktree / "f.txt").write_text("half written\n", encoding="utf-8")
+        raise _Killed()
+
+    orch4._refork_put_tree = killed_put  # type: ignore[method-assign]
+    try:
+        drive(orch4._refork_empty(t_k))
+        killed = False
+    except _Killed:
+        killed = True
+    finally:
+        del orch4._refork_put_tree
+    state_k = orch4.sessions.get("rk").get("refork_state")
+    _, _, r_k = drive(orch4._refork_recover(t_k))
+    s_k = orch4.sessions.get("rk")
+    check(
+        "a kill in the middle of the put-back leaves 'restoring' (marked before the worktree changes); the next "
+        "attach puts the rebuilt files back",
+        killed and state_k == "restoring" and s_k.get("refork_state") == "applied"
+        and s_k.get("last_land_status") == "reforked" and (wt_k / "f.txt").read_text(encoding="utf-8") == merged_k
+        and sha(wt_k, "HEAD") == b4 and not t_k.refork_stuck,
+        f"killed={killed} {state_k!r} {s_k.get('refork_state')!r} {r_k!r}",
+    )
+
+    # The merged tree is gone (pruned: nothing references it once the rebuilt files are out of
+    # the worktree): back to the old head and the lander's 'conflict' answer, rebuilt again.
+    t_g, wt_g, h_g = chat4("rg", {"f.txt": "one\nchat-g\nthree\n"})
+    drive(orch4._refork_branch(t_g, in_turn=True))
+    tree_g = orch4.sessions.get("rg").get("refork_tree", "")
+    wipe(wt_g)
+    g(repo4, "gc", "-q", "--prune=now")
+    pruned = g(repo4, "cat-file", "-e", tree_g).returncode != 0
+    t_g.review_line = None
+    _, c_g, _ = drive(orch4._refork_empty(t_g))
+    state_g = orch4.sessions.get("rg").get("refork_state")
+    while_restoring = dict(orch4.sessions.get("rg"))
+    orch4._apply_land_result("rg", {"status": "landed", "head_sha": h_g, "message": "late", "landed_sha": b4})
+    kept_restoring = orch4.sessions.get("rg").get("refork_state") == "restoring"
+    orch4.sessions.update("rg", **while_restoring)  # undo that answer (the guard test only)
+    prev_g = while_restoring.get("refork_prev_fork")
+    # The lander's `from` need not be the chat's fork: the fork recorded at apply time wins.
+    orch4.sessions.update("rg", refork_from=b4)
+    _, c_gr, _ = drive(orch4._refork_recover(t_g))
+    s_g = orch4.sessions.get("rg")
+    plan_g, plan_g_c, _ = drive(orch4._refork_plan(t_g))
+    # The plan's own guard (never reached in the flow, where 'restoring' always has status
+    # 'reforked'): the rolled-back branch, which is rebuildable, marked 'restoring' again.
+    orch4.sessions.update("rg", refork_state="restoring")
+    plan_rs, _, _ = drive(orch4._refork_plan(t_g))
+    orch4.sessions.update("rg", refork_state="")
+    check(
+        "a landed answer never clears a 'restoring' rebuild (the next attach needs it), and no rebuild plan "
+        "starts over one",
+        kept_restoring and plan_rs is None,
+        f"kept={kept_restoring} plan={plan_rs!r}",
+    )
+    check(
+        "the merged tree pruned: the put-back fails ('restoring'), and the next attach returns the branch to its "
+        "old head with the lander's conflict answer (fork before the rebuild, status 'conflict', refork_last "
+        "cleared): a rebuild is offered again on the same base",
+        pruned and state_g == "restoring" and prev_g == fork4 and sha(wt_g, "HEAD") == h_g
+        and landing.dirty_paths(wt_g) == []
+        and s_g.get("fork_sha") == fork4 and s_g.get("head_sha") == h_g
+        and s_g.get("last_land_status") == "conflict" and s_g.get("land_reason") == "merge"
+        and not any(s_g.get(k) for k in ("refork_state", "refork_last", "refork_tip", "refork_prev_fork"))
+        and "back at the chat's old head" in c_gr and not t_g.refork_stuck
+        and plan_g is not None and plan_g["base"] == b4 and plan_g["head"] == h_g,
+        f"pruned={pruned} {state_g!r} prev={prev_g!r} {c_gr!r} "
+        + repr({k: s_g.get(k) for k in ("fork_sha", "last_land_status", "refork_state", "refork_last")})
+        + repr(plan_g) + plan_g_c,
+    )
+
+    # A record an older harness wrote: a failed put-back marked 'applying' after the rebuild had
+    # finished (status 'reforked', no refork_prev_fork). Rolled back the same way.
+    t_o, wt_o, h_o = chat4("ro", {"f.txt": "one\nchat-o\nthree\n"})
+    drive(orch4._refork_branch(t_o, in_turn=True))
+    wipe(wt_o)
+    orch4.sessions.update("ro", refork_state="applying", refork_tree="0" * 40, refork_prev_fork="")
+    _, c_o, _ = drive(orch4._refork_recover(t_o))
+    s_o = orch4.sessions.get("ro")
+    plan_o, _, _ = drive(orch4._refork_plan(t_o))
+    check(
+        "an older harness's 'applying' after a finished rebuild is treated as 'restoring': rolled back to the "
+        "old head with the fork it had (the lander's from) and rebuilt again",
+        sha(wt_o, "HEAD") == h_o and s_o.get("fork_sha") == fork4 and s_o.get("last_land_status") == "conflict"
+        and not s_o.get("refork_last") and not s_o.get("refork_state") and plan_o is not None,
+        c_o + repr({k: s_o.get(k) for k in ("fork_sha", "last_land_status", "refork_state", "refork_last")}),
     )
 
     # -- 4e. the in-turn round: an Executor that wipes everything; its Reviewer still runs
