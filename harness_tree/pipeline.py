@@ -5318,10 +5318,8 @@ class HarnessOrchestrator:
         ]
         if not present:
             return []
-        literal = {"GIT_LITERAL_PATHSPECS": "1"}
-        check = landing.run_git(
-            worktree, "check-ignore", "-z", "--stdin", input_text="\0".join(present) + "\0", extra_env=literal
-        )
+        # (check-ignore reads plain paths; it refuses literal-pathspec mode)
+        check = landing.run_git(worktree, "check-ignore", "-z", "--stdin", input_text="\0".join(present) + "\0")
         ignored = [path for path in check.stdout.split("\0") if path] if check.returncode == 0 else []
         if not ignored:
             return []
@@ -5332,7 +5330,7 @@ class HarnessOrchestrator:
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
             input_text="\0".join(ignored) + "\0",
-            extra_env=literal,
+            extra_env={"GIT_LITERAL_PATHSPECS": "1"},
         )
         return ignored if add.returncode == 0 else []
 
