@@ -40,6 +40,9 @@ from harness_tree.runner import (  # noqa: E402
 results: list[tuple[str, bool, str]] = []
 
 
+from harness_tree.runner import _MEDIA_RULE  # noqa: E402
+
+
 def check(name: str, ok: bool, detail: str = "") -> None:
     results.append((name, bool(ok), detail))
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  -- {detail}"), flush=True)
@@ -280,7 +283,9 @@ def main() -> int:
         leftovers = list((env.wt / ".harness_tree" / "prompts").glob("*.md")) if (env.wt / ".harness_tree" / "prompts").exists() else []
         check(
             "huge agy prompt goes through a prompt file that is removed afterwards",
-            exc is None and '"exists": true' in info_txt and str(len(big)) in info_txt and not leftovers,
+            # the file holds the prompt plus the harness's agy media rule
+            exc is None and '"exists": true' in info_txt and f'"size": {len((big + _MEDIA_RULE).encode())}' in info_txt
+            and not leftovers,
             f"{exc!r} {info_txt[:200]} {leftovers}",
         )
 
@@ -349,6 +354,39 @@ def main() -> int:
             exc is None and len(calls) == 2 and calls[0]["home"] != calls[1]["home"] and restart_idx > 0
             and "half an answer" in content_of(deltas[:restart_idx]) and "DONE agy" in content_of(deltas[restart_idx:]),
             f"{exc!r} restart_idx={restart_idx}",
+        )
+        p = env.plan(agy=["media_budget", "ok"])
+        deltas, exc, meta = env.run(EXEC)
+        calls = env.calls(p)
+        check(
+            "agy media budget error → retry told not to open media; every agy exec prompt carries the media rule",
+            exc is None and len(calls) == 2
+            and all("never open video or audio files" in c["prompt_tail"] for c in calls)
+            and "previous attempt of this stage failed" not in calls[0]["prompt_tail"]
+            and "previous attempt of this stage failed" in calls[1]["prompt_tail"],
+            f"{exc!r} {[c['prompt_tail'][-300:] for c in calls]}",
+        )
+        p = env.plan(agy=["crash", "ok"])
+        deltas, exc, meta = env.run(EXEC)
+        calls = env.calls(p)
+        check(
+            "a plain crash retry gets no media note",
+            exc is None and len(calls) == 2 and "previous attempt of this stage failed" not in calls[1]["prompt_tail"],
+            f"{exc!r}",
+        )
+        p = env.plan(agy=["ok"])
+        deltas, exc, meta = env.run(GATE)
+        check(
+            "the agy gate (Carbon Q&A) gets no media rule",
+            exc is None and "never open video or audio files" not in env.calls(p)[0]["prompt_tail"],
+            f"{exc!r}",
+        )
+        p = env.plan(codex=["ok"])
+        deltas, exc, meta = env.run(PLAN)
+        check(
+            "non-agy stages get no media rule",
+            exc is None and "never open video or audio files" not in env.calls(p)[0]["prompt_tail"],
+            f"{exc!r}",
         )
         p = env.plan(agy=["crash"])
         deltas, exc, meta = env.run(EXEC)

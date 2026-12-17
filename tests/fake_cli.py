@@ -82,6 +82,8 @@ with open(PLAN_PATH.with_name(PLAN_PATH.name + ".log"), "a", encoding="utf-8") a
         "stdin_len": len(stdin_text),
         "prompt_len": len(prompt),
         "prompt_file": prompt_file_info,
+        "prompt_tail": (Path(prompt_file_info["path"]).read_text(encoding="utf-8", errors="replace")
+                        if prompt_file_info and prompt_file_info["exists"] else prompt)[-1500:],
         "cwd": os.getcwd(),
         "pid": os.getpid(),
     }) + "\n")
@@ -200,6 +202,10 @@ elif MODE == "crash":
     content("half an answer")
     print("thread 'main' panicked at core/src/lib.rs:42", file=sys.stderr, flush=True)
     sys.exit(101)
+elif MODE == "media_budget":
+    session()
+    fail("agent executor error: generating and executing: resolving message[92] media: mediaresolve: "
+         "request inline media budget exceeded: request media exceeds limit 25165824", rc=3)
 elif MODE == "quota":
     session()
     fail("You've hit your usage limit. Upgrade or try again in 5 days (weekly limit reached).")
