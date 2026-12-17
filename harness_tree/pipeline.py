@@ -772,6 +772,19 @@ def _unchanged_since_tree(worktree: Path, tree: str, path: str) -> bool:
     return have.returncode == 0 and have.stdout.strip() == blob
 
 
+def _path_digest(path: Path) -> str:
+    """Digest of what a worktree path holds ("" when it is missing or unreadable): a symlink's
+    target, else the file's bytes. Only compared with an earlier digest of the same path."""
+    try:
+        if path.is_symlink():
+            return "link:" + hashlib.sha1(os.fsencode(os.readlink(path))).hexdigest()
+        if not path.is_file():
+            return ""
+        return hashlib.sha1(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
 # Parts of a test command's output that change from one run to the next without meaning
 # anything (clock times, durations, commit ids, addresses, temp names, progress): they are
 # masked before the change's output is compared with the base's. Each entry is (pattern,
@@ -1648,6 +1661,9 @@ class _ChatTurn:
     land_status: str = ""  # the lander's answer for this turn's latest commit ("" = none received)
     refork_checked: bool = False  # the pre-write rebuild check ran in this turn (once per turn)
     refork_stuck: str = ""  # an interrupted rebuild left the branch in an unknown state: nothing writes
+    # Rebuilt files the base's ignore rules hide, as the last Reviewer was shown them (path ->
+    # content digest): only these are staged again at the commit without forcing FAIL.
+    refork_seen: dict[str, str] = field(default_factory=dict)
 
 
 class HarnessOrchestrator:
@@ -1921,11 +1937,24 @@ class HarnessOrchestrator:
         if status == "landed":
             # fork..head is on the base branch now; later diffs must start after it.
             fields["fork_sha"] = head
-            # A rebuild's state goes once a commit made after it has landed. Never mid-apply:
-            # the recovery at the next attach needs it.
-            if not superseded and self.sessions.get(session_id).get("refork_state") != "applying":
+            # A rebuild's state goes once a commit made after it has landed, also when that
+            # answer arrives late, for an older head than the chat's newest commit. Never
+            # mid-apply: the recovery at the next attach needs it.
+            record = self.sessions.get(session_id)
+            if record.get("refork_state") != "applying" and (
+                not superseded or self._landed_after_rebuild(record, head)
+            ):
                 fields.update({name: "" for name in _REFORK_FIELDS})
         self.sessions.update(session_id, **fields)
+
+    def _landed_after_rebuild(self, record: dict[str, Any], head: str) -> bool:
+        """True when ``head`` (a landed commit) was made after the chat's rebuild: it descends
+        from the base the branch was rebuilt on. False without a rebuild state."""
+        tip = str(record.get("refork_tip") or "")
+        if not tip or not head or head == tip:
+            return False
+        worktree = self._record_worktree(record)
+        return worktree is not None and landing.is_ancestor(worktree, tip, head)
 
     def _absorb_land_result(self, turn: _ChatTurn, result: dict[str, Any], prev_verdict: str = "") -> str:
         """Apply a lander answer for this chat's newest head or an earlier one; returns the outcome text.
@@ -2429,8 +2458,9 @@ class HarnessOrchestrator:
         record = self.sessions.get(turn.session_id)
         prev_verdict = record.get("verdict", "")
 
-        # Rebuilt files the base's ignore rules hide must be committed too (`git add -A` skips them).
-        self._refork_restage(turn)
+        # Rebuilt files the base's ignore rules hide must be committed too (`git add -A` skips
+        # them); only what the last Reviewer saw of them goes in without forcing FAIL.
+        yield from self._refork_restage_reviewed(turn)
         dirty = landing.dirty_paths(worktree)
         head_now = landing.rev_parse(worktree, "HEAD")
         if not dirty and head_now == turn.turn_start_sha:
@@ -3474,6 +3504,8 @@ class HarnessOrchestrator:
             return bool(now_tree)
         patch = landing.snapshot_diff(cwd, snap, now)
         saved = landing.save_harness_patch(cwd, "failed", f"{slug}-{label}", patch)
+        if turn is not None:
+            turn.refork_seen = {}  # what a Reviewer saw is gone with the undo (the index is reset)
         ok, err = landing.restore_worktree_state(cwd, snap)
         if ok:
             yield StreamDelta(
@@ -3572,6 +3604,11 @@ class HarnessOrchestrator:
         review_line = record.get("review_line")
         if isinstance(review_line, str):
             turn.review_line = review_line
+        seen = record.get("refork_seen")
+        if record.get("status") == TURN_REVIEWED and isinstance(seen, dict):
+            # Only a reviewed turn goes straight to its commit; any other resumed run reaches a
+            # Reviewer again, which records what it is shown.
+            turn.refork_seen = {str(k): str(v) for k, v in seen.items()}
 
     def _resume_reviewed(
         self,
@@ -3787,6 +3824,8 @@ class HarnessOrchestrator:
 
             if errors and own_worktree and pre_snap and writes:
                 yield from self._heal_branch(turn, cwd, f"failed {stage.name} attempt", block=False)
+                if turn is not None:
+                    turn.refork_seen = {}  # the retry's Reviewer prompt records it again
                 ok, err = landing.restore_worktree_state(cwd, pre_snap)
                 if not ok:
                     yield StreamDelta(reasoning=f"\n⚠ Could not reset the worktree before retrying: {err}\n")
@@ -3866,6 +3905,8 @@ class HarnessOrchestrator:
                     # whatever is left (guard off in a legacy shared checkout).
                     shown = ", ".join(changed[:6])
                     if own_worktree and pre_snap:
+                        if turn is not None:
+                            turn.refork_seen = {}
                         landing.restore_worktree_state(cwd, pre_snap)
                         problem = f"[{cand.provider}] read-only stage changed files ({shown}); undone"
                     elif not self._other_chats_running(session_id):
@@ -4585,6 +4626,7 @@ class HarnessOrchestrator:
                     review_line=turn.review_line,
                     turn_wrote=bool(turn.wrote),
                     exec_ran=bool(turn.exec_ran),
+                    refork_seen=dict(turn.refork_seen),
                 )
             record.update(fields)
             self.turn_states.save(session_id, record)
@@ -4762,6 +4804,12 @@ class HarnessOrchestrator:
                     if not record.get("start_snapshot"):
                         _save(start_snapshot=cur_snap)
                     _save(snapshot=cur_snap)
+                if own and stage.mode == "review" and self._refork_review_view(turn, cwd):
+                    # Rebuilt files the base ignores that an undo or retry dropped from the
+                    # index are staged again, so the Reviewer (parallel branches too) sees them,
+                    # and the snapshot an undo of this stage goes back to holds them.
+                    cur_snap = self._snapshot(cwd)
+                    _save(snapshot=cur_snap)
                 review_base = self._review_base(turn)
                 writes = _stage_writes(stage)
                 is_git = (cwd / ".git").exists()
@@ -4829,6 +4877,8 @@ class HarnessOrchestrator:
                             fanout_max=(self.cfg.exec_fanout_max if self._fanout_offered(stages, _idx) else 0),
                         )
                     elif cand.mode == "review":
+                        # (each attempt: a retry's restore drops staged ignored rebuilt files)
+                        self._refork_review_view(turn, _cwd)
                         prompt = _build_reviewer_prompt(
                             _up,
                             plan_path,
@@ -4940,6 +4990,8 @@ class HarnessOrchestrator:
                     return
 
                 _note_usage(stage.name, str(result.get("provider")), result.get("usage"))
+                if turn is not None and stage.mode == "review":
+                    self._refork_seen_refresh(turn)  # the Reviewer's own edits count as seen
                 stage_output = str(result.get("output") or "").strip()
                 branch_texts = list(branch_result.get("branch_texts") or [stage_output])
                 branch_errors = list(branch_result.get("branch_errors") or [])
@@ -5031,6 +5083,10 @@ class HarnessOrchestrator:
                             )
                             feedback = self._test_feedback(failures, waived)
                             pre_fix_head = landing.rev_parse(cwd, "HEAD") if is_git else ""
+                            if own:
+                                # The gate's restore unstaged ignored rebuilt files: staged again
+                                # before the snapshot, so undoing the fix round keeps them.
+                                self._refork_restage(turn)
                             # The Reviewer-approved state: a fix round that does not finish is
                             # undone back to it (kept as a patch), never committed half-done.
                             fix_snap = self._snapshot(cwd) if own else ""
@@ -5071,6 +5127,8 @@ class HarnessOrchestrator:
                                 )
                                 break
                             _note_usage(stage.name + " (test fix)", str(fix.get("provider")), fix.get("usage"))
+                            if turn is not None:
+                                self._refork_seen_refresh(turn)
                             stage_output = str(fix.get("output") or "").strip()
                             review_texts = [stage_output]
                             verdict, _line = landing.parse_review_verdict(stage_output)
@@ -5513,14 +5571,10 @@ class HarnessOrchestrator:
         yield from self._refork_branch(turn, in_turn=False)
 
     @staticmethod
-    def _refork_stage_ignored(worktree: Path, base_sha: str, tree: str) -> list[str]:
-        """Stage (``git add -f``) the rebuilt files the base's ignore rules hide.
-
-        A file the chat had (tracked) under a path the newest base ignores comes back from the
-        merged tree untracked and ignored: `git add -A` would leave it out and the chat's
-        version would be dropped without a word. Only paths where the merged tree differs from
-        the base and that exist on disk count. Returns the paths staged.
-        """
+    def _refork_ignored(worktree: Path, base_sha: str, tree: str, *, staged_too: bool = False) -> list[str]:
+        """Rebuilt files the base's ignore rules hide: paths where the merged tree differs from
+        the base, that exist on disk and that the ignore rules match. Only the ones out of the
+        index (what `git add -A` leaves out) unless ``staged_too``."""
         if not base_sha or not tree:
             return []
         diff = landing.run_git(worktree, "diff", "--name-only", "-z", "--no-renames", base_sha, tree)
@@ -5533,10 +5587,16 @@ class HarnessOrchestrator:
         ]
         if not present:
             return []
-        # (check-ignore reads plain paths; it refuses literal-pathspec mode)
-        check = landing.run_git(worktree, "check-ignore", "-z", "--stdin", input_text="\0".join(present) + "\0")
-        ignored = [path for path in check.stdout.split("\0") if path] if check.returncode == 0 else []
-        if not ignored:
+        # (check-ignore reads plain paths; it refuses literal-pathspec mode. Without --no-index
+        # it skips paths in the index.)
+        args = ["check-ignore", "-z", "--stdin"] + (["--no-index"] if staged_too else [])
+        check = landing.run_git(worktree, *args, input_text="\0".join(present) + "\0")
+        return [path for path in check.stdout.split("\0") if path] if check.returncode == 0 else []
+
+    @staticmethod
+    def _refork_force_add(worktree: Path, paths: list[str]) -> list[str]:
+        """``git add -f`` exactly ``paths`` (literal); returns them, or [] when git failed."""
+        if not paths:
             return []
         add = landing.run_git(
             worktree,
@@ -5544,17 +5604,103 @@ class HarnessOrchestrator:
             "-f",
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
-            input_text="\0".join(ignored) + "\0",
+            input_text="\0".join(paths) + "\0",
             extra_env={"GIT_LITERAL_PATHSPECS": "1"},
         )
-        return ignored if add.returncode == 0 else []
+        return list(paths) if add.returncode == 0 else []
 
-    def _refork_restage(self, turn: _ChatTurn) -> None:
-        """Stage the ignored files of a pending rebuild again (an undo or the test gate's
-        restore resets the index): before a review and before the commit."""
+    @classmethod
+    def _refork_stage_ignored(cls, worktree: Path, base_sha: str, tree: str) -> list[str]:
+        """Stage (``git add -f``) the rebuilt files the base's ignore rules hide.
+
+        A file the chat had (tracked) under a path the newest base ignores comes back from the
+        merged tree untracked and ignored: `git add -A` would leave it out and the chat's
+        version would be dropped without a word. Returns the paths staged.
+        """
+        return cls._refork_force_add(worktree, cls._refork_ignored(worktree, base_sha, tree))
+
+    def _refork_restage_state(self, turn: _ChatTurn | None) -> tuple[str, str] | None:
+        """(base sha, merged tree) of a rebuild whose work is not committed yet, else None."""
+        if turn is None or not turn.in_worktree:
+            return None
         record = self.sessions.get(turn.session_id)
-        if record.get("refork_state") == "applied" and self._refork_pending(record):
-            self._refork_stage_ignored(turn.worktree_path, record.get("refork_tip", ""), record.get("refork_tree", ""))
+        if record.get("refork_state") != "applied" or not self._refork_pending(record):
+            return None
+        tip = str(record.get("refork_tip") or "")
+        tree = str(record.get("refork_tree") or "")
+        return (tip, tree) if tip and tree else None
+
+    def _refork_restage(self, turn: _ChatTurn | None) -> list[str]:
+        """Stage the ignored files of a pending rebuild again (an undo, a retry or the test
+        gate's restore resets the index): before a review stage's snapshot. Returns them."""
+        state = self._refork_restage_state(turn)
+        if state is None or turn is None:
+            return []
+        return self._refork_stage_ignored(turn.worktree_path, *state)
+
+    def _refork_review_view(self, turn: _ChatTurn | None, cwd: Path) -> list[str]:
+        """Right before a Reviewer is shown the chat's changes (a review stage's start and each
+        attempt's prompt): stage the ignored rebuilt files again and remember what it is shown
+        of them (``turn.refork_seen``: path -> digest). Returns the paths it had to stage."""
+        if turn is None or not self._own_worktree(turn, cwd):
+            return []
+        state = self._refork_restage_state(turn)
+        if state is None:
+            turn.refork_seen = {}
+            return []
+        worktree = turn.worktree_path
+        staged = self._refork_stage_ignored(worktree, *state)
+        hidden = set(self._refork_ignored(worktree, *state))  # still out of the index: not shown
+        turn.refork_seen = {
+            path: _path_digest(worktree / path)
+            for path in self._refork_ignored(worktree, *state, staged_too=True)
+            if path not in hidden
+        }
+        return staged
+
+    @staticmethod
+    def _refork_seen_refresh(turn: _ChatTurn) -> None:
+        """A Reviewer finished: its own edits of the ignored rebuilt files it was shown are
+        what it vouches for (a file it deleted drops out)."""
+        if not turn.refork_seen or not turn.worktree_path:
+            return
+        fresh: dict[str, str] = {}
+        for path in turn.refork_seen:
+            digest = _path_digest(turn.worktree_path / path)
+            if digest:
+                fresh[path] = digest
+        turn.refork_seen = fresh
+
+    def _refork_restage_reviewed(self, turn: _ChatTurn) -> Iterator[StreamDelta]:
+        """At the commit: ignored rebuilt files out of the index again (an undo, a retry, the
+        test gate's restore or an agent reset it) are staged, so the chat's version is not
+        dropped. One the last Reviewer of this turn was not shown exactly as it is now forces
+        FAIL (a landing blocker, carried to the next Reviewer): it never lands unreviewed."""
+        state = self._refork_restage_state(turn)
+        if state is None:
+            return
+        worktree = turn.worktree_path
+        paths = self._refork_ignored(worktree, *state)
+        if not paths:
+            return
+        unseen = [path for path in paths if turn.refork_seen.get(path) != _path_digest(worktree / path)]
+        added = self._refork_force_add(worktree, paths)
+        shown = ", ".join(unseen[:8]) + (" …" if len(unseen) > 8 else "")
+        if not added:
+            blocker = (
+                f"rebuilt file(s) under paths {turn.base_branch or 'the base'} ignores could not be staged "
+                f"(this chat's version would be missing): " + ", ".join(paths[:8])
+            )
+        elif unseen:
+            blocker = (
+                f"rebuilt file(s) under paths {turn.base_branch or 'the base'} ignores are committed although "
+                f"no Reviewer saw them as they are now: {shown}"
+            )
+        else:
+            return
+        if blocker not in turn.land_blockers:
+            turn.land_blockers.append(blocker)
+        yield StreamDelta(reasoning=f"\n⚠ {blocker}\n")
 
     def _refork_put_tree(self, worktree: Path, base_sha: str, tree: str) -> tuple[bool, str]:
         """Branch onto ``base_sha``, then (unless ``tree`` is "") the merged files as uncommitted edits."""
@@ -5865,6 +6011,15 @@ class HarnessOrchestrator:
         total = 2 if run_exec else 1
         yield StreamDelta(reasoning=f"\n↻ Rebuild round {round_no} on {base}\n")
 
+        def _found() -> dict[str, Any]:
+            # What the round's write guards found lives in the record too (as the main
+            # pipeline's `_save` keeps it): a resumed run restores it and still forces FAIL.
+            return {
+                "land_blockers": list(turn.land_blockers),
+                "merge_conflicts": dict(turn.merge_conflicts),
+                "exec_ran": bool(turn.exec_ran),
+            }
+
         def _running(stage_idx: int, name: str, snap: str) -> None:
             # `continue` after a restart resumes the pipeline at this stage, with the rebuilt
             # edits still to commit and no Reviewer verdict carried over.
@@ -5881,6 +6036,7 @@ class HarnessOrchestrator:
                 turn_wrote=True,
                 review_line="",
                 pid=os.getpid(),
+                **_found(),
             )
 
         def _undo(snap: str, label: str, mark: int, start_head: str) -> Generator[StreamDelta, None, None]:
@@ -5892,6 +6048,7 @@ class HarnessOrchestrator:
         mark = len(turn.land_blockers)
         pre_head = ""
         label = "rebuild"
+        to_commit = False  # the round ends with the commit/land step (True is returned)
         try:
             if run_exec:
                 assert exec_stage is not None
@@ -5935,6 +6092,7 @@ class HarnessOrchestrator:
                 dirty = landing.dirty_paths(cwd)
                 pending = self.sessions.get(turn.session_id)
                 if dirty == [] and landing.rev_parse(cwd, "HEAD") == pending.get("refork_tip"):
+                    to_commit = True
                     return True  # nothing left to review: the commit step records 'rebuilt_empty'
 
             self._refork_restage(turn)
@@ -5946,6 +6104,7 @@ class HarnessOrchestrator:
             _running(review_idx, review_stage.name, snap)
 
             def _review_prompt(cand: StageConfig, _resumed: bool, _retry: bool) -> tuple[str, str | None]:
+                self._refork_review_view(turn, cwd)
                 prompt = _build_reviewer_prompt(
                     task,
                     plan_path,
@@ -5987,6 +6146,7 @@ class HarnessOrchestrator:
                 )
                 return False
             output = str(res.get("output") or "")
+            self._refork_seen_refresh(turn)
             self._note_stage_for_landing(turn, review_stage, branch_texts=[output])
             verdict, _line = landing.parse_review_verdict(output)
             if verdict == "PASS" and self.cfg.test_commands:
@@ -6009,6 +6169,7 @@ class HarnessOrchestrator:
                 else:
                     yield StreamDelta(content="\n\n✓ Harness test gate passed on the rebuilt branch\n")
             snap = ""  # the round finished: nothing of it is undone any more
+            to_commit = True
             return True
         except Exception as exc:  # noqa: BLE001 - a harness bug must not leave half-written edits
             import traceback
@@ -6023,7 +6184,31 @@ class HarnessOrchestrator:
             )
             return False
         finally:
-            self._note_land_progress(turn, status=TURN_DONE, error="")
+            if not to_commit:
+                # No commit follows: what the round's write guards found must outlive this turn.
+                self._keep_round_blockers(turn)
+            if not to_commit and (self._shutting_down or procs.shutting_down()):
+                # A graceful restart (deploy) cut the round: resumable like the main pipeline's
+                # stages, so the client's retry or `continue` resumes it at this stage.
+                self._note_land_progress(
+                    turn, status=TURN_INTERRUPTED, error="the harness was stopped while this turn was running", **_found()
+                )
+            else:
+                self._note_land_progress(turn, status=TURN_DONE, error="", **_found())
+
+    def _keep_round_blockers(self, turn: _ChatTurn) -> None:
+        """A rebuild round that ends without its commit (stopped, failed, cut by a restart):
+        the landing problems its write guards found (another branch's files left in the
+        worktree, rewritten history) join the chat's pending ones, as an unfinished turn's do
+        (`_adopt_unfinished_turn`). The next commit's Reviewer is told about them, and only a
+        full Executor → Reviewer pass that the Reviewer passes clears them."""
+        if not turn.land_blockers:
+            return
+        pending = _load_blockers(self.sessions.get(turn.session_id).get("land_blockers"))
+        merged = pending + [b for b in turn.land_blockers if b not in pending]
+        if len(merged) != len(pending):
+            self.sessions.update(turn.session_id, land_blockers=json.dumps(merged))
+            self._log(f"chat={turn.slug} kept {len(merged) - len(pending)} landing problem(s) of an unfinished rebuild round")
 
     def _refork_rounds(
         self,
