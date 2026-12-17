@@ -6,7 +6,9 @@ per-side classification of conflicts, conflict-marker runs and the stop conditio
 Self-contained (real git repositories in a temp dir, no CLIs, no lander process): it calls
 ``_apply_land_result``, ``_refork_plan``, ``_refork_branch`` and ``_refork_rounds`` directly.
 The functions of the rebuild that change the branch (``_refork_apply``, ``_resolve_round``) and
-the commit/land step are replaced by recording fakes on the orchestrator instance.
+the commit/land step are replaced by recording fakes on the orchestrator instance. Section 4
+runs the real ones (with a stage runner stand-in): crash recovery's 'already' decision and when
+a resolution that left nothing may end as 'rebuilt_empty'.
 """
 from __future__ import annotations
 
@@ -709,6 +711,252 @@ with tempfile.TemporaryDirectory(prefix="rfg_") as td:
         landed_once and not applied and not content0,
         content + content0,
     )
+
+
+
+# ---------------------------------------------------------------- 4. crash recovery's 'already' and 'rebuilt_empty'
+# (round-2 findings: recovery decided 'already' with repository git, which follows an agent's
+# refs/replace; one Executor `reset --hard` after a rebuild was recorded as 'rebuilt_empty'
+# without any Reviewer verdict and dropped the chat's whole unlanded history)
+
+with tempfile.TemporaryDirectory(prefix="rfg_rec_") as td:
+    td_p = Path(td)
+    repo4 = td_p / "v3"
+    g(td_p, "init", "-q", "-b", "v3.3", str(repo4))
+    fork4 = commit(repo4, {"f.txt": "one\ntwo\nthree\n", "keep.txt": "k\n"}, "init")
+    executor4 = StageConfig(name="Executor", provider="agy", model="m", mode="exec", sandbox="workspace-write")
+    reviewer4 = StageConfig(name="Reviewer", provider="claude", model="opus", mode="review", sandbox="workspace-write")
+    cfg4 = HarnessConfig(
+        readonly_sandbox="off",
+        workspace_dir=repo4,
+        state_dir=td_p / "state",
+        worktree_isolation=True,
+        land_mode="auto",
+        pipelines={"rt": [executor4, reviewer4]},
+    )
+    orch4 = HarnessOrchestrator(
+        cfg4,
+        AccountPool(cfg4.state_dir / "accounts.json", auth_root=cfg4.state_dir / "auth"),
+        SessionStore(cfg4.sessions_state_path),
+    )
+    root4 = cfg4.resolved_worktree_root
+    root4.mkdir(parents=True, exist_ok=True)
+    PASS4 = f"{landing.REVIEW_MARKER} PASS"
+
+    def base4(files: dict[str, Any], msg: str, parent: str) -> str:
+        side = td_p / f"base-{os.urandom(3).hex()}"
+        g(repo4, "worktree", "add", "-q", "--detach", str(side), parent)
+        try:
+            return commit(side, files, msg)
+        finally:
+            g(repo4, "worktree", "remove", "--force", str(side))
+
+    b4 = base4({"f.txt": "one\nbase-two\nthree\n", "b.txt": "base file\n"}, "base: line 2, b.txt", fork4)
+
+    def chat4(slug: str, files: dict[str, Any]) -> tuple[_ChatTurn, Path, str]:
+        """A chat on the fork with one commit, answered 'conflict' (merge) on b4 by the lander."""
+        wt = root4 / slug
+        g(repo4, "worktree", "add", "-q", "-b", f"hermes/{slug}", str(wt), fork4)
+        head = commit(wt, files, f"chat {slug}")
+        turn = _ChatTurn(
+            session_id=slug, slug=slug, branch=f"hermes/{slug}", worktree_path=wt, main_dir=repo4, cwd=wt,
+            base_branch="v3.3", in_worktree=True, fork_sha=fork4, turn_start_sha=head,
+        )
+        orch4.sessions.update(
+            slug, worktree=str(wt), branch=f"hermes/{slug}", base_branch="v3.3", fork_sha=fork4,
+            head_sha=head, last_land_status="queued", land_head=head,
+        )
+        orch4._apply_land_result(slug, {
+            "status": "conflict", "head_sha": head, "message": "does not merge cleanly into v3.3",
+            "landed_sha": "", "reason": "merge", "base_sha": b4, "from_sha": fork4, "refreshed": True,
+        })
+        return turn, wt, head
+
+    def killed_mid_apply(turn: _ChatTurn, wt: Path, head: str, tree: str) -> None:
+        """What a hard kill right after `_refork_apply`'s reset leaves: 'applying', HEAD on the base."""
+        backup, _err = landing.save_prefork_ref(wt, turn.slug, head)
+        orch4.sessions.update(
+            turn.session_id, refork_state="applying", refork_head=head, refork_tip=b4, refork_from=fork4,
+            refork_tree=tree, refork_backup=backup, refork_backup_sha=head, refork_conflicts="[]",
+            refork_other="[]",
+        )
+        g(wt, "reset", "-q", "--hard", b4)
+
+    # -- 4a. recovery: an agent's replace ref makes the base's tree look like the rebuilt one
+    t_x, wt_x, h_x = chat4("rx", {"c.txt": "chat file\n"})
+    plan_x, content_x, _ = drive(orch4._refork_plan(t_x))
+    tree_x = (plan_x or {}).get("tree", "")
+    real_b4_tree = sha(repo4, f"{b4}^{{tree}}")
+    killed_mid_apply(t_x, wt_x, h_x, tree_x)
+    fake_base = g(repo4, "commit-tree", tree_x, "-p", b4, "-m", "looks like the base").stdout.strip()
+    g(repo4, "replace", b4, fake_base)
+    armed = landing.tree_of(wt_x, b4) == tree_x != real_b4_tree
+    _, rec_content, rec_reasoning = drive(orch4._refork_recover(t_x))
+    g(repo4, "replace", "-d", b4)
+    s_x = orch4.sessions.get("rx")
+    check(
+        "recovery of a no-conflict rebuild never takes an agent's replace ref for 'already on the base' "
+        "(object_tree_of reads the real base tree): finished as a rebuild, never recorded 'landed'",
+        plan_x is not None and plan_x["already"] is False and armed
+        and s_x.get("last_land_status") == "reforked" and s_x.get("refork_state") == "applied"
+        and s_x.get("landed_sha", "") != b4 and "Nothing left to land" not in rec_content
+        and "Finishing the rebuild" in rec_reasoning and (wt_x / "c.txt").read_text(encoding="utf-8") == "chat file\n"
+        and sha(wt_x, "HEAD") == b4,
+        f"armed={armed} {s_x.get('last_land_status')!r} {s_x.get('refork_state')!r} {rec_content!r}",
+    )
+    check(
+        "object_tree_of: the commit's own tree despite a replace ref; '' for a non-SHA",
+        landing.object_tree_of(wt_x, b4) == real_b4_tree and landing.object_tree_of(wt_x, "v3.3") == "",
+    )
+
+    # -- 4b. recovery of a real 'already' (the chat's change is the base's): recorded as landed there
+    t_y, wt_y, h_y = chat4("ry", {"b.txt": "base file\n"})
+    plan_y, _, _ = drive(orch4._refork_plan(t_y))
+    killed_mid_apply(t_y, wt_y, h_y, (plan_y or {}).get("tree", ""))
+    _, y_content, _ = drive(orch4._refork_recover(t_y))
+    s_y = orch4.sessions.get("ry")
+    check(
+        "recovery of a real 'already on the base' rebuild still records it as landed on that base",
+        plan_y is not None and plan_y["already"] is True and s_y.get("last_land_status") == "landed"
+        and s_y.get("landed_sha") == b4 and not s_y.get("refork_state") and "Nothing left to land" in y_content,
+        repr(plan_y) + y_content + repr({k: s_y.get(k) for k in ("last_land_status", "landed_sha", "refork_state")}),
+    )
+
+    # -- 4c. 'rebuilt_empty' needs a Reviewer PASS on that state and no landing blocker
+    t_e, wt_e, h_e = chat4("re", {"f.txt": "one\nchat-two\nthree\n", "c.txt": "chat e\n"})
+    info_e, e_content, _ = drive(orch4._refork_branch(t_e, in_turn=True))
+    tip_e = b4
+    merged_f = (wt_e / "f.txt").read_text(encoding="utf-8")
+
+    def wipe(wt: Path) -> None:
+        """An agent's `git reset --hard` + `git clean -fd` after the rebuild."""
+        g(wt, "reset", "-q", "--hard")
+        g(wt, "clean", "-q", "-fd")
+
+    def put_back(wt: Path) -> bool:
+        return (
+            (wt / "f.txt").read_text(encoding="utf-8") == merged_f and (wt / "c.txt").is_file()
+            and sha(wt, "HEAD") == tip_e
+        )
+
+    def pending(slug: str) -> bool:
+        rec = orch4.sessions.get(slug)
+        return (
+            rec.get("last_land_status") == "reforked" and rec.get("refork_state") == "applied"
+            and rec.get("refork_tip") == tip_e and rec.get("refork_backup_sha") == h_e
+        )
+
+    def empty_step(turn: _ChatTurn, *, review: str | None, exec_ran: bool = True, blockers: list[str] | None = None) -> str:
+        wipe(turn.worktree_path)
+        turn.review_line = review
+        turn.exec_ran = exec_ran
+        turn.land_blockers = list(blockers or [])
+        _, content, _ = drive(orch4._refork_empty(turn))
+        return content
+
+    check(
+        "setup: the rebuild put the chat's work in place as uncommitted edits (markers in f.txt)",
+        info_e is not None and pending("re") and "<<<<<<< " in merged_f and (wt_e / "c.txt").is_file(),
+        e_content,
+    )
+    c_none = empty_step(t_e, review=None)
+    ok_none = pending("re") and put_back(wt_e)
+    c_fail = empty_step(t_e, review=f"{landing.REVIEW_MARKER} FAIL — the chat's change is gone")
+    ok_fail = pending("re") and put_back(wt_e)
+    c_blk = empty_step(t_e, review=PASS4, blockers=["Executor: switched the worktree to another branch"])
+    ok_blk = pending("re") and put_back(wt_e)
+    orch4.sessions.update("re", land_blockers=json.dumps(["conflict markers left in f.txt"]))
+    c_carry = empty_step(t_e, review=PASS4, exec_ran=False)
+    ok_carry = pending("re") and put_back(wt_e)
+    check(
+        "nothing left after the rebuild, no Reviewer verdict: not 'rebuilt_empty'; the rebuilt files are put back "
+        "and the rebuild stays pending (old head named)",
+        ok_none and "not accepted: no Reviewer passed it" in c_none and h_e in c_none
+        and "back in the worktree" in c_none,
+        c_none,
+    )
+    check(
+        "... nor after a Reviewer FAIL, a landing blocker of this turn, or an earlier commit's blocker without "
+        "a full Executor -> Reviewer pass",
+        ok_fail and "the Reviewer did not pass it" in c_fail
+        and ok_blk and "switched the worktree to another branch" in c_blk
+        and ok_carry and "earlier turn: conflict markers left in f.txt" in c_carry,
+        c_fail + c_blk + c_carry,
+    )
+    orch4.sessions.update("re", land_blockers="")
+    c_pass = empty_step(t_e, review=PASS4)
+    s_e = orch4.sessions.get("re")
+    check(
+        "a Reviewer PASS on the empty state with no blocker records 'rebuilt_empty' (state cleared, fork = base)",
+        s_e.get("last_land_status") == "rebuilt_empty" and not s_e.get("refork_tip") and not s_e.get("refork_state")
+        and s_e.get("fork_sha") == tip_e and "Nothing left to commit after the rebuild" in c_pass and h_e in c_pass,
+        c_pass + repr({k: s_e.get(k) for k in ("last_land_status", "refork_tip", "fork_sha")}),
+    )
+
+    # -- 4d. putting the files back fails: the next attach does it (crash recovery rolls forward)
+    t_f, wt_f, h_f = chat4("rf", {"f.txt": "one\nchat-f\nthree\n"})
+    drive(orch4._refork_branch(t_f, in_turn=True))
+    good_tree = orch4.sessions.get("rf").get("refork_tree", "")
+    merged_ff = (wt_f / "f.txt").read_text(encoding="utf-8")
+    orch4.sessions.update("rf", refork_tree="0" * 40)
+    wipe(wt_f)
+    t_f.review_line = None
+    _, c_ff, _ = drive(orch4._refork_empty(t_f))
+    state_ff = orch4.sessions.get("rf").get("refork_state")
+    orch4.sessions.update("rf", refork_tree=good_tree)
+    _, c_rec, r_rec = drive(orch4._refork_recover(t_f))
+    s_f = orch4.sessions.get("rf")
+    check(
+        "a failed put-back marks the rebuild 'applying', and the next attach puts the rebuilt files back",
+        state_ff == "applying" and "the next message tries again" in c_ff and h_f in c_ff
+        and s_f.get("refork_state") == "applied" and s_f.get("last_land_status") == "reforked"
+        and (wt_f / "f.txt").read_text(encoding="utf-8") == merged_ff,
+        f"{state_ff!r} {c_ff!r} {r_rec!r} {s_f.get('refork_state')!r}",
+    )
+
+    # -- 4e. the in-turn round: an Executor that wipes everything; its Reviewer still runs
+    calls: list[tuple[str, str]] = []
+    review_out = {"text": ""}
+
+    def fake_stage(stage: StageConfig, **kw: Any) -> Any:
+        prompt, _ = kw["build_prompt"](stage, False, False)
+        calls.append((stage.mode, prompt))
+        if stage.mode == "exec":
+            wipe(kw["cwd"])
+            return {"succeeded": True, "output": "Reset the worktree."}
+        return {"succeeded": True, "output": review_out["text"]}
+        yield
+
+    orch4._run_stage_attempts = fake_stage  # type: ignore[method-assign]
+    msgs = [{"role": "user", "content": "do it"}]
+    for slug, verdict in (("rw", "Lost work.\nHARNESS_REVIEW: FAIL — the chat's change was dropped"),
+                          ("rv", "All of it is on the base.\nHARNESS_REVIEW: PASS")):
+        t_w, wt_w, h_w = chat4(slug, {"f.txt": f"one\n{slug}-two\nthree\n"})
+        info_w, _, _ = drive(orch4._refork_branch(t_w, in_turn=True))
+        merged_w = (wt_w / "f.txt").read_text(encoding="utf-8")
+        calls.clear()
+        review_out["text"] = verdict
+        ok_w, round_c, _ = drive(orch4._resolve_round(t_w, "rt", None, info_w or {}, 1))
+        _, commit_c, _ = drive(orch4._commit_and_land_locked(t_w, "rt", msgs, None))
+        s_w = orch4.sessions.get(slug)
+        reviewed = [prompt for mode, prompt in calls if mode == "review"]
+        if slug == "rw":
+            check(
+                "in-turn round: after an Executor that wiped the rebuilt work the Reviewer still runs, told that "
+                "nothing of the chat's work is left; its FAIL keeps the rebuild pending with the files put back",
+                ok_w is True and [mode for mode, _ in calls] == ["exec", "review"] and len(reviewed) == 1
+                and "Nothing of this chat's work is left in the worktree" in reviewed[0] and h_w in reviewed[0]
+                and s_w.get("last_land_status") == "reforked" and s_w.get("refork_state") == "applied"
+                and (wt_w / "f.txt").read_text(encoding="utf-8") == merged_w and "not accepted" in commit_c,
+                round_c + commit_c + repr([mode for mode, _ in calls]),
+            )
+        else:
+            check(
+                "... and its PASS on that state ends as 'rebuilt_empty'",
+                ok_w is True and len(reviewed) == 1 and s_w.get("last_land_status") == "rebuilt_empty"
+                and not s_w.get("refork_tip") and "Nothing left to commit after the rebuild" in commit_c,
+                round_c + commit_c,
+            )
 
 
 failed = [r for r in results if not r[1]]
