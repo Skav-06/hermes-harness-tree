@@ -10,13 +10,14 @@ Covers the notes / prompts / blockers part of the rebuild (round 2, builder C):
 * The note in parallel-branch stage prompts (``_build_stage_prompt``), one Executor instead of
   parallel branches or fan-out while a rebuild has not landed.
 * ``_landing_blockers``: files the rebuild marked stay blockers until each changed since the
-  rebuild and holds no marker line beyond its own versions (``landing.refork_open_conflicts``):
-  one marker kind alone counts (a half-resolved conflict, a leftover diff3 ``|||||||`` section,
-  a lone ``=======``), longer runs too, while marker-like lines the base's version of the file
-  has or the chat's own change added (a documented example, a heading underline) never block;
-  the versions are read without the shared repository's replace refs. The note never tells
-  agents to delete such lines, and ``classify_conflicts`` keeps a one-side version that holds
-  them as base_deleted / chat_deleted.
+  rebuild and holds no marker line git wrote in the rebuild (``landing.refork_open_conflicts``):
+  one SHA-labelled marker kind alone counts (a half-resolved conflict, a leftover diff3
+  ``|||||||`` section), longer runs too, and so does a ``=======`` left between the two versions
+  where git put it; marker-like lines a version of the file holds (a documented example, also
+  one the base deleted and the chat kept) or the resolution adds (a heading underline) never
+  block; the versions are read without the shared repository's replace refs. The note never
+  tells agents to delete such lines, and ``classify_conflicts`` keeps a one-side version that
+  holds them as base_deleted / chat_deleted.
 
 Self-contained: real git repositories, fake CLIs and a fake host lander in temp dirs.
 """
@@ -239,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_unit_") as td:
         "note lists open conflicts: markers left, and an untouched file whose short markers no scan sees",
         "Files with conflict markers from the rebuild" in exec_note
         and "t.txt (conflict markers left)" in exec_note and "s.txt (unchanged since the rebuild)" in exec_note
-        and "longer or shorter than seven characters" in exec_note,
+        and "each SHA is a commit of the rebuild" in exec_note and "repository setting" not in exec_note,
         exec_note,
     )
     check(
@@ -422,21 +423,56 @@ with tempfile.TemporaryDirectory(prefix="rfn_unit_") as td:
 
 L = landing.leftover_markers
 check(
-    "leftover_markers: one marker kind alone counts, `|||||||` and a lone `=======` too; CRLF and longer runs; "
-    "6-character runs, mid-line runs and `=======` with a label never",
+    "leftover_markers: one marker kind alone counts, `|||||||` too; CRLF and longer runs; 6-character runs, "
+    "mid-line runs and `=======` with a label never",
     L(b"a\n>>>>>>> x\n", b"") == [b">>>>>>> x"] and L(b"<<<<<<< x\n", b"") == [b"<<<<<<< x"]
-    and L(b"||||||| abc\nold\n", b"") == [b"||||||| abc"] and L(b"a\n=======\nb\n", b"") == [b"======="]
+    and L(b"||||||| abc\nold\n", b"") == [b"||||||| abc"]
     and L(b"<<<<<<<\r\n", b"") == [b"<<<<<<<"] and L(b"|" * 32 + b" s\n", b"") == [b"|" * 32 + b" s"]
     and L(b"<<<<<< a\n>>>>>> b\nx <<<<<<< y\n======= z\n", b"") == [],
-    repr(L(b"a\n=======\nb\n", b"")),
+)
+# One diff3 conflict as git writes it in a rebuild: labels are the merge's commit SHAs.
+T1, F1, H1 = "1" * 40, "2" * 40, "3" * 40
+SHAS = (T1, F1, H1)
+GIT = f"x\n<<<<<<< {T1}\na\n||||||| {F1}\no\n=======\nb\n>>>>>>> {H1}\ny\n".encode()
+sep_cases = {
+    "both versions kept": L(b"x\na\n=======\nb\ny\n", b"", merged=GIT, shas=SHAS) == [b"======="],
+    "started-from line kept": L(b"x\no\n=======\nb\ny\n", b"", merged=GIT, shas=SHAS) == [b"======="],
+    "base's side dropped": L(b"x\n=======\nb\ny\n", b"", merged=GIT, shas=SHAS) == [b"======="],
+    "chat's side dropped": L(b"x\na\n=======\ny\n", b"", merged=GIT, shas=SHAS) == [b"======="],
+    "CRLF": L(b"x\r\na\r\n=======\r\nb\r\ny\r\n", b"", merged=GIT, shas=SHAS) == [b"======="],
+    "at the start of the file": L(b"=======\nb\ny\n", b"", merged=GIT[2:], shas=SHAS) == [b"======="],
+    "at the end of the file": L(b"x\na\n=======\n", b"", merged=GIT[:-2], shas=SHAS) == [b"======="],
+    "resolved": L(b"x\na\nb\ny\n", b"", merged=GIT, shas=SHAS) == [],
+    "no merged file": L(b"x\na\n=======\nb\ny\n", b"") == [],
+    "other labels": L(b"x\na\n=======\nb\ny\n", b"", merged=GIT, shas=("4" * 40,)) == [],
+    "a new heading underline": L(b"Title\n=======\nx\na\nb\ny\n", b"", merged=GIT, shas=SHAS) == [],
+    "a blank line after it is not the end of the file": L(
+        b"x\na\n=======\n\n", b"", merged=GIT[:-2], shas=SHAS
+    ) == [],
+    "the base's own underline, resolved": L(
+        b"Title\n=======\nx\na\nb\ny\n", b"Title\n=======\n", merged=b"Title\n=======\n" + GIT, shas=SHAS
+    ) == [],
+    "the base's own underline plus git's separator": L(
+        b"Title\n=======\nx\na\n=======\nb\ny\n", b"Title\n=======\n", merged=b"Title\n=======\n" + GIT,
+        shas=SHAS,
+    ) == [b"======="],
+}
+check(
+    "leftover_markers: a bare `=======` counts only where a conflict in the merged file put it (between the two "
+    "versions, a side dropped, at the file's edges, CRLF) and beyond the file's own; a heading underline never",
+    all(sep_cases.values()),
+    repr([k for k, v in sep_cases.items() if not v]),
 )
 check(
-    "leftover_markers: the base's own lines and the chat's net additions are allowed, by count; binary never",
+    "leftover_markers: lines a version of the file holds are allowed, by count (the base's, the chat's, or both "
+    "sides' additions together); binary never",
     L(b"<<<<<<< HEAD\n=======\n>>>>>>> f\n", b"x\n<<<<<<< HEAD\n=======\n>>>>>>> f\n") == []
-    and L(b"=======\n=======\n", b"=======\n") == [b"======="]
-    and L(b"=======\n=======\n", b"=======\n", b"t\n", b"t\n=======\n") == []
-    and L(b"=======\n=======\n", b"=======\n", b"=======\n", b"=======\n") == [b"======="]
-    and L(b"=======\n=======\n", b"=======\n", None, b"=======\n=======\n") == [b"======="]
+    and L(b"<<<<<<< a\n<<<<<<< a\n", b"<<<<<<< a\n") == [b"<<<<<<< a"]
+    and L(b"<<<<<<< a\n<<<<<<< a\n", b"<<<<<<< a\n", b"t\n", b"t\n<<<<<<< a\n") == []
+    and L(b"<<<<<<< a\n<<<<<<< a\n", b"<<<<<<< a\n", b"<<<<<<< a\n", b"<<<<<<< a\n") == [b"<<<<<<< a"]
+    and L(b"<<<<<<< a\n", b"", b"<<<<<<< a\n", b"<<<<<<< a\n") == []
+    and L(b"<<<<<<< a\n<<<<<<< a\n", b"<<<<<<< a\n", None, b"<<<<<<< a\n<<<<<<< a\n") == []
+    and L(b"<<<<<<< a\n", b"", None, None) == [b"<<<<<<< a"]
     and L(b"\x00<<<<<<< a\n>>>>>>> b\n", b"") == [],
 )
 
@@ -460,6 +496,8 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "guide.rst": "Title\n=======\n\ntext\n",
         "gone.md": "g1\n" + EXAMPLE,
         "kept.md": "k1\n" + EXAMPLE,
+        "sec.rst": "Top\n\nOld part\n=======\n\nold text\n",
+        "ex.md": "Intro\n" + EXAMPLE + "after\n",
     })
     _g(repo, "commit", "--quiet", "-m", "fork")
     fork = _out(repo, "rev-parse", "HEAD")
@@ -470,6 +508,8 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "guide.rst": "Title\n=======\n\ntext chat\n\nNew part\n=========\n\nmore\n",
         "gone.md": "g1 chat\n" + EXAMPLE,
         "kept.md": None,
+        "sec.rst": "Top\n\nOld part\n=======\n\nchat text\n",
+        "ex.md": "Intro\n" + EXAMPLE.replace("ours", "mine") + "after\n",
     })
     _g(repo, "commit", "--quiet", "-m", "chat")
     head = _out(repo, "rev-parse", "HEAD")
@@ -480,6 +520,8 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "guide.rst": "Title\n=======\n\ntext base\n",
         "gone.md": None,
         "kept.md": "k1 base\n" + EXAMPLE,
+        "sec.rst": "Top\n",
+        "ex.md": "Intro\nafter\n",
     })
     _g(repo, "commit", "--quiet", "-m", "base")
     tip = _out(repo, "rev-parse", "HEAD")
@@ -488,7 +530,8 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     check(
         "classify_conflicts: a deleted-on-one-side file whose kept version holds a conflict example is still "
         "base_deleted / chat_deleted, never a text conflict; real text conflicts are text",
-        not err and not cerr and sorted(text_paths) == ["app.py", "doc.md", "guide.rst"] and not unknown
+        not err and not cerr and sorted(text_paths) == ["app.py", "doc.md", "ex.md", "guide.rst", "sec.rst"]
+        and not unknown
         and sorted(other, key=lambda i: i["path"]) == [
             {"path": "gone.md", "kind": "base_deleted"}, {"path": "kept.md", "kind": "chat_deleted"},
         ],
@@ -497,7 +540,9 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
     wt = td_p / "wt"
     _g(repo, "worktree", "add", "--quiet", "-b", "hermes/rfm", str(wt), tip)
     landing.restore_worktree_state(wt, tree)
-    merged = {rel: (wt / rel).read_text(encoding="utf-8") for rel in ("app.py", "doc.md", "guide.rst")}
+    merged = {
+        rel: (wt / rel).read_text(encoding="utf-8") for rel in ("app.py", "doc.md", "guide.rst", "sec.rst", "ex.md")
+    }
     cfg = HarnessConfig(
         readonly_sandbox="off", workspace_dir=repo, state_dir=td_p / "state", worktree_isolation=True,
         land_mode="auto", pipelines={"x": [StageConfig(name="Executor", provider="agy", model="m", mode="exec")]},
@@ -527,8 +572,7 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
 
     check(
         "every rebuilt text conflict starts open (git's diff3 markers are labelled with commit SHAs)",
-        _open() == {"app.py": "conflict markers left", "doc.md": "conflict markers left",
-                    "guide.rst": "conflict markers left"}
+        _open() == {path: "conflict markers left" for path in ("app.py", "doc.md", "guide.rst", "sec.rst", "ex.md")}
         and f"<<<<<<< {tip}" in merged["app.py"] and f"||||||| {fork}" in merged["app.py"],
         repr(_open()) + merged["app.py"],
     )
@@ -541,6 +585,26 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "doc.md" not in opened and "guide.rst" not in opened and "app.py" in opened,
         repr(opened),
     )
+    _put("guide.rst", "Title\n=======\n\ntext base and chat\n\nInstall\n=======\n\nrun it\n\nNew part\n=========\n\nmore\n")
+    _put("sec.rst", "Top\n\nOld part\n=======\n\nchat text\n")
+    _put("ex.md", "Intro\n" + EXAMPLE.replace("ours", "mine") + "after\n")
+    opened = _open()
+    check(
+        "a heading underline the resolution adds, the chat's section the base deleted (with its underline) and "
+        "the chat's edited example the base deleted are content: never a blocker (they used to block forever)",
+        not {"guide.rst", "sec.rst", "ex.md"} & set(opened) and "app.py" in opened,
+        repr(opened),
+    )
+    _put("ex.md", "Intro\nafter\n")
+    _put("sec.rst", "Top\n")
+    check("keeping the base's deletion resolves them too", not {"sec.rst", "ex.md"} & set(_open()), repr(_open()))
+    _put("guide.rst", "Title\n=======\n\ntext base\n=======\ntext chat\n\nNew part\n=========\n\nmore\n")
+    check(
+        "git's `=======` left between the two versions still counts in a file whose title underline matches it",
+        _open().get("guide.rst") == "conflict markers left",
+        repr(_open()),
+    )
+    _put("guide.rst", "Title\n=======\n\ntext base and chat\n\nNew part\n=========\n\nmore\n")
     half = {
         "only `>>>>>>>` deleted (half resolved)": _drop("app.py", ">>>>>>>"),
         "only the opening line left": _drop("app.py", "|||||||", "=======", ">>>>>>>"),
@@ -561,9 +625,9 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
                          "(conflict markers left)") for v in still.values()),
         repr(still),
     )
-    _put("doc.md", "# Resolving conflicts\nintro base and chat\n" + EXAMPLE.replace("=======\n", "=======\n=======\n") + "end\n")
+    _put("doc.md", "# Resolving conflicts\nintro base\n=======\nintro chat\n" + EXAMPLE + "end\n")
     check(
-        "a separator git wrote, left in a file whose own example has one, still counts (by count)",
+        "git's `=======` left between the two versions, in a file whose own example has one, still counts",
         _open().get("doc.md") == "conflict markers left",
         repr(_open()),
     )
@@ -597,14 +661,18 @@ with tempfile.TemporaryDirectory(prefix="rfn_mark_") as td:
         "marker-like lines the file's own versions have; never 'remove every marker line'",
         "remove every marker line" not in exec_open and "remove each of those four marker lines" in exec_open
         and "between `|||||||` and `=======`" in exec_open and "are part of the file: keep them" in exec_open
+        and "repository setting" not in exec_open
         and "app.py (conflict markers left)" in exec_open and "Files with conflict markers" not in exec_note,
         exec_open,
     )
     check(
-        "the Reviewer's FAIL rule is about marker lines the rebuild added, a lone `|||||||`/`=======` included; "
-        "the file's own marker-like lines are content",
-        "FAIL if a conflict marker line the rebuild added is left (also a lone `|||||||` or `=======` line" in review_note
-        and "already has are content" in review_note and "FAIL if any conflict marker line is left" not in review_note,
+        "the Reviewer's FAIL rule is about marker lines git wrote in the rebuild (SHA-labelled, one alone too, "
+        "or a `=======` between the two versions); other marker-like lines are content",
+        "FAIL if a conflict marker git wrote in the rebuild is left" in review_note
+        and "labelled with a commit SHA (one alone too)" in review_note
+        and "a `=======` line still between the two versions" in review_note
+        and "heading underline, a documented example, a test fixture) are content" in review_note
+        and "FAIL if any conflict marker line is left" not in review_note,
         review_note,
     )
     check(

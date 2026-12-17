@@ -5257,13 +5257,14 @@ class HarnessOrchestrator:
         """Files a rebuild left conflict markers in that are not resolved yet: (path, why).
 
         A file is resolved once it changed since the rebuild (it no longer holds its blob in the
-        merged tree, ``refork_tree``) and has no conflict marker line left that its own versions
-        do not account for (``landing.refork_open_conflicts``): any ``<<<<<<<``, ``|||||||``,
-        ``=======`` or ``>>>>>>>`` line (or longer run) beyond what the base's version of the
-        file has, plus what this chat's own change added. So a half-resolved conflict or a
-        leftover ``|||||||`` section stays open, and a documented conflict example the file
-        legitimately holds never keeps the chat from landing. An untouched file stays open even
-        when its markers are not recognised (a custom ``conflict-marker-size``).
+        merged tree, ``refork_tree``) and has no marker line git wrote in the rebuild left
+        (``landing.refork_open_conflicts``): a ``<<<<<<<``, ``|||||||`` or ``>>>>>>>`` line
+        beyond what the file's own versions hold (git labels them with the merge's commit SHAs),
+        or a bare ``=======`` still between the two sides where a conflict put it. So a
+        half-resolved conflict or a leftover ``|||||||`` section stays open, while a documented
+        conflict example a version of the file holds, or a heading underline the resolution
+        adds, never keeps the chat from landing. An untouched file stays open even when its
+        markers are not recognised.
         """
         paths = _load_blockers(record.get("refork_conflicts"))
         if not paths or not turn.worktree_path:
@@ -5350,9 +5351,10 @@ class HarnessOrchestrator:
                 f"The change snapshot is relative to {origin} {tip[:7]}. Check that this chat's "
                 f"changes are intact AND that nothing {origin} changed was dropped or reverted"
                 + (" by the conflict resolution in " + ", ".join(touched[:20]) if touched else "")
-                + ". FAIL if a conflict marker line the rebuild added is left (also a lone "
-                "`|||||||` or `=======` line, or the lines both sides started from); marker-like lines "
-                f"that {origin}'s version of a file or this chat's own change already has are content."
+                + ". FAIL if a conflict marker git wrote in the rebuild is left: a `<<<<<<<`, `|||||||` or "
+                "`>>>>>>>` line labelled with a commit SHA (one alone too), the lines both sides started "
+                "from, or a `=======` line still between the two versions. Other marker-like lines (a "
+                "heading underline, a documented example, a test fixture) are content."
             )
             if open_text:
                 lines.append(f"Conflicts from the rebuild that are still unresolved: {open_text}.")
@@ -5378,12 +5380,11 @@ class HarnessOrchestrator:
                 + open_text
                 + f". In each conflict the `<<<<<<< <SHA>` line starts {origin}'s version, `||||||| <SHA>` "
                 "the lines both sides started from, `=======` this chat's version and `>>>>>>> <SHA>` ends "
-                "it (a repository setting can make the marker runs longer or shorter than seven "
-                f"characters). Resolve every conflict so that {origin}'s change AND this chat's intent both "
-                "survive: remove each of those four marker lines and the started-from lines between "
-                "`|||||||` and `=======`; the chat cannot land while one of them is left. Marker-like "
-                f"lines that {origin}'s version of the file or this chat's own change already has (a "
-                "documented example, a test fixture, a heading underline) are part of the file: keep them."
+                f"it (each SHA is a commit of the rebuild). Resolve every conflict so that {origin}'s change "
+                "AND this chat's intent both survive: remove each of those four marker lines and the "
+                "started-from lines between `|||||||` and `=======`; the chat cannot land while one of them "
+                "is left. Other marker-like lines (a heading underline, a documented example, a test "
+                "fixture) are part of the file: keep them."
             )
         if other_lines:
             lines.append("Files git could not merge line by line in the rebuild:")

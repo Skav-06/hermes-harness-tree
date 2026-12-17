@@ -389,7 +389,12 @@ with tempfile.TemporaryDirectory(prefix="rfg_") as td:
     g(main_repo, "commit-graph", "write", "--reachable")
     forged = forge_commit_graph(main_repo, h_m, parent2=0x70000000)
     plan_cg, content_cg, _ = plan_for(t_m)
-    hidden = g(main_repo, "merge-base", "--is-ancestor", b1, h_m).returncode == 1
+    # Git believes the forged parents. git 2.43's merge-base still reads the tip's own commit, so
+    # there the lie shows in a commit-graph walk (rev-list --parents: one parent left) instead.
+    hidden = (
+        g(main_repo, "merge-base", "--is-ancestor", b1, h_m).returncode == 1
+        or len(g(main_repo, "rev-list", "--parents", "-n", "1", h_m).stdout.split()) == 2
+    )
     check(
         "... also when an agent forged the commit-graph to hide the merge (parents read from the commits)",
         forged and hidden and plan_cg is None and f"it holds v3.3 commits up to {b1[:7]}" in content_cg,
