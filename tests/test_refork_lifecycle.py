@@ -283,6 +283,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             "tree": [planner, executor, reviewer],
             "gtree": [gate, planner, executor, reviewer],
             "two-rev": [gate, planner, executor, reviewer, security],
+            "ro-tree": [planner],
         },
         single_models={
             "ro": StageConfig(name="Read only", provider="codex", model="gpt-6.3-astra", effort="low", mode="plan", sandbox="read-only"),
@@ -624,6 +625,14 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             "Rebuilt" not in (r9b + c9b) and _head("c9") == head9 and _session("c9").get("last_land_status") == "conflict",
             r9b[-300:] + c9b[-300:] + repr(e9b),
         )
+        plans_ro = len(_lines(plan_log))
+        r9r, c9r, e9r, _ = _turn(orch, "ro-tree", "c9", "just look around")
+        check(
+            "8b2. a tree turn whose stages are all read-only never rebuilds (its Planner sees the chat's head)",
+            "Rebuilt" not in (r9r + c9r) and _head("c9") == head9 and _session("c9").get("last_land_status") == "conflict"
+            and len(_lines(plan_log)) == plans_ro + 1 and _lines(plan_log)[-1].get("head") == head9,
+            r9r[-300:] + c9r[-300:] + repr(e9r),
+        )
         gate_mode.write_text("forward", encoding="utf-8")
         plans_before = len(_lines(plan_log))
         r9c, c9c, e9c, _ = _turn(orch, "gtree", "c9", "FEATURE=c9b", history=["SWAP=f9.txt:two:chat-two FEATURE=c9", "ASK: what is going on?"], chat_role="task")
@@ -765,8 +774,9 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         rec13 = _record("c13")
         check(
             "12a. everything already in the lander's base: landed on it, rebuild state cleared, the turn "
-            "record says so (no land request for a rebuilt commit)",
+            "record says so (no land request for a rebuilt commit, no rebuild round after it)",
             "✓ Nothing left to land: everything this chat changed is already on v3.3" in c13
+            and "Rebuild round" not in _r13
             and s13.get("last_land_status") == "landed" and s13.get("landed_sha") == tip13 and s13.get("fork_sha") == tip13
             and not s13.get("refork_state") and not s13.get("refork_tip") and len(_reqs("c13")) == 1
             and rec13.get("landed_already") == tip13 and not rec13.get("land_head") and _head("c13") == tip13,
