@@ -3949,6 +3949,22 @@ with tempfile.TemporaryDirectory(prefix="htree_rf_") as td:
             o_c[-400:] + " || " + o2_c[-800:],
         )
         _g(main_repo, "fetch", "origin", "v3.3")
+        # The answers this section got have the real lander's shapes: the eight original fields,
+        # plus reason/base_sha/from_sha/refreshed (a JSON boolean) on conflict answers only.
+        from fake_lander import CONFLICT_KEYS, RESULT_KEYS  # noqa: E402
+
+        bad_shapes = [
+            res for res in rf_lander.results
+            if set(res) != set(RESULT_KEYS) | (set(CONFLICT_KEYS) if res.get("status") == "conflict" and "reason" in res else set())
+            or ("reason" in res and not isinstance(res.get("refreshed"), bool))
+        ]
+        reasons = {res.get("reason") for res in rf_lander.results if res.get("status") == "conflict"}
+        check(
+            "lander answers in section 11 have the real lander's result fields (conflict extras only on conflicts)",
+            not bad_shapes and {"merge", "held", "push", None} <= reasons
+            and any(res.get("status") == "landed" for res in rf_lander.results),
+            repr(bad_shapes[:2]) + repr(reasons),
+        )
     finally:
         rf_lander.close()
 
