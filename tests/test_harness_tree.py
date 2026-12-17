@@ -1118,90 +1118,9 @@ _LANDER_ID = {
 }
 
 
-class _FakeLander:
-    """Host lander stand-in: answers <slug>.request.json per the landing contract using real git."""
-
-    def __init__(self, queue_dir: Path, repo: Path, tmp_root: Path, delay: float = 0.0) -> None:
-        self.queue_dir = queue_dir
-        self.repo = repo
-        self.tmp_root = tmp_root
-        self.delay = delay  # seconds to "work" on each request before answering
-        self.seen: list[dict] = []
-        self.modes: list[int] = []
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-
-    def start(self) -> "_FakeLander":
-        self._thread.start()
-        return self
-
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=10)
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            for req_path in sorted(self.queue_dir.glob("*.request.json")) if self.queue_dir.is_dir() else []:
-                req = landing.read_json(req_path)
-                if req is None:
-                    continue
-                self.seen.append(req)
-                self.modes.append(stat.S_IMODE(req_path.stat().st_mode))
-                if self.delay:
-                    time.sleep(self.delay)
-                result = self._process(req)
-                landing.write_json_atomic(self.queue_dir / f"{req['session']}.result.json", result)
-                current = landing.read_json(req_path)
-                if current is not None and current.get("head_sha") == req.get("head_sha"):
-                    req_path.unlink()
-            time.sleep(0.05)
-
-    def _push_branch(self, req: dict) -> str:
-        ref = f"refs/heads/hermes/{req['session']}"
-        _g(self.repo, "push", "--force", "origin", f"{req['head_sha']}:{ref}")
-        return ref
-
-    def _process(self, req: dict) -> dict:
-        out = {
-            "version": 1,
-            "session": req["session"],
-            "head_sha": req["head_sha"],
-            "status": "error",
-            "landed_sha": "",
-            "pushed_ref": "",
-            "message": "",
-            "finished": landing.iso_utc_now(),
-        }
-        base = req["base"]
-        if req["mode"] != "auto" or req["verdict"] != "PASS":
-            out.update(status="branch_pushed", pushed_ref=self._push_branch(req), message="branch only")
-            return out
-        _g(self.repo, "fetch", "origin", base)
-        base_sha = _g(self.repo, "rev-parse", f"refs/remotes/origin/{base}").stdout.strip()
-        # A 'conflict' answer says why and what it compared (the lander contract): the squash of
-        # fork..head onto base_sha, with the shared repo refreshed.
-        why = {"base_sha": base_sha, "from_sha": req["fork_sha"], "refreshed": True}
-        tmp = self.tmp_root / f"{req['session']}-{os.urandom(3).hex()}"
-        _g(self.repo, "worktree", "add", "--detach", str(tmp), base_sha)
-        try:
-            diff = _g(self.repo, "diff", "--binary", req["fork_sha"], req["head_sha"]).stdout
-            applied = _g(tmp, "apply", "--3way", "--index", "--whitespace=nowarn", input_text=diff)
-            if applied.returncode != 0:
-                out.update(status="conflict", reason="merge", pushed_ref=self._push_branch(req), message=applied.stderr.strip(), **why)
-                return out
-            msg = _g(self.repo, "log", "-1", "--format=%B", req["head_sha"]).stdout
-            _g(tmp, "commit", "--quiet", "--file=-", input_text=msg, env=_LANDER_ID)
-            pushed = _g(tmp, "push", "origin", f"HEAD:refs/heads/{base}")
-            if pushed.returncode != 0:
-                out.update(status="conflict", reason="push", pushed_ref=self._push_branch(req), message=pushed.stderr.strip(), **why)
-                return out
-            landed = _g(tmp, "rev-parse", "HEAD").stdout.strip()
-            if not _g(self.repo, "status", "--porcelain").stdout.strip():
-                _g(self.repo, "merge", "--ff-only", "--quiet", f"origin/{base}")
-            out.update(status="landed", landed_sha=landed, pushed_ref=f"refs/heads/{base}", message="ok")
-            return out
-        finally:
-            _g(self.repo, "worktree", "remove", "--force", str(tmp))
+# The host lander stand-in (real git): the real lander's decisions and result fields.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fake_lander import ContractLander as _FakeLander  # noqa: E402
 
 
 def _iso_turn(orch: HarnessOrchestrator, model: str, session: str, text: str) -> tuple[str, str, list[str]]:
@@ -3578,29 +3497,21 @@ class _RfLander(_FakeLander):
             spec = queue.pop(0)
             if spec.get("bump"):
                 self.bump(*spec["bump"])
-            base = req["base"]
-            _g(self.repo, "fetch", "origin", base)
-            base_sha = _g(self.repo, "rev-parse", f"refs/remotes/origin/{base}").stdout.strip()
-            out = {
-                "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "conflict",
-                "landed_sha": "", "pushed_ref": self._push_branch(req), "message": spec.get("message", "forced conflict"),
-                "finished": landing.iso_utc_now(),
-            }
             reason = spec.get("reason", "merge")
-            if reason is not None:
-                out.update(
-                    reason=reason,
-                    base_sha=base_sha,
-                    from_sha="" if reason == "held" else req["fork_sha"],
-                    refreshed=True,
-                )
+            message = spec.get("message", "forced conflict")
+            if reason is None:
+                # An older lander: a conflict answer with the original eight fields only.
+                self.fetch_base(req["base"])
+                out = self.answer(req, "conflict", pushed=self.push_branch(req), message=message)
+            elif reason == "merge":
+                out = self.merge_conflict(req, message)
+            else:
+                from_sha, _already = self.cumulative_from(req)
+                out = self.conflict(req, reason, message, base_sha=self.fetch_base(req["base"]), from_sha=from_sha)
             if spec.get("poison"):
-                _g(self.repo, "update-ref", f"refs/remotes/origin/{base}", req["head_sha"])
-            self.results.append(out)
+                _g(self.repo, "update-ref", f"refs/remotes/origin/{req['base']}", req["head_sha"])
             return out
-        out = super()._process(req)
-        self.results.append(out)
-        return out
+        return super()._process(req)
 
 
 with tempfile.TemporaryDirectory(prefix="htree_rf_") as td:

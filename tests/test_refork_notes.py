@@ -412,70 +412,8 @@ with tempfile.TemporaryDirectory(prefix="rfn_unit_") as td:
 
 
 # ---------------------------------------------------------------- 2. End to end: parallel stages, fan-out, blockers
-class _MiniLander:
-    """Host lander stand-in: lands a PASS request by applying fork..head onto origin/<base>."""
-
-    def __init__(self, queue_dir: Path, repo: Path, tmp_root: Path) -> None:
-        self.queue_dir = queue_dir
-        self.repo = repo
-        self.tmp_root = tmp_root
-        self.seen: list[dict] = []
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-
-    def start(self) -> "_MiniLander":
-        self._thread.start()
-        return self
-
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=10)
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            for req_path in sorted(self.queue_dir.glob("*.request.json")) if self.queue_dir.is_dir() else []:
-                req = landing.read_json(req_path)
-                if req is None:
-                    continue
-                self.seen.append(req)
-                result = self._process(req)
-                landing.write_json_atomic(self.queue_dir / f"{req['session']}.result.json", result)
-                current = landing.read_json(req_path)
-                if current is not None and current.get("head_sha") == req.get("head_sha"):
-                    req_path.unlink()
-            time.sleep(0.05)
-
-    def _process(self, req: dict) -> dict:
-        out = {
-            "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "error",
-            "landed_sha": "", "pushed_ref": "", "message": "", "finished": landing.iso_utc_now(),
-        }
-        base = req["base"]
-        pushed = f"refs/heads/hermes/{req['session']}"
-        if req["mode"] != "auto" or req["verdict"] != "PASS":
-            _g(self.repo, "push", "--force", "origin", f"{req['head_sha']}:{pushed}")
-            out.update(status="branch_pushed", pushed_ref=pushed, message="branch only")
-            return out
-        _g(self.repo, "fetch", "origin", base)
-        tmp = self.tmp_root / f"{req['session']}-{os.urandom(3).hex()}"
-        _g(self.repo, "worktree", "add", "--detach", str(tmp), f"origin/{base}")
-        try:
-            diff = _g(self.repo, "diff", "--binary", req["fork_sha"], req["head_sha"]).stdout
-            applied = _g(tmp, "apply", "--3way", "--index", "--whitespace=nowarn", input_text=diff)
-            if applied.returncode != 0:
-                _g(self.repo, "push", "--force", "origin", f"{req['head_sha']}:{pushed}")
-                out.update(status="conflict", pushed_ref=pushed, message=applied.stderr.strip())
-                return out
-            _g(tmp, "commit", "--quiet", "-m", "landed")
-            if _g(tmp, "push", "origin", f"HEAD:refs/heads/{base}").returncode != 0:
-                out.update(status="conflict", pushed_ref=pushed, message="push failed")
-                return out
-            landed = _out(tmp, "rev-parse", "HEAD")
-            _g(self.repo, "fetch", "origin", base)
-            out.update(status="landed", landed_sha=landed, pushed_ref=f"refs/heads/{base}", message="ok")
-            return out
-        finally:
-            _g(self.repo, "worktree", "remove", "--force", str(tmp))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fake_lander import ContractLander as _MiniLander  # noqa: E402  (the real lander's answers)
 
 
 def _turn(orch: HarnessOrchestrator, model: str, session: str, text: str) -> tuple[str, str, list[str]]:

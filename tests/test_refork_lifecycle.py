@@ -79,158 +79,24 @@ _LANDER_ID = {
 }
 
 
-class _ContractLander:
-    """Host lander stand-in (real git), answering per the contract: a conflict carries
-    reason "merge", base_sha (the origin/<base> it compared against), from_sha (the request's
-    fork) and refreshed (it fetched into the shared repo first)."""
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fake_lander import ContractLander  # noqa: E402
 
-    def __init__(self, queue_dir: Path, repo: Path, tmp_root: Path) -> None:
-        self.queue_dir = queue_dir
-        self.repo = repo
-        self.tmp_root = tmp_root
-        self.seen: list[dict] = []
-        self.force: dict[str, int] = {}  # session -> conflicts to force for PASS requests
-        self.last: dict[str, tuple[str, str]] = {}  # session -> (base_sha, from_sha) of its last conflict
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
 
-    def start(self) -> "_ContractLander":
-        self._thread.start()
-        return self
+class _ContractLander(ContractLander):
+    """The host lander stand-in (tests/fake_lander.py: the real lander's decisions and result
+    fields), plus ``force[session]``: content conflicts to answer for that chat's next PASS
+    requests (on today's base, with the contract's reason/base_sha/from_sha/refreshed)."""
 
-    def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=10)
-
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            for req_path in sorted(self.queue_dir.glob("*.request.json")) if self.queue_dir.is_dir() else []:
-                req = landing.read_json(req_path)
-                if req is None:
-                    continue
-                self.seen.append(req)
-                result = self._process(req)
-                landing.write_json_atomic(self.queue_dir / f"{req['session']}.result.json", result)
-                current = landing.read_json(req_path)
-                if current is not None and current.get("head_sha") == req.get("head_sha"):
-                    req_path.unlink()
-            time.sleep(0.05)
-
-    def _push_branch(self, req: dict) -> str:
-        ref = f"refs/heads/hermes/{req['session']}"
-        _g(self.repo, "push", "--force", "origin", f"{req['head_sha']}:{ref}")
-        return ref
-
-    def _conflict(self, req: dict, message: str) -> dict:
-        _g(self.repo, "fetch", "origin", req["base"])
-        base_sha = _g(self.repo, "rev-parse", f"refs/remotes/origin/{req['base']}").stdout.strip()
-        self.last[req["session"]] = (base_sha, req["fork_sha"])
-        return {
-            "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "conflict",
-            "landed_sha": "", "pushed_ref": self._push_branch(req), "message": message,
-            "finished": landing.iso_utc_now(), "reason": "merge", "base_sha": base_sha,
-            "from_sha": req["fork_sha"], "refreshed": True,
-        }
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.force: dict[str, int] = {}
 
     def _process(self, req: dict) -> dict:
-        out = {
-            "version": 1, "session": req["session"], "head_sha": req["head_sha"], "status": "error",
-            "landed_sha": "", "pushed_ref": "", "message": "", "finished": landing.iso_utc_now(),
-        }
-        base = req["base"]
-        if req["mode"] != "auto" or req["verdict"] != "PASS":
-            out.update(status="branch_pushed", pushed_ref=self._push_branch(req), message="branch only")
-            return out
-        if self.force.get(req["session"], 0) > 0:
+        if req["mode"] == "auto" and req["verdict"] == "PASS" and self.force.get(req["session"], 0) > 0:
             self.force[req["session"]] -= 1
-            return self._conflict(req, "forced conflict")
-        _g(self.repo, "fetch", "origin", base)
-        tmp = self.tmp_root / f"{req['session']}-{os.urandom(3).hex()}"
-        _g(self.repo, "worktree", "add", "--detach", str(tmp), f"origin/{base}")
-        try:
-            diff = _g(self.repo, "diff", "--binary", req["fork_sha"], req["head_sha"]).stdout
-            applied = _g(tmp, "apply", "--3way", "--index", "--whitespace=nowarn", input_text=diff)
-            if applied.returncode != 0:
-                return self._conflict(req, applied.stderr.strip()[:300])
-            msg = _g(self.repo, "log", "-1", "--format=%B", req["head_sha"]).stdout
-            _g(tmp, "commit", "--quiet", "--file=-", input_text=msg, env=_LANDER_ID)
-            pushed = _g(tmp, "push", "origin", f"HEAD:refs/heads/{base}")
-            if pushed.returncode != 0:
-                return self._conflict(req, pushed.stderr.strip()[:300])
-            landed = _g(tmp, "rev-parse", "HEAD").stdout.strip()
-            _g(self.repo, "fetch", "origin", base)
-            out.update(status="landed", landed_sha=landed, pushed_ref=f"refs/heads/{base}", message="ok")
-            return out
-        finally:
-            _g(self.repo, "worktree", "remove", "--force", str(tmp))
-
-
-# ---------------------------------------------------------------- stand-ins for builder A's part
-# The plan (eligibility + merge-tree --merge-base) is builder A's `_refork_plan`. Until that is
-# merged, this test installs a spec-faithful stand-in on its own orchestrator instances only.
-
-_A_PRESENT = hasattr(HarnessOrchestrator, "_refork_plan")
-_LANDER: _ContractLander | None = None
-
-
-def _shim_plan(self: HarnessOrchestrator, turn, *, in_turn: bool = False):
-    del in_turn
-    record = self.sessions.get(turn.session_id)
-    if record.get("last_land_status") != "conflict":
-        return None
-    wt = turn.worktree_path
-    if landing.current_branch(wt) != turn.branch:
-        return None
-    dirty = landing.dirty_paths(wt)
-    head = landing.rev_parse(wt, "HEAD")
-    if dirty is None or dirty or not head or head != record.get("land_head", ""):
-        return None
-    last = _LANDER.last.get(turn.slug, ("", "")) if _LANDER else ("", "")
-    base = record.get("land_base_sha") or last[0]
-    frm = record.get("land_from_sha") or last[1]
-    if not base or not frm or not landing.rev_parse(wt, base):
-        return None
-    if landing.is_ancestor(wt, head, base) or not landing.is_ancestor(wt, frm, head) or base == frm:
-        return None
-    if record.get("refork_last") == f"{head}:{base}":
-        return None
-    proc = landing.run_git(
-        wt, "-c", "merge.conflictStyle=diff3", "merge-tree", "--write-tree", "--name-only",
-        "--no-messages", "-z", f"--merge-base={frm}", base, head,
-    )
-    parts = proc.stdout.split("\0")
-    tree = parts[0].strip() if parts else ""
-    if proc.returncode not in (0, 1) or not tree:
-        return None
-    conflicts = [p for p in parts[1:] if p] if proc.returncode == 1 else []
-    text: list[str] = []
-    other: list[dict] = []
-    for path in conflicts:
-        blob = subprocess.run(["git", "cat-file", "-p", f"{tree}:{path}"], cwd=str(wt), capture_output=True).stdout
-        if b"\n<<<<<<<" in b"\n" + blob:
-            text.append(path)
-        else:
-            other.append({"path": path, "kind": "binary"})
-    yield from ()
-    return {
-        "head": head, "base": base, "from": frm, "tree": tree, "conflicts": text, "other": other,
-        "already": not conflicts and tree == landing.tree_of(wt, base),
-        "label": f"origin/{turn.base_branch}",
-    }
-
-
-def _shim_branch(self: HarnessOrchestrator, turn, *, in_turn: bool):
-    plan = yield from self._refork_plan(turn, in_turn=in_turn)
-    if not plan:
-        return None
-    return (yield from self._refork_apply(turn, plan, in_turn))
-
-
-def _install_a(orch: HarnessOrchestrator) -> HarnessOrchestrator:
-    if not _A_PRESENT:
-        orch._refork_plan = types.MethodType(_shim_plan, orch)
-        orch._refork_branch = types.MethodType(_shim_branch, orch)
-    return orch
+            return self.merge_conflict(req, "forced conflict")
+        return super()._process(req)
 
 
 class _Killed(BaseException):
@@ -423,16 +289,15 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
 
     def _new_orch() -> HarnessOrchestrator:
         """A fresh harness process on the same state (a restart)."""
-        return _install_a(HarnessOrchestrator(
+        return HarnessOrchestrator(
             cfg,
             AccountPool(cfg.state_dir / "accounts.json", auth_root=cfg.state_dir / "auth"),
             SessionStore(cfg.sessions_state_path),
-        ))
+        )
 
     orch = _new_orch()
     wt_root = cfg.resolved_worktree_root
     lander = _ContractLander(cfg.land_queue_dir, main_repo, td_p / "land-tmp").start()
-    _LANDER = lander
 
     def _wt(sid: str) -> Path:
         return wt_root / _chat_slug(sid)
@@ -509,14 +374,11 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             + repr((_origin("c1.txt"), _origin("c1b.txt"))),
         )
 
-        if _A_PRESENT:
-            check(
-                "1c. landing clears the whole rebuild state (refork_state and refork_last too)",
-                not any(s1b.get(k) for k in ("refork_state", "refork_head", "refork_last", "refork_backup_sha")),
-                repr({k: s1b.get(k) for k in ("refork_state", "refork_last")}),
-            )
-        else:
-            print("SKIP  1c. landing clears every refork_* field (builder A's _apply_land_result)")
+        check(
+            "1c. landing clears the whole rebuild state (refork_state and refork_last too)",
+            not any(s1b.get(k) for k in ("refork_state", "refork_head", "refork_last", "refork_backup_sha")),
+            repr({k: s1b.get(k) for k in ("refork_state", "refork_last")}),
+        )
 
         # ------------------------------------------------------------ 2. roll back after a kill before the reset
         head2, tip2 = _conflicted("c2", 2)
@@ -920,6 +782,5 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
 
 
 failed = [r for r in results if not r[1]]
-print(f"\n{len(results) - len(failed)}/{len(results)} refork lifecycle checks passed"
-      + ("" if _A_PRESENT else " (builder A's _refork_plan not present: spec stand-in used)") + ".")
+print(f"\n{len(results) - len(failed)}/{len(results)} refork lifecycle checks passed.")
 sys.exit(1 if failed else 0)
