@@ -273,12 +273,19 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         "emit('Executed.', 'rfl-exec')\n",
         encoding="utf-8",
     )
+    # Reviewer: PASS (FAIL when told another branch was checked out); REVEDIT=<dir>/<name> in the
+    # request appends a line to <dir>/<name>.txt (the Reviewer's own edit of that file).
     (bins / "claude").write_text(
         "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        "import json, re, sys\n"
+        "from pathlib import Path\n"
         "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
         f"with open({str(rev_log)!r}, 'a', encoding='utf-8') as fh:\n"
         "    fh.write(json.dumps({'prompt': prompt}) + '\\n')\n"
+        "for m in re.finditer(r'REVEDIT=(\\w+)/(\\w+)', prompt.split('User Request:')[-1]):\n"
+        "    p = Path(m.group(1), m.group(2) + '.txt')\n"
+        "    if p.is_file():\n"
+        "        p.write_text(p.read_text(encoding='utf-8') + 'reviewed\\n', encoding='utf-8')\n"
         "out = 'Reviewed.\\nHARNESS_REVIEW: PASS'\n"
         "if 'switched the chat worktree' in prompt:\n"
         "    out = 'Another branch was checked out.\\nHARNESS_REVIEW: FAIL — foreign checkout'\n"
@@ -832,7 +839,7 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
         )
 
         # ------------------------------------------------------------ round-3 sections: more files on the base
-        _base_push({f"f{n}.txt": "one\ntwo\nthree\n" for n in range(16, 26)}, "base: f16..f25")
+        _base_push({f"f{n}.txt": "one\ntwo\nthree\n" for n in range(16, 31)}, "base: f16..f30")
         _g(main_repo, "fetch", "--quiet", "origin", "+refs/heads/v3.3:refs/remotes/origin/v3.3")
 
         def _rebuild_stage(sid: str, mode: str):
@@ -1179,6 +1186,175 @@ with tempfile.TemporaryDirectory(prefix="htree_rfl_") as td:
             and _both_sides(24) and _origin("c24b.txt") == "c24b\n",
             c24b[-600:] + repr(e24b),
         )
+
+        # ------------------------------------------------------------ 22. a Reviewer's own edit of an ignored rebuilt file
+        # The test gate's restore resets the index, so at the commit the file is out of it again:
+        # it goes in as the Reviewer left it (its edit is what it vouches for), never forcing FAIL.
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\nign5/\nign6/\n", **_two(25, "base-two-25")}, "base: ignore ign6/ and f25")
+        msg25 = "SWAP=f25.txt:two:chat-two IGN=ign6/q FEATURE=c25"
+        old_rounds = cfg.refork_rounds
+        cfg.refork_rounds = 0
+        try:
+            _r25, c25, _e25, _ = _turn(orch, "tree", "c25", msg25)
+        finally:
+            cfg.refork_rounds = old_rounds
+        cfg.test_commands = ["true"]
+        try:
+            _r25b, c25b, e25b, _ = _turn(orch, "tree", "c25", "FEATURE=c25b REVEDIT=ign6/q", history=[msg25])
+        finally:
+            cfg.test_commands = []
+        check(
+            "22a. the main pipeline's Reviewer edits an ignored rebuilt file, the test gate resets the index: "
+            "the file is committed as the Reviewer left it without forcing FAIL, and it lands",
+            "⚠ Conflict with v3.3" in c25 and "↻ Rebuilt hermes/c25" in c25b and "✓ Landed on v3.3" in c25b
+            and "no Reviewer saw them" not in c25b and _origin("ign6/q.txt") == "ign q\nreviewed\n"
+            and _both_sides(25) and _origin("c25b.txt") == "c25b\n",
+            c25b[-700:] + repr(e25b) + repr(_origin("ign6/q.txt")),
+        )
+
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\nign5/\nign6/\nign9/\n", **_two(28, "base-two-28")}, "base: ignore ign9/ and f28")
+        cfg.test_commands = ["true"]
+        try:
+            _r28, c28, e28, _ = _turn(orch, "tree", "c28", "SWAP=f28.txt:two:chat-two IGN=ign9/q FEATURE=c28 REVEDIT=ign9/q")
+        finally:
+            cfg.test_commands = []
+        check(
+            "22b. the same in an in-turn rebuild round: the round's Reviewer edit of the ignored rebuilt file "
+            "lands as it left it",
+            "↻ Rebuilt hermes/c28" in c28 and "✓ Landed on v3.3" in c28 and "no Reviewer saw them" not in c28
+            # (the round's Executor writes the file afresh from the task; the round's Reviewer appends)
+            and _origin("ign9/q.txt") == "ign q\nreviewed\n" and _both_sides(28),
+            c28[-700:] + repr(e28) + repr(_origin("ign9/q.txt")),
+        )
+
+        # ------------------------------------------------------------ 23. a resumed REVIEWED commit keeps what the Reviewer saw
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\nign5/\nign6/\nign9/\nign7/\n", **_two(26, "base-two-26")}, "base: ignore ign7/ and f26")
+        msg26 = "SWAP=f26.txt:two:chat-two IGN=ign7/q FEATURE=c26"
+        cfg.refork_rounds = 0
+        try:
+            _r26, c26, _e26, _ = _turn(orch, "tree", "c26", msg26)
+        finally:
+            cfg.refork_rounds = old_rounds
+        real_cal26 = HarnessOrchestrator._commit_and_land
+        seen26: dict[str, object] = {}
+
+        def _cal26(self, turn, model, messages, cancel_event):
+            if turn.session_id == "c26" and "rec" not in seen26:
+                seen26["rec"] = dict(self.turn_states.load("c26"))
+                seen26["record_file"] = self.turn_states.path_for("c26").read_text(encoding="utf-8")
+                seen26["sessions_file"] = cfg.sessions_state_path.read_text(encoding="utf-8")
+                seen26["staged"] = _staged("c26", "ign7/q.txt")
+                raise _Killed()  # killed after the review and the test gate, before the commit
+            return (yield from real_cal26(self, turn, model, messages, cancel_event))
+
+        msg26b = "FEATURE=c26b"
+        cfg.test_commands = ["true"]
+        try:
+            with _patched(HarnessOrchestrator, "_commit_and_land", _cal26):
+                _r26b, c26b, _e26b, k26 = _turn(orch, "tree", "c26", msg26b, history=[msg26])
+            if "record_file" in seen26:
+                # A real SIGKILL runs no `finally`: both stores stay as they were at the kill.
+                orch.turn_states.path_for("c26").write_text(str(seen26["record_file"]), encoding="utf-8")
+                cfg.sessions_state_path.write_text(str(seen26["sessions_file"]), encoding="utf-8")
+            rec26 = seen26.get("rec") or {}
+            check(
+                "23a. killed between the review (and the test gate that reset the index) and the commit: the "
+                "REVIEWED record keeps what the Reviewer was shown of the ignored rebuilt file",
+                k26 and rec26.get("status") == TURN_REVIEWED and "ign7/q.txt" in (rec26.get("refork_seen") or {})
+                and seen26.get("staged") is False and "↻ Rebuilt hermes/c26" in c26b,
+                c26b[-500:] + repr({k: rec26.get(k) for k in ("status", "refork_seen")}) + repr(seen26.get("staged")),
+            )
+            orch = _new_orch()
+            r26c, c26c, e26c, _ = _turn(orch, "tree", "c26", msg26b, history=[msg26])
+        finally:
+            cfg.test_commands = []
+        check(
+            "23b. the retry after the restart commits the reviewed turn: the ignored file goes in as the "
+            "Reviewer saw it, without forcing FAIL, and it lands",
+            "✓ Landed on v3.3" in c26c and "no Reviewer saw them" not in r26c + c26c
+            and _origin("ign7/q.txt") == "ign q\n" and _both_sides(26) and _origin("c26b.txt") == "c26b\n",
+            r26c[-400:] + c26c[-600:] + repr(e26c),
+        )
+
+        # ------------------------------------------------------------ 24. a failed test-fix round's edit of an ignored rebuilt file is undone
+        _base_push({".gitignore": "logs/\ntmpd/\nign4/\nign5/\nign6/\nign9/\nign7/\nign8/\n", **_two(27, "base-two-27")}, "base: ignore ign8/ and f27")
+        msg27 = "SWAP=f27.txt:two:chat-two IGN=ign8/q FEATURE=c27"
+        cfg.refork_rounds = 0
+        try:
+            _r27, c27, _e27, _ = _turn(orch, "tree", "c27", msg27)
+        finally:
+            cfg.refork_rounds = old_rounds
+        reviews27: list[int] = []
+
+        def _attempts27(self, stage, **kw):
+            if stage.mode == "review" and "FEATURE=c27b" in str(self.turn_states.load("c27").get("prompt_plain") or ""):
+                reviews27.append(1)
+                if len(reviews27) == 2:  # the test-fix round: is prompted, edits the file, then its CLI dies
+                    kw["build_prompt"](stage, False, False)
+                    q = _wt("c27") / "ign8" / "q.txt"
+                    q.write_text(q.read_text(encoding="utf-8") + "half fix\n", encoding="utf-8")
+                    return {"succeeded": False, "error": "fix round CLI crashed"}
+            return (yield from real_attempts(self, stage, **kw))
+
+        cfg.test_commands = ["test ! -e c27b.txt"]  # passes on the base, fails with this turn's file
+        orch._run_stage_attempts = types.MethodType(_attempts27, orch)
+        try:
+            _r27b, c27b, e27b, _ = _turn(orch, "tree", "c27", "FEATURE=c27b", history=[msg27])
+        finally:
+            del orch._run_stage_attempts
+            cfg.test_commands = []
+        check(
+            "24. a test-fix round that edits an ignored rebuilt file and then fails is undone there too: "
+            "the commit (FAIL, not landed) and the worktree hold the file as the Reviewer passed it",
+            "↻ Rebuilt hermes/c27" in c27b and len(reviews27) == 2 and "fix round did not finish" in c27b
+            and "✓ Landed" not in c27b and _origin("ign8/q.txt") == ""
+            and _g(_wt("c27"), "show", "HEAD:ign8/q.txt").stdout == "ign q\n"
+            and (_wt("c27") / "ign8" / "q.txt").read_text(encoding="utf-8") == "ign q\n",
+            c27b[-700:] + repr(e27b) + repr(_g(_wt("c27"), "show", "HEAD:ign8/q.txt").stdout),
+        )
+
+        # ------------------------------------------------------------ 25. a round cut before any stage started is not 'interrupted'
+        _base_push(_two(29, "base-two-29"), "base: f29")
+        real_branch29 = HarnessOrchestrator._refork_branch
+        real_snapshot29 = HarnessOrchestrator._snapshot
+        real_round29 = HarnessOrchestrator._resolve_round
+        armed29: dict[str, object] = {}
+
+        def _branch29(self, turn, *, in_turn, **kw):
+            info = yield from real_branch29(self, turn, in_turn=in_turn, **kw)
+            if turn.session_id == "c29" and in_turn and "armed" not in armed29:
+                armed29["armed"] = True
+            return info
+
+        def _snapshot29(self, cwd):
+            if armed29.get("armed") and "fired" not in armed29 and Path(cwd) == _wt("c29"):
+                armed29["fired"] = True
+                self.begin_shutdown()  # a deploy starts ...
+                raise RuntimeError("snapshot failed")  # ... while the round sets up its first stage
+            return real_snapshot29(self, cwd)
+
+        def _round29(self, turn, model, cancel_event, info, round_no):
+            ok = yield from real_round29(self, turn, model, cancel_event, info, round_no)
+            if turn.session_id == "c29":
+                armed29["rec"] = dict(self.turn_states.load("c29"))
+            return ok
+
+        orch._refork_branch = types.MethodType(_branch29, orch)
+        orch._snapshot = types.MethodType(_snapshot29, orch)
+        orch._resolve_round = types.MethodType(_round29, orch)
+        try:
+            _r29, c29, e29, _ = _turn(orch, "tree", "c29", "SWAP=f29.txt:two:chat-two FEATURE=c29")
+        finally:
+            del orch._refork_branch, orch._snapshot, orch._resolve_round
+        rec29 = armed29.get("rec") or {}
+        check(
+            "25. a deploy that cuts a rebuild round before any of its stages started leaves the round's "
+            "record done (nothing to resume there), not interrupted at a stage it never ran",
+            armed29.get("fired") and "The rebuild round stopped on a harness error" in c29
+            and rec29.get("status") == TURN_DONE and not str(rec29.get("stage_name") or "").startswith("Rebuild on"),
+            c29[-500:] + repr(e29) + repr({k: rec29.get(k) for k in ("status", "stage_name", "next_idx")}),
+        )
+        orch = _new_orch()  # that harness was shutting down
 
         # ------------------------------------------------------------ 21. a late 'landed' answer, absorbed as superseded
         # (last: the lander thread waits for `release` while it holds a request)

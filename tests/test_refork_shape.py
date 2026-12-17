@@ -227,9 +227,10 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
     # Reviewer: logs model / parallel branch / rebuild note; PASS, except model 'sonnet' (the
     # strict reviewer) FAILs rebuilt work (rebuild note in its prompt) when strict.txt is there,
     # and model 'opus-flaky' crashes on rebuilt work (its stage falls back to claude/opus).
+    # UNSTAGE in the request: the Reviewer runs `git reset` (takes everything out of the index).
     (bins / "claude").write_text(
         "#!/usr/bin/env python3\n"
-        "import json, re, sys\n"
+        "import json, re, subprocess, sys\n"
         "from pathlib import Path\n"
         "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
         "model = sys.argv[sys.argv.index('--model') + 1]\n"
@@ -241,6 +242,8 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
         "if model == 'opus-flaky' and note:\n"
         "    sys.stderr.write('reviewer crashed\\n')\n"
         "    sys.exit(3)\n"
+        "if 'UNSTAGE' in prompt.split('User Request:')[-1]:\n"
+        "    subprocess.run(['git', 'reset', '-q'])\n"
         "strict = model == 'sonnet' and note and Path('strict.txt').exists()\n"
         "out = 'Reviewed.\\nHARNESS_REVIEW: ' + ('FAIL - the rebuilt strict work is not acceptable' if strict else 'PASS')\n"
         "print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'rfs-rev'}), flush=True)\n"
@@ -615,13 +618,14 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
             gate_ign.write_text(json.dumps({"append": "out/g.txt", "delete": "out/h.txt"}), encoding="utf-8")
             tip_g = _base_push({".gitignore": "logs/\nout/\n", **_two(8, "base-two-8")}, "base: ignore out/ and f8")
             gates4 = len(_lines(gate_log))
-            rg, cg, eg = _turn(orch, "fb-tree", "s-gfb", "SWAP=f8.txt:two:chat-two IGN=out/g IGN=out/h FEATURE=s_gfb")
+            rg, cg, eg = _turn(orch, "fb-tree", "s-gfb", "SWAP=f8.txt:two:chat-two IGN=out/g IGN=out/h FEATURE=s_gfb UNSTAGE")
             g_gates = _lines(gate_log)[gates4:]
             round_g = rg.split("Rebuild round 1", 1)[-1] if "Rebuild round 1" in rg else ""
             check(
                 "G. after the rebuild round's Reviewer fell back to another provider (that retry resets the "
-                "index), the round's test gate still neither commits what it wrote into the chat's files under "
-                "a newly ignored path nor drops the file it deleted: both land as the chat wrote them",
+                "index) and the Reviewer itself ran `git reset`, the round's test gate still neither commits what "
+                "it wrote into the chat's files under a newly ignored path nor drops the file it deleted: both "
+                "land as the chat wrote them",
                 "falling back to claude / opus" in round_g and len(g_gates) == 2 and g_gates[1]["head"] == tip_g
                 and "✓ Landed on v3.3" in cg and _origin("f8.txt") == _both(8)
                 and _origin("out/g.txt") == "ign g\n" and _origin("out/h.txt") == "ign h\n"
@@ -642,12 +646,12 @@ with tempfile.TemporaryDirectory(prefix="htree_rfs_") as td:
             finally:
                 cfg.refork_rounds = 2
             gates5 = len(_lines(gate_log))
-            rh2, ch2, eh2 = _turn(orch, "fb-tree", "s-gmain", "FEATURE=s_gmain2", history=[msg_h])
+            rh2, ch2, eh2 = _turn(orch, "fb-tree", "s-gmain", "FEATURE=s_gmain2 UNSTAGE", history=[msg_h])
             h_gates = _lines(gate_log)[gates5:]
             check(
                 "H. the main test gate of the turn that finishes a deferred rebuild, after its Reviewer fell "
-                "back to another provider, also keeps the test run out of the chat's files under a newly "
-                "ignored path: both land as the chat wrote them",
+                "back to another provider and ran `git reset`, also keeps the test run out of the chat's files "
+                "under a newly ignored path: both land as the chat wrote them",
                 "⚠ Conflict with v3.3" in ch and len(_reqs("s-gmain")) == 2 and "↻ Rebuilt hermes/s-gmain" in ch2
                 and "falling back to claude / opus" in rh2 and len(h_gates) == 1 and h_gates[0]["head"] == tip_h
                 and "✓ Landed on v3.3" in ch2 and _origin("f9.txt") == _both(9)
