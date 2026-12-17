@@ -5167,8 +5167,8 @@ class HarnessOrchestrator:
                 "Files with conflict markers from the rebuild (both sides changed the same lines): "
                 + open_text
                 + f". In each conflict the `<<<<<<<` line starts {origin}'s version, `|||||||` the common "
-                "base, `=======` this chat's version and `>>>>>>>` ends it (marker lines can be longer "
-                f"than seven characters). Resolve every conflict so that {origin}'s change AND this "
+                "base, `=======` this chat's version and `>>>>>>>` ends it (a repository setting can make "
+                f"the marker runs longer or shorter than seven characters). Resolve every conflict so that {origin}'s change AND this "
                 "chat's intent both survive, and remove every marker line: the chat cannot land while "
                 "one is left."
             )
